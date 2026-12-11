@@ -1,0 +1,615 @@
+import AppKit
+import Carbon.HIToolbox
+import CoreGraphics
+import SwiftUI
+import XCTest
+@testable import Jiest
+
+@MainActor
+final class PreferencesAndPinnedTests: XCTestCase {
+    private var previousLanguage: AppLanguage = .system
+    private var suiteName: String!
+    private var defaults: UserDefaults!
+    private var preferencesStore: PreferencesStore!
+    private var coordinator: AppCoordinator!
+
+    override func setUp() async throws {
+        previousLanguage = LocalizationManager.shared.preferredLanguage
+        suiteName = "com.jiest.tests.ui.prefspin.\(UUID().uuidString)"
+        defaults = UserDefaults(suiteName: suiteName)!
+        preferencesStore = PreferencesStore(userDefaults: defaults)
+        coordinator = AppBootstrap.makeCoordinator(preferencesStore: preferencesStore)
+        coordinator.start(isUnitTestHost: true)
+    }
+
+    override func tearDown() async throws {
+        coordinator.systemServices.hotkeys.unregisterAll()
+        coordinator.uiServices.pinnedWindows.closeAllPinnedWindows()
+        if let manager = coordinator.uiServices.editorWindows as? EditorWindowManager {
+            manager.preferencesController?.close()
+            manager.uploadsController?.close()
+            manager.permissionController?.close()
+        }
+        LocalizationManager.shared.apply(language: previousLanguage)
+        defaults.removePersistentDomain(forName: suiteName)
+        coordinator = nil
+        preferencesStore = nil
+        defaults = nil
+        suiteName = nil
+    }
+
+    private func makeTestImage(width: Int = 240, height: Int = 160) -> CGImage {
+        let colorSpace = CGColorSpaceCreateDeviceRGB()
+        let ctx = CGContext(
+            data: nil,
+            width: width,
+            height: height,
+            bitsPerComponent: 8,
+            bytesPerRow: width * 4,
+            space: colorSpace,
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        )!
+        ctx.setFillColor(BSColor.annotationOrange.cgColor)
+        ctx.fill(CGRect(x: 0, y: 0, width: width, height: height))
+        return ctx.makeImage()!
+    }
+
+    // MARK: - Shortcut Recorder Validation, Formatting & Conflict Detection
+
+    func testShortcutFormattingValidationAndConflictDetection() {
+        // Bare letter without modifiers is rejected for global hotkeys
+        let bareA = KeyCombo(keyCode: UInt32(kVK_ANSI_A), modifiers: [])
+        XCTAssertFalse(ShortcutFormatting.isValidGlobalShortcut(bareA))
+
+        // Modifier-only key code is rejected
+        let onlyCmd = KeyCombo(keyCode: UInt32(kVK_Command), modifiers: [.command])
+        XCTAssertFalse(ShortcutFormatting.isValidGlobalShortcut(onlyCmd))
+
+        // Bare Escape without modifiers is rejected
+        let bareEsc = KeyCombo(keyCode: UInt32(kVK_Escape), modifiers: [])
+        XCTAssertFalse(ShortcutFormatting.isValidGlobalShortcut(bareEsc))
+
+        // Standalone Function key is accepted
+        let f6 = KeyCombo(keyCode: UInt32(kVK_F6), modifiers: [])
+        XCTAssertTrue(ShortcutFormatting.isValidGlobalShortcut(f6))
+        XCTAssertEqual(f6.displayString, "F6")
+
+        // Standard modifier + key combo is accepted & maps to NSMenuItem equivalents
+        let cmdShift4 = KeyCombo(keyCode: UInt32(kVK_ANSI_4), modifiers: [.command, .shift])
+        XCTAssertTrue(ShortcutFormatting.isValidGlobalShortcut(cmdShift4))
+        XCTAssertEqual(cmdShift4.displayString, "⇧⌘4")
+        let menuEq = ShortcutFormatting.menuKeyEquivalent(for: cmdShift4)
+        XCTAssertEqual(menuEq.keyEquivalent, "4")
+        XCTAssertEqual(menuEq.modifiers, [.command, .shift])
+
+        // Conflict detection identifies overlapping assignments
+        let mapping: [HotkeyAction: KeyCombo] = [
+            .captureArea: cmdShift4,
+            .captureFullscreen: cmdShift4,
+            .instantOCR: f6
+        ]
+        let conflicts = ShortcutFormatting.conflictingActions(in: mapping)
+        XCTAssertEqual(conflicts[.captureArea], [.captureFullscreen])
+        XCTAssertEqual(conflicts[.captureFullscreen], [.captureArea])
+        XCTAssertNil(conflicts[.instantOCR])
+    }
+
+    // MARK: - 4-Tab Preferences Round-Trip Persistence
+
+    func testPreferencesViewModelRoundTripsAcrossAllFourTabs() throws {
+        let manager = try XCTUnwrap(coordinator.uiServices.editorWindows as? EditorWindowManager)
+        manager.openPreferences(initialTab: .general)
+        let prefsController = try XCTUnwrap(manager.preferencesController)
+        let vm = prefsController.viewModel
+        XCTAssertEqual(vm.selectedTab, .general)
+
+        // Tab 1: General
+        XCTAssertTrue(vm.preferences.afterCaptureActions.contains(.copy))
+        vm.setAppLanguage(.traditionalChinese)
+        vm.mutate {
+            $0.areaCaptureMode = .legacy
+            $0.includeCursor = true
+            $0.areaPostAction = .thumbnail
+            $0.thumbnailClosingMode = .manually
+            $0.escHideCopyImage = true
+            $0.escHideSaveImage = true
+            $0.measurementUnit = .points
+            $0.defaultColorFormat = .hsl
+            $0.snapToObjects = false
+            $0.primaryOCRLanguage = "ja-JP"
+            $0.ocrRemoveLineBreaks = true
+        }
+        vm.setAfterCaptureFlag(.copy, enabled: false)
+        vm.setAfterCaptureFlag(.save, enabled: true)
+
+        // Tab 2: Save & Export
+        vm.selectedTab = .saveAndExport
+        vm.mutate {
+            $0.saveFolderPath = "/tmp/jiest-test-saves"
+            $0.saveFormat = .webp
+            $0.lossyQuality = 0.90
+            $0.downscaleRetinaTo1x = true
+            $0.s3UploadConfig.isEnabled = true
+            $0.s3UploadConfig.endpointURL = "https://s3.example.com"
+            $0.s3UploadConfig.bucket = "shots"
+            $0.s3UploadConfig.accessKeyID = "AKIAEXAMPLE"
+        }
+        vm.appendFilenameToken("-%Q-%n")
+        XCTAssertTrue(vm.filenameLivePreview.hasSuffix(".webp"))
+        XCTAssertTrue(vm.filenameLivePreview.contains("Safari"))
+
+        // Tab 3: Hotkeys (all 12 actions exist)
+        XCTAssertEqual(HotkeyAction.allCases.count, 12)
+        vm.selectedTab = .hotkeys
+        let combo1 = KeyCombo(keyCode: UInt32(kVK_ANSI_3), modifiers: [.command, .shift])
+        let combo2 = KeyCombo(keyCode: UInt32(kVK_ANSI_3), modifiers: [.command, .shift])
+        vm.setHotkey(combo1, for: .captureFullscreen)
+        vm.setHotkey(combo2, for: .captureArea)
+        XCTAssertNotNil(vm.conflictDescription(for: .captureFullscreen))
+        XCTAssertNotNil(vm.conflictDescription(for: .captureArea))
+        vm.setHotkey(nil, for: .captureArea)
+        XCTAssertNil(vm.conflictDescription(for: .captureFullscreen))
+
+        // Tab 4: Advanced
+        vm.selectedTab = .advanced
+        vm.mutate {
+            $0.scrollingSpeedLevel = 3
+            $0.scrollingMaxHeight = 35_000
+            $0.manualScrollingMode = true
+            $0.enableDeeplinks = true
+        }
+        vm.selectWindowBackgroundKind(.solidColor)
+        vm.updateWindowSolidHex("#112233")
+        XCTAssertEqual(vm.selectedWindowBackgroundKind, .solidColor)
+
+        // Reload fresh PreferencesStore from the same UserDefaults suite to verify full persistence!
+        let reloaded = PreferencesStore(userDefaults: defaults)
+        XCTAssertEqual(reloaded.preferences.appLanguage, .traditionalChinese)
+        XCTAssertEqual(reloaded.preferences.areaCaptureMode, .legacy)
+        XCTAssertTrue(reloaded.preferences.includeCursor)
+        XCTAssertFalse(reloaded.preferences.afterCaptureActions.contains(.copy))
+        XCTAssertTrue(reloaded.preferences.afterCaptureActions.contains(.save))
+        XCTAssertEqual(reloaded.preferences.areaPostAction, .thumbnail)
+        XCTAssertEqual(reloaded.preferences.thumbnailClosingMode, .manually)
+        XCTAssertTrue(reloaded.preferences.escHideCopyImage)
+        XCTAssertEqual(reloaded.preferences.primaryOCRLanguage, "ja-JP")
+        XCTAssertTrue(reloaded.preferences.ocrRemoveLineBreaks)
+        XCTAssertEqual(reloaded.preferences.saveFolderPath, "/tmp/jiest-test-saves")
+        XCTAssertEqual(reloaded.preferences.saveFormat, .webp)
+        XCTAssertEqual(reloaded.preferences.lossyQuality, 0.90, accuracy: 0.001)
+        XCTAssertTrue(reloaded.preferences.downscaleRetinaTo1x)
+        XCTAssertTrue(reloaded.preferences.s3UploadConfig.isConfigured)
+        XCTAssertEqual(reloaded.preferences.hotkeys[.captureFullscreen], combo1)
+        XCTAssertNil(reloaded.preferences.hotkeys[.captureArea])
+        XCTAssertEqual(reloaded.preferences.scrollingSpeedLevel, 3)
+        XCTAssertEqual(reloaded.preferences.scrollingMaxHeight, 35_000)
+        XCTAssertTrue(reloaded.preferences.manualScrollingMode)
+        XCTAssertEqual(reloaded.preferences.windowSolidBackgroundHex, "#112233")
+        XCTAssertEqual(reloaded.preferences.effectiveWindowBackgroundStyle, .solidColor(hex: "#112233"))
+        XCTAssertTrue(reloaded.preferences.enableDeeplinks)
+
+        // Reset All Preferences restores defaults (including auto-copy ON)
+        vm.resetAllPreferences()
+        XCTAssertEqual(preferencesStore.preferences, AppPreferences())
+        XCTAssertTrue(preferencesStore.preferences.afterCaptureActions.contains(.copy))
+    }
+
+    // MARK: - Pinned Window Manager Lifecycle
+
+    func testPinnedWindowManagerLifecycleZoomOpacityAndClose() throws {
+        let pinManager = try XCTUnwrap(coordinator.uiServices.pinnedWindows as? PinnedWindowManager)
+        let img = makeTestImage(width: 240, height: 160)
+
+        let id1 = pinManager.pinImage(img, scaleFactor: 2.0, initialFrame: nil, title: "Pin 1")
+        let id2 = pinManager.pinImage(img, scaleFactor: 2.0, initialFrame: nil, title: "Pin 2")
+        XCTAssertEqual(pinManager.pinnedWindowIDs, [id1, id2])
+
+        let ctrl1 = try XCTUnwrap(pinManager.windowController(for: id1))
+        XCTAssertEqual(ctrl1.window?.level, .floating)
+        XCTAssertTrue(ctrl1.window?.collectionBehavior.contains(.canJoinAllSpaces) ?? false)
+
+        // Zoom presets: 50%, 100%, 200% + clamping
+        XCTAssertEqual(try XCTUnwrap(pinManager.zoomScale(for: id1)), 1.0, accuracy: 0.001)
+
+        pinManager.setZoomScale(0.5, for: id1)
+        XCTAssertEqual(try XCTUnwrap(pinManager.zoomScale(for: id1)), 0.5, accuracy: 0.001)
+        XCTAssertEqual(ctrl1.viewModel.formattedZoomPercentage, "50%")
+
+        pinManager.setZoomScale(1.0, for: id1)
+        XCTAssertEqual(try XCTUnwrap(pinManager.zoomScale(for: id1)), 1.0, accuracy: 0.001)
+        XCTAssertEqual(ctrl1.viewModel.formattedZoomPercentage, "100%")
+
+        pinManager.setZoomScale(2.0, for: id1)
+        XCTAssertEqual(try XCTUnwrap(pinManager.zoomScale(for: id1)), 2.0, accuracy: 0.001)
+        XCTAssertEqual(ctrl1.viewModel.formattedZoomPercentage, "200%")
+
+        pinManager.setZoomScale(10.0, for: id1)
+        XCTAssertEqual(try XCTUnwrap(pinManager.zoomScale(for: id1)), PinnedFloatingWindowController.maxZoomScale, accuracy: 0.001)
+
+        pinManager.setZoomScale(0.01, for: id1)
+        XCTAssertEqual(try XCTUnwrap(pinManager.zoomScale(for: id1)), PinnedFloatingWindowController.minZoomScale, accuracy: 0.001)
+
+        // Semi-transparent opacity toggle
+        XCTAssertEqual(pinManager.isSemiTransparent(for: id1), false)
+        XCTAssertEqual(ctrl1.window?.alphaValue ?? 0, 1.0, accuracy: 0.01)
+
+        pinManager.toggleSemiTransparent(for: id1)
+        XCTAssertEqual(pinManager.isSemiTransparent(for: id1), true)
+        XCTAssertEqual(ctrl1.window?.alphaValue ?? 0, 0.5, accuracy: 0.01)
+
+        pinManager.toggleSemiTransparent(for: id1)
+        XCTAssertEqual(pinManager.isSemiTransparent(for: id1), false)
+        XCTAssertEqual(ctrl1.window?.alphaValue ?? 0, 1.0, accuracy: 0.01)
+
+        // Visibility toggle
+        XCTAssertTrue(pinManager.arePinnedWindowsVisible)
+        pinManager.togglePinnedWindowsVisibility()
+        XCTAssertFalse(pinManager.arePinnedWindowsVisible)
+        pinManager.togglePinnedWindowsVisibility()
+        XCTAssertTrue(pinManager.arePinnedWindowsVisible)
+
+        // Close single window
+        pinManager.closePinnedWindow(id: id1)
+        XCTAssertEqual(pinManager.pinnedWindowIDs, [id2])
+        XCTAssertNil(pinManager.windowController(for: id1))
+
+        // Close all windows
+        pinManager.closeAllPinnedWindows()
+        XCTAssertTrue(pinManager.pinnedWindowIDs.isEmpty)
+        XCTAssertNil(pinManager.windowController(for: id2))
+    }
+
+    // MARK: - Live Language Switching Across Preferences, Windows, Menus, Pinned & Theme
+
+    func testPreferencesLanguageSwitchingUpdatesAllWindowsMenusAndLocalizedStringsLive() throws {
+        let manager = try XCTUnwrap(coordinator.uiServices.editorWindows as? EditorWindowManager)
+        manager.openPreferences(initialTab: .general)
+        let prefsController = try XCTUnwrap(manager.preferencesController)
+        let vm = prefsController.viewModel
+
+        let uploadsController = UploadsWindowController(
+            system: coordinator.systemServices,
+            coordinator: coordinator
+        )
+        defer { uploadsController.close() }
+
+        let permissionController = PermissionOnboardingWindowController(
+            missingScreenRecording: true,
+            missingAccessibility: true,
+            preferencesStore: preferencesStore,
+            coordinator: coordinator
+        )
+        defer { permissionController.close() }
+
+        let menuManager = try XCTUnwrap(coordinator.uiServices.menuBar as? MenuBarManager)
+        menuManager.install(coordinator: coordinator)
+
+        let pinManager = try XCTUnwrap(coordinator.uiServices.pinnedWindows as? PinnedWindowManager)
+        let pinID = pinManager.pinImage(makeTestImage(), scaleFactor: 2.0, initialFrame: nil, title: nil)
+        let pinController = try XCTUnwrap(pinManager.windowController(for: pinID))
+
+        // 1. Switch to English live
+        vm.setAppLanguage(.english)
+        XCTAssertEqual(preferencesStore.preferences.appLanguage, .english)
+        XCTAssertEqual(LocalizationManager.shared.preferredLanguage, .english)
+        XCTAssertEqual(LocalizationManager.shared.resolvedLanguage, .english)
+        XCTAssertEqual(prefsController.window?.title, "Jiest Preferences")
+        XCTAssertEqual(uploadsController.window?.title, "Cloud Uploads")
+        XCTAssertEqual(permissionController.window?.title, "Jiest Permissions")
+        XCTAssertEqual(pinController.window?.title, "Pinned Window")
+        XCTAssertTrue(menuManager.currentMenu.items.map(\.title).contains("Capture Area"))
+        XCTAssertTrue(menuManager.currentMenu.items.map(\.title).contains("Preferences…"))
+        XCTAssertTrue(pinController.buildContextMenu().items.map(\.title).contains("Semi-transparent"))
+        XCTAssertEqual(BSAppearanceMode.system.displayName, "System")
+        XCTAssertEqual(BSTheme.backdropGradientPresets.first?.name, "Sunset")
+        XCTAssertEqual(PreferencesViewModel.WindowBackgroundKind.solidColor.displayName, "Solid Color")
+        XCTAssertEqual(PreferencesViewModel.templateTokens.first?.label, "Year")
+        XCTAssertEqual(PreferencesViewModel.deeplinkExamples.first?.title, "Area Capture")
+        XCTAssertEqual(PreferencesViewModel.quickShortcutPresets.first?.subtitle, "macOS Fullscreen")
+        XCTAssertEqual(AppLanguage.system.pickerDisplayName(preferredLanguages: ["en-US"]), "Follow System (English)")
+
+        // 2. Switch to Simplified Chinese live (without recreating any controller!)
+        vm.setAppLanguage(.simplifiedChinese)
+        XCTAssertEqual(preferencesStore.preferences.appLanguage, .simplifiedChinese)
+        XCTAssertEqual(LocalizationManager.shared.preferredLanguage, .simplifiedChinese)
+        XCTAssertEqual(LocalizationManager.shared.resolvedLanguage, .simplifiedChinese)
+        XCTAssertEqual(prefsController.window?.title, "Jiest 偏好设置")
+        XCTAssertEqual(uploadsController.window?.title, "云上传记录")
+        XCTAssertEqual(permissionController.window?.title, "Jiest 权限设置")
+        XCTAssertEqual(pinController.window?.title, "置顶贴图")
+        XCTAssertTrue(menuManager.currentMenu.items.map(\.title).contains("区域截图"))
+        XCTAssertTrue(menuManager.currentMenu.items.map(\.title).contains("偏好设置…"))
+        XCTAssertTrue(pinController.buildContextMenu().items.map(\.title).contains("半透明"))
+        XCTAssertEqual(BSAppearanceMode.system.displayName, "跟随系统")
+        XCTAssertEqual(BSTheme.backdropGradientPresets.first?.name, "日落")
+        XCTAssertEqual(PreferencesViewModel.WindowBackgroundKind.solidColor.displayName, "纯色")
+        XCTAssertEqual(PreferencesViewModel.templateTokens.first?.label, "年")
+        XCTAssertEqual(PreferencesViewModel.deeplinkExamples.first?.title, "区域截图")
+        XCTAssertEqual(PreferencesViewModel.quickShortcutPresets.first?.subtitle, "macOS 全屏截图")
+        XCTAssertEqual(AppLanguage.system.pickerDisplayName(preferredLanguages: ["zh-Hans-CN"]), "跟随系统（简体中文）")
+
+        // 3. Switch to Traditional Chinese live
+        vm.setAppLanguage(.traditionalChinese)
+        XCTAssertEqual(preferencesStore.preferences.appLanguage, .traditionalChinese)
+        XCTAssertEqual(LocalizationManager.shared.preferredLanguage, .traditionalChinese)
+        XCTAssertEqual(LocalizationManager.shared.resolvedLanguage, .traditionalChinese)
+        XCTAssertEqual(prefsController.window?.title, "Jiest 偏好設定")
+        XCTAssertEqual(uploadsController.window?.title, "雲端上傳紀錄")
+        XCTAssertEqual(permissionController.window?.title, "Jiest 權限設定")
+        XCTAssertEqual(pinController.window?.title, "釘選視窗")
+        XCTAssertTrue(menuManager.currentMenu.items.map(\.title).contains("區域截圖"))
+        XCTAssertTrue(menuManager.currentMenu.items.map(\.title).contains("偏好設定…"))
+        XCTAssertTrue(pinController.buildContextMenu().items.map(\.title).contains("半透明"))
+        XCTAssertEqual(BSAppearanceMode.system.displayName, "跟隨系統")
+        XCTAssertEqual(BSTheme.backdropGradientPresets.first?.name, "日落")
+        XCTAssertEqual(PreferencesViewModel.WindowBackgroundKind.solidColor.displayName, "純色")
+        XCTAssertEqual(PreferencesViewModel.templateTokens.first?.label, "年")
+        XCTAssertEqual(PreferencesViewModel.deeplinkExamples.first?.title, "區域截圖")
+        XCTAssertEqual(PreferencesViewModel.quickShortcutPresets.first?.subtitle, "macOS 全螢幕截圖")
+        XCTAssertEqual(AppLanguage.system.pickerDisplayName(preferredLanguages: ["zh-Hant-TW"]), "跟隨系統（繁體中文）")
+
+        // 4. Switch back to Follow System live
+        vm.setAppLanguage(.system)
+        let expectedSystemResolved = AppLanguage.resolve(preference: .system)
+        XCTAssertEqual(preferencesStore.preferences.appLanguage, .system)
+        XCTAssertEqual(LocalizationManager.shared.preferredLanguage, .system)
+        XCTAssertEqual(LocalizationManager.shared.resolvedLanguage, expectedSystemResolved)
+        XCTAssertEqual(prefsController.window?.title, L10n.tr("preferences.window_title", language: expectedSystemResolved))
+        XCTAssertEqual(uploadsController.window?.title, L10n.tr("uploads.window_title", language: expectedSystemResolved))
+        XCTAssertEqual(permissionController.window?.title, L10n.tr("permissions.window_title", language: expectedSystemResolved))
+        XCTAssertEqual(pinController.window?.title, L10n.tr("pinned.menu.title", language: expectedSystemResolved))
+    }
+
+    // MARK: - Preferences Tab Full-Tile Hit-Testing Regression
+
+    func testPreferencesTabEmptyCornerHitTestAndClickSwitchesTabs() throws {
+        let controller = PreferencesWindowController(
+            initialTab: .general,
+            preferencesStore: preferencesStore,
+            tools: coordinator.toolsServices,
+            system: coordinator.systemServices,
+            coordinator: coordinator
+        )
+        defer {
+            controller.window?.orderOut(nil)
+            controller.close()
+        }
+
+        let window = try XCTUnwrap(controller.window)
+        let contentView = try XCTUnwrap(window.contentView)
+
+        window.alphaValue = 0.0
+        window.orderBack(nil)
+        window.layoutIfNeeded()
+        contentView.layoutSubtreeIfNeeded()
+        window.displayIfNeeded()
+        RunLoop.main.run(until: Date().addingTimeInterval(0.1))
+
+        // Locate all 4 hosted Preferences tab buttons (4 KeyViewProxy / _FocusRingView frames in the top tab bar)
+        let focusRingViews = contentView.subviews.filter { String(describing: type(of: $0)).contains("FocusRingView") }
+            .sorted { $0.frame.minX < $1.frame.minX }
+        let keyProxies = contentView.subviews.filter { String(describing: type(of: $0)).contains("KeyViewProxy") }
+            .sorted { $0.frame.minX < $1.frame.minX }
+
+        let tabViews = !keyProxies.isEmpty ? keyProxies : focusRingViews
+        XCTAssertEqual(
+            tabViews.count,
+            PreferencesTab.allCases.count,
+            "Expected 4 hosted tab button proxies in top bar; subviews=\(contentView.subviews.map { "\(type(of: $0)):\($0.frame)" })"
+        )
+
+        var tabFramesInWindow: [PreferencesTab: CGRect] = [:]
+        for (tab, proxyView) in zip(PreferencesTab.allCases, tabViews) {
+            let rectInWindow = proxyView.convert(proxyView.bounds, to: nil)
+            XCTAssertGreaterThanOrEqual(rectInWindow.width, 104, "Tab \(tab.rawValue) width should be at least 104pt (got \(rectInWindow))")
+            XCTAssertEqual(rectInWindow.height, 50, accuracy: 2.0, "Tab \(tab.rawValue) height should be 50pt (got \(rectInWindow))")
+            tabFramesInWindow[tab] = rectInWindow
+        }
+
+        // Click empty corner & edge-padding areas (well outside centered icon/text glyphs) across all 4 tabs
+        let targetSequence: [(tab: PreferencesTab, pointInRect: (CGRect) -> CGPoint)] = [
+            (.saveAndExport, { CGPoint(x: $0.minX + 6, y: $0.minY + 6) }),
+            (.hotkeys, { CGPoint(x: $0.maxX - 6, y: $0.minY + 6) }),
+            (.advanced, { CGPoint(x: $0.minX + 6, y: $0.maxY - 6) }),
+            (.general, { CGPoint(x: $0.maxX - 6, y: $0.maxY - 6) }),
+            (.saveAndExport, { CGPoint(x: $0.minX + 8, y: $0.midY) }),
+            (.advanced, { CGPoint(x: $0.maxX - 8, y: $0.midY) })
+        ]
+
+        for step in targetSequence {
+            XCTAssertNotEqual(controller.viewModel.selectedTab, step.tab, "Tab \(step.tab.rawValue) should start unselected")
+            let rectInWindow = try XCTUnwrap(tabFramesInWindow[step.tab])
+            let windowPoint = step.pointInRect(rectInWindow)
+            let hitPoint = contentView.superview.map { $0.convert(windowPoint, from: nil) } ?? windowPoint
+            let hitView = contentView.hitTest(hitPoint)
+
+            XCTAssertNotNil(hitView, "Empty corner of unselected tab \(step.tab.rawValue) must be hit-testable")
+            XCTAssertFalse(
+                hitView is NSVisualEffectView,
+                "Empty corner of unselected tab \(step.tab.rawValue) must not pass through to background NSVisualEffectView (got \(String(describing: hitView)))"
+            )
+
+            // Dispatch actual AppKit leftMouseDown + leftMouseUp at the empty corner point
+            let now = ProcessInfo.processInfo.systemUptime
+            let down = try XCTUnwrap(
+                NSEvent.mouseEvent(
+                    with: .leftMouseDown,
+                    location: windowPoint,
+                    modifierFlags: [],
+                    timestamp: now,
+                    windowNumber: window.windowNumber,
+                    context: nil,
+                    eventNumber: 100,
+                    clickCount: 1,
+                    pressure: 1.0
+                )
+            )
+            let up = try XCTUnwrap(
+                NSEvent.mouseEvent(
+                    with: .leftMouseUp,
+                    location: windowPoint,
+                    modifierFlags: [],
+                    timestamp: now + 0.01,
+                    windowNumber: window.windowNumber,
+                    context: nil,
+                    eventNumber: 101,
+                    clickCount: 1,
+                    pressure: 0.0
+                )
+            )
+            window.sendEvent(down)
+            window.sendEvent(up)
+            RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+
+            XCTAssertEqual(
+                controller.viewModel.selectedTab,
+                step.tab,
+                "Clicking empty corner of unselected tab \(step.tab.rawValue) at \(windowPoint) (frame=\(rectInWindow), hitView=\(String(describing: hitView))) must switch selectedTab"
+            )
+        }
+    }
+
+    func testBSToolbarIconButtonEmptyCornerClickTriggersAction() throws {
+        var clickCount = 0
+        let rootView = Button {
+            clickCount += 1
+        } label: {
+            Image(systemName: "pin")
+                .font(.system(size: 11))
+                .frame(width: 80, height: 40)
+        }
+        .buttonStyle(BSToolbarIconButtonStyle(isSelected: false, compact: true))
+        .padding(10)
+
+        let window = NSWindow(
+            contentRect: NSRect(x: 100, y: 100, width: 120, height: 70),
+            styleMask: [.titled, .closable],
+            backing: .buffered,
+            defer: false
+        )
+        window.isReleasedWhenClosed = false
+        let hosting = NSHostingController(rootView: rootView)
+        hosting.sizingOptions = []
+        window.contentViewController = hosting
+        window.setContentSize(NSSize(width: 120, height: 70))
+        window.alphaValue = 0.0
+        window.orderBack(nil)
+        defer {
+            window.orderOut(nil)
+            window.close()
+        }
+
+        let contentView = try XCTUnwrap(window.contentView)
+        window.layoutIfNeeded()
+        contentView.layoutSubtreeIfNeeded()
+        window.displayIfNeeded()
+        RunLoop.main.run(until: Date().addingTimeInterval(0.08))
+
+        // Button occupies centered ~90x48 box inside 120x70 content view -> click empty top-left corner inside the button
+        let buttonProxies = contentView.subviews.filter { String(describing: type(of: $0)).contains("KeyViewProxy") }
+        let buttonRectInWindow: CGRect
+        if let proxy = buttonProxies.first {
+            buttonRectInWindow = proxy.convert(proxy.bounds, to: nil)
+        } else {
+            buttonRectInWindow = CGRect(x: 15, y: 11, width: 90, height: 48)
+        }
+        let emptyCorner = CGPoint(x: buttonRectInWindow.minX + 5, y: buttonRectInWindow.minY + 5)
+
+        let now = ProcessInfo.processInfo.systemUptime
+        let down = try XCTUnwrap(
+            NSEvent.mouseEvent(
+                with: .leftMouseDown,
+                location: emptyCorner,
+                modifierFlags: [],
+                timestamp: now,
+                windowNumber: window.windowNumber,
+                context: nil,
+                eventNumber: 200,
+                clickCount: 1,
+                pressure: 1.0
+            )
+        )
+        let up = try XCTUnwrap(
+            NSEvent.mouseEvent(
+                with: .leftMouseUp,
+                location: emptyCorner,
+                modifierFlags: [],
+                timestamp: now + 0.01,
+                windowNumber: window.windowNumber,
+                context: nil,
+                eventNumber: 201,
+                clickCount: 1,
+                pressure: 0.0
+            )
+        )
+        window.sendEvent(down)
+        window.sendEvent(up)
+        RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+
+        XCTAssertEqual(clickCount, 1, "Clicking empty corner of unselected BSToolbarIconButtonStyle must fire its action")
+    }
+
+    func testAreaPostActionThreeOptionsSegmentedControlLocalizationAndPersistence() throws {
+        XCTAssertEqual(AreaPostAction.allCases, [.editor, .thumbnail, .none])
+
+        LocalizationManager.shared.apply(language: .simplifiedChinese)
+        XCTAssertEqual(AreaPostAction.allCases.map(\.displayName), ["编辑器", "缩略图预览", "不显示"])
+        XCTAssertEqual(L10n.tr("preferences.general.after_area_crop_show"), "区域截图后显示")
+
+        LocalizationManager.shared.apply(language: .traditionalChinese)
+        XCTAssertEqual(AreaPostAction.allCases.map(\.displayName), ["編輯器", "縮圖預覽", "不顯示"])
+
+        LocalizationManager.shared.apply(language: .english)
+        XCTAssertEqual(AreaPostAction.allCases.map(\.displayName), ["Editor", "Thumbnail", "None"])
+
+        // Verify General Preferences Tab renders a 3-segment NSSegmentedControl for AreaPostAction
+        LocalizationManager.shared.apply(language: .simplifiedChinese)
+        preferencesStore.update { $0.appLanguage = .simplifiedChinese }
+        let controller = PreferencesWindowController(
+            initialTab: .general,
+            preferencesStore: preferencesStore,
+            tools: coordinator.toolsServices,
+            system: coordinator.systemServices,
+            coordinator: coordinator
+        )
+        defer {
+            controller.window?.orderOut(nil)
+            controller.close()
+        }
+
+        let window = try XCTUnwrap(controller.window)
+        let contentView = try XCTUnwrap(window.contentView)
+        window.alphaValue = 0.0
+        window.orderBack(nil)
+        window.layoutIfNeeded()
+        contentView.layoutSubtreeIfNeeded()
+        window.displayIfNeeded()
+        RunLoop.main.run(until: Date().addingTimeInterval(0.1))
+
+        func collectSegmentedControls(in root: NSView) -> [NSSegmentedControl] {
+            var found: [NSSegmentedControl] = []
+            if let seg = root as? NSSegmentedControl {
+                found.append(seg)
+            }
+            for sub in root.subviews {
+                found.append(contentsOf: collectSegmentedControls(in: sub))
+            }
+            return found
+        }
+
+        let segmentedControls = collectSegmentedControls(in: contentView)
+        let areaPostControl = segmentedControls.first { control in
+            control.segmentCount == 3
+                && control.label(forSegment: 0) == "编辑器"
+                && control.label(forSegment: 1) == "缩略图预览"
+                && control.label(forSegment: 2) == "不显示"
+        }
+        let verifiedControl = try XCTUnwrap(areaPostControl, "Expected 3-segment control [编辑器/缩略图预览/不显示] in General Preferences")
+        XCTAssertGreaterThanOrEqual(verifiedControl.frame.width, 240)
+
+        // Persist `.none` through PreferencesViewModel and reload from UserDefaults
+        controller.viewModel.mutate { $0.areaPostAction = AreaPostAction.none }
+        let reloaded = PreferencesStore(userDefaults: defaults)
+        XCTAssertEqual(reloaded.preferences.areaPostAction, AreaPostAction.none)
+    }
+}

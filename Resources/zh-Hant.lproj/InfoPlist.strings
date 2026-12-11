@@ -1,0 +1,9 @@
+/* Localized Info.plist privacy descriptions & metadata — 繁體中文 */
+
+"NSScreenCaptureUsageDescription" = "Jiest 需要「螢幕錄製」權限以擷取螢幕、視窗、區域、捲動長圖，以及進行螢幕取色與像素測量。";
+"NSAccessibilityUsageDescription" = "Jiest 需要「輔助使用」權限以支援全域快速鍵、視窗偵測與自動捲動截圖。";
+"NSAppleEventsUsageDescription" = "Jiest 使用 Apple Events 在需要時與其他應用程式整合並自動化捲動截圖。";
+"NSDesktopFolderUsageDescription" = "當桌面設為預設儲存資料夾時，Jiest 會將截圖儲存至您的「桌面」。";
+"NSDocumentsFolderUsageDescription" = "當設定為儲存資料夾時，Jiest 會將截圖儲存至您的「文件」資料夾。";
+"NSDownloadsFolderUsageDescription" = "當設定為儲存資料夾時，Jiest 會將截圖儲存至您的「下載項目」資料夾。";
+"NSHumanReadableCopyright" = "版權所有 © 2026 Jiest。保留一切權利。";

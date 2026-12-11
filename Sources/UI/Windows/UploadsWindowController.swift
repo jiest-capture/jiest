@@ -1,0 +1,288 @@
+import AppKit
+import Combine
+import Foundation
+import SwiftUI
+
+// MARK: - Uploads History ViewModel
+
+@MainActor
+final class UploadsViewModel: ObservableObject {
+    @Published var records: [UploadRecord] = []
+    @Published var searchQuery: String = ""
+    @Published var isLoading: Bool = false
+
+    private let system: SystemModuleServices
+    private weak var coordinator: (any AppCoordinating)?
+
+    init(system: SystemModuleServices, coordinator: (any AppCoordinating)?) {
+        self.system = system
+        self.coordinator = coordinator
+    }
+
+    var filteredRecords: [UploadRecord] {
+        let q = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !q.isEmpty else { return records }
+        return records.filter {
+            $0.filename.lowercased().contains(q)
+                || $0.publicURL.absoluteString.lowercased().contains(q)
+                || $0.bucket.lowercased().contains(q)
+        }
+    }
+
+    func reload() {
+        let service = system.s3Upload
+        isLoading = true
+        Task { @MainActor [weak self] in
+            let fetched = await service.listUploadRecords()
+            guard let self else { return }
+            self.records = fetched.sorted { $0.uploadedAt > $1.uploadedAt }
+            self.isLoading = false
+        }
+    }
+
+    func copyLink(for record: UploadRecord) {
+        system.exportClipboard.copyTextToClipboard(record.publicURL.absoluteString)
+        coordinator?.uiServices.editorWindows.showHUDNotification(
+            title: L10n.tr("hud.copied_upload_link"),
+            subtitle: record.publicURL.absoluteString,
+            systemImage: "link",
+            actionTitle: nil,
+            onAction: nil
+        )
+    }
+
+    func openInBrowser(_ record: UploadRecord) {
+        guard !UIRuntimeEnvironment.isUnitTestHost else { return }
+        NSWorkspace.shared.open(record.publicURL)
+    }
+
+    func deleteRecord(_ record: UploadRecord) {
+        let service = system.s3Upload
+        Task { @MainActor [weak self] in
+            await service.deleteUploadRecord(id: record.id)
+            self?.records.removeAll { $0.id == record.id }
+        }
+    }
+
+    func openS3Preferences() {
+        coordinator?.showPreferences(tab: .saveAndExport)
+    }
+}
+
+// MARK: - Uploads Window Controller (`jiest://uploads`, SPEC §11.5)
+
+@MainActor
+final class UploadsWindowController: NSWindowController {
+    static let defaultContentSize = NSSize(width: 620, height: 420)
+
+    let viewModel: UploadsViewModel
+    private var languageCancellable: AnyCancellable?
+
+    init(system: SystemModuleServices, coordinator: (any AppCoordinating)?) {
+        let vm = UploadsViewModel(system: system, coordinator: coordinator)
+        self.viewModel = vm
+
+        let contentRect = NSRect(origin: .zero, size: Self.defaultContentSize)
+        let window = NSWindow(
+            contentRect: contentRect,
+            styleMask: [.titled, .closable, .miniaturizable, .resizable],
+            backing: .buffered,
+            defer: false
+        )
+        window.title = L10n.tr("uploads.window_title")
+        window.isReleasedWhenClosed = false
+        window.contentMinSize = NSSize(width: 500, height: 320)
+
+        super.init(window: window)
+        let hosting = NSHostingController(rootView: UploadsWindowView(viewModel: vm))
+        hosting.sizingOptions = []
+        window.contentViewController = hosting
+        window.setContentSize(Self.defaultContentSize)
+        window.center()
+
+        languageCancellable = NotificationCenter.default.publisher(for: .jiestLanguageDidChange)
+            .sink { [weak self] _ in
+                if Thread.isMainThread {
+                    MainActor.assumeIsolated {
+                        self?.updateLocalizedWindowTitle()
+                    }
+                } else {
+                    Task { @MainActor [weak self] in
+                        self?.updateLocalizedWindowTitle()
+                    }
+                }
+            }
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    func updateLocalizedWindowTitle() {
+        window?.title = L10n.tr("uploads.window_title")
+    }
+
+    func present() {
+        updateLocalizedWindowTitle()
+        viewModel.reload()
+        guard !UIRuntimeEnvironment.isUnitTestHost else { return }
+        NSApp.activate(ignoringOtherApps: true)
+        window?.makeKeyAndOrderFront(nil)
+    }
+}
+
+// MARK: - Uploads SwiftUI View
+
+private struct UploadsWindowView: View {
+    @ObservedObject var viewModel: UploadsViewModel
+    @ObservedObject private var localization = LocalizationManager.shared
+
+    private func formattedDate(_ date: Date) -> String {
+        let fmt = DateFormatter()
+        fmt.dateStyle = .medium
+        fmt.timeStyle = .short
+        fmt.locale = localization.resolvedLanguage.locale
+        return fmt.string(from: date)
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            HStack(spacing: 8) {
+                HStack(spacing: 6) {
+                    Image(systemName: "magnifyingglass")
+                        .font(.system(size: 11))
+                        .foregroundStyle(.secondary)
+                    TextField(L10n.tr("uploads.search_placeholder"), text: $viewModel.searchQuery)
+                        .textFieldStyle(.plain)
+                        .font(.system(size: 12))
+                }
+                .padding(.horizontal, 8)
+                .padding(.vertical, 5)
+                .background(
+                    RoundedRectangle(cornerRadius: BSTheme.cornerRadiusSmall, style: .continuous)
+                        .fill(Color.primary.opacity(0.06))
+                )
+
+                Button {
+                    viewModel.reload()
+                } label: {
+                    Image(systemName: "arrow.clockwise")
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .help(L10n.tr("uploads.refresh_help"))
+
+                Button(L10n.tr("uploads.s3_settings")) {
+                    viewModel.openS3Preferences()
+                }
+                .controlSize(.small)
+                .fixedSize()
+            }
+            .padding(12)
+
+            Divider()
+
+            if viewModel.filteredRecords.isEmpty && !viewModel.isLoading {
+                VStack(spacing: 10) {
+                    Spacer()
+                    Image(systemName: "icloud.and.arrow.up")
+                        .font(.system(size: 36, weight: .light))
+                        .foregroundStyle(.tertiary)
+                    Text(L10n.tr("uploads.empty_title"))
+                        .font(.system(size: 14, weight: .semibold))
+                    Text(L10n.tr("uploads.empty_subtitle"))
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(.secondary)
+                        .multilineTextAlignment(.center)
+                        .frame(maxWidth: 360)
+                    Button(L10n.tr("uploads.configure_button")) {
+                        viewModel.openS3Preferences()
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+                    .fixedSize()
+                    Spacer()
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                List {
+                    ForEach(viewModel.filteredRecords) { record in
+                        uploadRow(record)
+                    }
+                }
+                .listStyle(.inset)
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .environment(\.locale, localization.resolvedLanguage.locale)
+        .onAppear {
+            viewModel.reload()
+        }
+    }
+
+    private func uploadRow(_ record: UploadRecord) -> some View {
+        HStack(spacing: 12) {
+            ZStack {
+                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                    .fill(Color.accentColor.opacity(0.12))
+                Image(systemName: "photo")
+                    .font(.system(size: 15))
+                    .foregroundStyle(Color.accentColor)
+            }
+            .frame(width: 38, height: 34)
+
+            VStack(alignment: .leading, spacing: 2) {
+                Text(record.filename)
+                    .font(.system(size: 12.5, weight: .semibold))
+                    .lineLimit(1)
+                Text(record.publicURL.absoluteString)
+                    .font(.system(size: 10.5, design: .monospaced))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                HStack(spacing: 8) {
+                    Text(formattedDate(record.uploadedAt))
+                    Text("•")
+                    Text(ByteCountFormatter.string(fromByteCount: Int64(record.byteCount), countStyle: .file))
+                    Text("•")
+                    Text(record.bucket)
+                }
+                .font(.system(size: 10))
+                .foregroundStyle(.tertiary)
+            }
+
+            Spacer()
+
+            HStack(spacing: 4) {
+                Button {
+                    viewModel.copyLink(for: record)
+                } label: {
+                    Image(systemName: "link")
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .help(L10n.tr("uploads.copy_link_help"))
+
+                Button {
+                    viewModel.openInBrowser(record)
+                } label: {
+                    Image(systemName: "safari")
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .help(L10n.tr("uploads.open_browser_help"))
+
+                Button(role: .destructive) {
+                    viewModel.deleteRecord(record)
+                } label: {
+                    Image(systemName: "trash")
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .help(L10n.tr("uploads.delete_record_help"))
+            }
+        }
+        .padding(.vertical, 4)
+    }
+}

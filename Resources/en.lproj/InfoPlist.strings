@@ -1,0 +1,9 @@
+/* Localized Info.plist privacy descriptions & metadata — English */
+
+"NSScreenCaptureUsageDescription" = "Jiest needs Screen Recording permission to capture your screen, windows, areas, scrolling pages, color values, and measurements.";
+"NSAccessibilityUsageDescription" = "Jiest uses Accessibility permission for global hotkeys, window detection, and scrolling capture automation.";
+"NSAppleEventsUsageDescription" = "Jiest uses Apple Events to integrate with apps and automate scrolling captures when requested.";
+"NSDesktopFolderUsageDescription" = "Jiest saves captured screenshots to your Desktop when configured as the default save folder.";
+"NSDocumentsFolderUsageDescription" = "Jiest saves captured screenshots to your Documents folder when configured.";
+"NSDownloadsFolderUsageDescription" = "Jiest saves captured screenshots to your Downloads folder when configured.";
+"NSHumanReadableCopyright" = "Copyright © 2026 Jiest. All rights reserved.";
