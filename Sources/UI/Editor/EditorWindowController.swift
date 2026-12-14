@@ -30,13 +30,16 @@ final class EditorNSWindow: NSWindow {
 
 @MainActor
 final class EditorWindowController: NSWindowController, NSWindowDelegate, NSMenuItemValidation {
-    static let minimumWindowSize = NSSize(width: 1160, height: 480)
+    static let minimumWindowSize = NSSize(width: 820, height: 480)
     static let mosaicGranularityDigitPresets: [Int] = [4, 8, 12, 16, 20, 24, 30, 38, 48]
 
     let viewModel: EditorViewModel
     let canvasView: NSView
     var onWindowClosed: (@MainActor () -> Void)?
+    var onWindowDidBecomeKey: (@MainActor () -> Void)?
     private(set) var isWindowClosed: Bool = false
+    private var hasCopiedOnClose: Bool = false
+    private var widthExpandedForBackdrop: CGFloat = 0
 
     var session: any CanvasSessionControlling { viewModel.session }
 
@@ -46,7 +49,8 @@ final class EditorWindowController: NSWindowController, NSWindowDelegate, NSMenu
         canvas: CanvasModuleServices,
         tools: ToolsModuleServices,
         system: SystemModuleServices,
-        coordinator: (any AppCoordinating)?
+        coordinator: (any AppCoordinating)?,
+        initialFrameOverride: NSRect? = nil
     ) {
         let vm = EditorViewModel(
             session: session,
@@ -59,11 +63,18 @@ final class EditorWindowController: NSWindowController, NSWindowDelegate, NSMenu
         self.viewModel = vm
         self.canvasView = canvas.sessionProvider.makeCanvasView(for: session)
 
-        let frame = Self.computeInitialFrame(
-            for: session.document,
-            largerWindow: preferencesStore.preferences.largerDefaultWindow
-        )
-        let styleMask: NSWindow.StyleMask = [.titled, .closable, .miniaturizable, .resizable]
+        let frame: NSRect
+        if let overrideFrame = initialFrameOverride,
+           overrideFrame.width >= 600,
+           overrideFrame.height >= 420 {
+            frame = overrideFrame
+        } else {
+            frame = Self.computeInitialFrame(
+                for: session.document,
+                largerWindow: preferencesStore.preferences.largerDefaultWindow
+            )
+        }
+        let styleMask: NSWindow.StyleMask = [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView]
         let contentRect = NSWindow.contentRect(forFrameRect: frame, styleMask: styleMask)
         let window = EditorNSWindow(
             contentRect: contentRect,
@@ -73,7 +84,8 @@ final class EditorWindowController: NSWindowController, NSWindowDelegate, NSMenu
         )
         window.title = Self.windowTitle(for: session.document)
         window.titleVisibility = .hidden
-        window.titlebarAppearsTransparent = false
+        window.titlebarAppearsTransparent = true
+        window.isMovableByWindowBackground = false
         window.isReleasedWhenClosed = false
         window.minSize = Self.minimumWindowSize
         window.level = preferencesStore.preferences.mainWindowAlwaysOnTop ? .floating : .normal
@@ -86,8 +98,9 @@ final class EditorWindowController: NSWindowController, NSWindowDelegate, NSMenu
         let rootView = EditorRootView(viewModel: vm, canvasView: canvasView)
         let hosting = NSHostingController(rootView: rootView)
         hosting.sizingOptions = []
+        hosting.safeAreaRegions = []
         window.contentViewController = hosting
-        window.setFrame(frame, display: true)
+        window.setFrame(frame, display: false)
 
         window.onKeyDownHandler = { [weak self] event in
             self?.handleKeyDown(event) ?? false
@@ -103,12 +116,17 @@ final class EditorWindowController: NSWindowController, NSWindowDelegate, NSMenu
             guard let self, let win = self.window else { return }
             let target = Self.computeInitialFrame(for: self.session.document, largerWindow: isLarger)
             win.setFrame(target, display: true, animate: !UIRuntimeEnvironment.isUnitTestHost)
+            (self.canvasView as? CanvasContainerScrollView)?.scheduleInitialFitIfOversized()
+            win.contentView?.layoutSubtreeIfNeeded()
         }
         vm.onCommitPendingInlineEdits = { [weak self] in
             (self?.canvasView as? CanvasContainerScrollView)?.canvasView.commitInlineTextEditing()
         }
         vm.onRequestCloseWindow = { [weak self] in
             self?.closeEditorWindow()
+        }
+        vm.onBackdropInspectorVisibilityChanged = { [weak self] isVisible in
+            self?.adjustWindowForBackdropInspector(isVisible: isVisible)
         }
 
         if !UIRuntimeEnvironment.isUnitTestHost {
@@ -150,17 +168,51 @@ final class EditorWindowController: NSWindowController, NSWindowDelegate, NSMenu
     func presentWindow() {
         guard let window else { return }
         isWindowClosed = false
+        hasCopiedOnClose = false
         window.title = Self.windowTitle(for: session.document)
+        if let scrollView = canvasView as? CanvasContainerScrollView {
+            scrollView.scheduleInitialFitIfOversized()
+        }
+        window.contentView?.layoutSubtreeIfNeeded()
         if !UIRuntimeEnvironment.isUnitTestHost {
             EditorMainMenuBuilder.installMainMenu(target: self)
             NSApp.activate(ignoringOtherApps: true)
             window.makeKeyAndOrderFront(nil)
             window.makeFirstResponder(canvasView)
+
+            // Re-run initial fit after makeKeyAndOrderFront and on the next RunLoop tick so
+            // SwiftUI's NSHostingController toolbar/inspector layout and NSWindow screen clamping
+            // have settled to the final visible scroll viewport.
+            if let scrollView = canvasView as? CanvasContainerScrollView {
+                window.contentView?.layoutSubtreeIfNeeded()
+                scrollView.scheduleInitialFitIfOversized()
+                window.contentView?.layoutSubtreeIfNeeded()
+            }
+            DispatchQueue.main.async { [weak self] in
+                guard let self, !self.isWindowClosed, let win = self.window,
+                      let scrollView = self.canvasView as? CanvasContainerScrollView else { return }
+                win.contentView?.layoutSubtreeIfNeeded()
+                scrollView.scheduleInitialFitIfOversized()
+                win.contentView?.layoutSubtreeIfNeeded()
+            }
         }
     }
 
-    func closeEditorWindow() {
+    private func copyFlattenedImageOnCloseIfNeeded() {
+        guard !hasCopiedOnClose else { return }
+        hasCopiedOnClose = true
         (canvasView as? CanvasContainerScrollView)?.canvasView.commitInlineTextEditing()
+        if !viewModel.consumeDidCopyForPendingClose() {
+            _ = viewModel.copyImage()
+        }
+        let latestDoc = session.document
+        viewModel.system.sessionHistory.updateCurrent(latestDoc)
+        viewModel.coordinator?.uiServices.captureStack.updateDocument(latestDoc)
+    }
+
+    func closeEditorWindow() {
+        copyFlattenedImageOnCloseIfNeeded()
+        viewModel.cancelSmartToolTasks()
         if !isWindowClosed {
             isWindowClosed = true
             onWindowClosed?()
@@ -170,6 +222,8 @@ final class EditorWindowController: NSWindowController, NSWindowDelegate, NSMenu
     }
 
     func windowWillClose(_ notification: Notification) {
+        copyFlattenedImageOnCloseIfNeeded()
+        viewModel.cancelSmartToolTasks()
         if !isWindowClosed {
             isWindowClosed = true
             onWindowClosed?()
@@ -177,6 +231,7 @@ final class EditorWindowController: NSWindowController, NSWindowDelegate, NSMenu
     }
 
     func windowDidBecomeKey(_ notification: Notification) {
+        onWindowDidBecomeKey?()
         if !UIRuntimeEnvironment.isUnitTestHost {
             EditorMainMenuBuilder.installMainMenu(target: self)
         }
@@ -194,13 +249,28 @@ final class EditorWindowController: NSWindowController, NSWindowDelegate, NSMenu
         return L10n.tr("app.editor_title")
     }
 
+    static func resolveTargetScreen(for document: ScreenshotDocument) -> NSScreen? {
+        let screens = NSScreen.screens
+        if let displayID = document.metadata.displayID,
+           let matched = screens.first(where: {
+               ($0.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value == displayID
+           }) {
+            return matched
+        }
+        let mouseLocation = NSEvent.mouseLocation
+        if let mouseScreen = screens.first(where: { NSMouseInRect(mouseLocation, $0.frame, false) }) {
+            return mouseScreen
+        }
+        return NSScreen.main ?? screens.first
+    }
+
     static func computeInitialFrame(for document: ScreenshotDocument, largerWindow: Bool) -> NSRect {
-        let visible = NSScreen.main?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
+        let visible = Self.resolveTargetScreen(for: document)?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
         let paddingX: CGFloat = largerWindow ? 180 : 120
         let paddingY: CGFloat = largerWindow ? 180 : 140
         let scaleBoost: CGFloat = largerWindow ? 1.25 : 1.0
 
-        let minInitialW: CGFloat = largerWindow ? 1240 : 1180
+        let minInitialW: CGFloat = largerWindow ? 1040 : 900
         let desiredW = max(minInitialW, document.pointSize.width * scaleBoost + paddingX)
         let desiredH = max(540, document.pointSize.height * scaleBoost + paddingY)
 
@@ -212,6 +282,59 @@ final class EditorWindowController: NSWindowController, NSWindowDelegate, NSMenu
         let x = visible.midX - width / 2
         let y = visible.midY - height / 2
         return NSRect(x: x, y: y, width: width, height: height)
+    }
+
+    /// Smoothly expands/restores window width when toggling the 278pt Backdrop inspector, clamped to screen bounds.
+    func adjustWindowForBackdropInspector(isVisible: Bool) {
+        guard let win = window, !isWindowClosed else { return }
+        let visible = win.screen?.visibleFrame
+            ?? Self.resolveTargetScreen(for: session.document)?.visibleFrame
+            ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
+        let inspectorWidth = BSTheme.backdropInspectorWidth
+        let currentFrame = win.frame
+        let shouldAnimate = !UIRuntimeEnvironment.isUnitTestHost
+
+        if isVisible {
+            let comfortableMinWidth = max(
+                Self.minimumWindowSize.width + inspectorWidth,
+                min(session.document.pointSize.width + inspectorWidth + 80, visible.width)
+            )
+            if currentFrame.width < comfortableMinWidth {
+                let desiredWidth = min(visible.width, max(currentFrame.width + inspectorWidth, comfortableMinWidth))
+                let delta = max(0, desiredWidth - currentFrame.width)
+                if delta > 1 {
+                    widthExpandedForBackdrop = delta
+                    let clampedX = max(visible.minX, min(currentFrame.origin.x, visible.maxX - desiredWidth))
+                    let targetFrame = NSRect(
+                        x: clampedX,
+                        y: currentFrame.origin.y,
+                        width: desiredWidth,
+                        height: currentFrame.height
+                    )
+                    win.setFrame(targetFrame, display: true, animate: shouldAnimate)
+                }
+            }
+        } else if widthExpandedForBackdrop > 0 {
+            let restoredWidth = max(Self.minimumWindowSize.width, currentFrame.width - widthExpandedForBackdrop)
+            widthExpandedForBackdrop = 0
+            let targetFrame = NSRect(
+                x: currentFrame.origin.x,
+                y: currentFrame.origin.y,
+                width: restoredWidth,
+                height: currentFrame.height
+            )
+            win.setFrame(targetFrame, display: true, animate: shouldAnimate)
+        }
+
+        win.contentView?.layoutSubtreeIfNeeded()
+        (canvasView as? CanvasContainerScrollView)?.scheduleInitialFitIfOversized()
+        if shouldAnimate {
+            DispatchQueue.main.async { [weak self] in
+                guard let self, !self.isWindowClosed, let activeWin = self.window else { return }
+                activeWin.contentView?.layoutSubtreeIfNeeded()
+                (self.canvasView as? CanvasContainerScrollView)?.scheduleInitialFitIfOversized()
+            }
+        }
     }
 
     // MARK: - Keyboard Dispatch (`SPEC §14.2`)
@@ -230,7 +353,32 @@ final class EditorWindowController: NSWindowController, NSWindowDelegate, NSMenu
         let keyCode = Int(event.keyCode)
 
         if keyCode == kVK_Escape {
+            if viewModel.isCommandPalettePresented {
+                viewModel.isCommandPalettePresented = false
+                return true
+            }
+            if viewModel.isShortcutSheetPresented {
+                viewModel.isShortcutSheetPresented = false
+                return true
+            }
             performEscape()
+            return true
+        }
+
+        if keyCode == kVK_ANSI_K, flags.contains(.command) {
+            viewModel.isCommandPalettePresented.toggle()
+            return true
+        }
+        if keyCode == kVK_ANSI_Slash, flags == [.shift] {
+            viewModel.isShortcutSheetPresented.toggle()
+            return true
+        }
+        if keyCode == kVK_ANSI_C, flags.contains(.command), flags.contains(.option) {
+            _ = session.copySelectedAnnotationStyle()
+            return true
+        }
+        if keyCode == kVK_ANSI_V, flags.contains(.command), flags.contains(.option) {
+            _ = session.pasteStyleToSelectedAnnotations()
             return true
         }
 
@@ -255,9 +403,9 @@ final class EditorWindowController: NSWindowController, NSWindowDelegate, NSMenu
             }
         }
 
-        // Delete / Backspace: delete selected annotation
+        // Delete / Backspace: delete selected annotation(s)
         if (keyCode == kVK_Delete || keyCode == kVK_ForwardDelete), flags.isEmpty {
-            if viewModel.selectedAnnotation != nil {
+            if viewModel.selectedAnnotation != nil || viewModel.selectedAnnotationCount > 0 {
                 session.deleteSelectedAnnotation()
                 return true
             }
@@ -271,7 +419,7 @@ final class EditorWindowController: NSWindowController, NSWindowDelegate, NSMenu
                 return true
             }
             if flags.isEmpty || flags == [.shift] {
-                if viewModel.activeSelectionRect != nil || viewModel.selectedAnnotation != nil {
+                if viewModel.activeSelectionRect != nil || viewModel.selectedAnnotation != nil || viewModel.selectedAnnotationCount > 0 {
                     session.nudgeSelectionOrAnnotation(dx: delta.dx * step, dy: delta.dy * step)
                     return true
                 }
@@ -358,8 +506,13 @@ final class EditorWindowController: NSWindowController, NSWindowDelegate, NSMenu
     }
 
     func performEscape() {
+        if isEditingTextField() {
+            (canvasView as? CanvasContainerScrollView)?.canvasView.commitInlineTextEditing()
+            window?.makeFirstResponder(canvasView)
+            return
+        }
         if viewModel.handleEscapeKey() {
-            window?.orderOut(nil)
+            closeEditorWindow()
         }
     }
 
@@ -376,13 +529,16 @@ final class EditorWindowController: NSWindowController, NSWindowDelegate, NSMenu
     @objc func menuShareImage(_ sender: Any?) { viewModel.shareCurrentImage(relativeTo: window?.contentView) }
     @objc func menuOpenFile(_ sender: Any?) { viewModel.coordinator?.openImageFile(nil) }
     @objc func menuOpenClipboard(_ sender: Any?) { viewModel.coordinator?.openFromClipboard() }
+    @objc func menuOpenInNewWindow(_ sender: Any?) { viewModel.openCurrentDocumentInNewWindow() }
     @objc func menuRestorePrevious(_ sender: Any?) { viewModel.restorePreviousPic() }
     @objc func menuGoToNext(_ sender: Any?) { viewModel.goToNextPic() }
     @objc func menuCloseWindow(_ sender: Any?) { window?.performClose(sender) }
 
-    @objc func menuUndo(_ sender: Any?) { session.undo() }
-    @objc func menuRedo(_ sender: Any?) { session.redo() }
+    @objc func menuUndo(_ sender: Any?) { viewModel.undo() }
+    @objc func menuRedo(_ sender: Any?) { viewModel.redo() }
     @objc func menuResetCrop(_ sender: Any?) { viewModel.resetCrop() }
+    @objc func menuTrimUniformBorders(_ sender: Any?) { viewModel.trimUniformBorders() }
+    @objc func menuExpandCanvas(_ sender: Any?) { viewModel.expandCanvas() }
     @objc func menuRotateCW(_ sender: Any?) { viewModel.rotateClockwise() }
     @objc func menuRotateCCW(_ sender: Any?) { viewModel.rotateCounterclockwise() }
     @objc func menuRasterize(_ sender: Any?) { viewModel.rasterize() }
@@ -471,7 +627,7 @@ final class EditorWindowController: NSWindowController, NSWindowDelegate, NSMenu
              #selector(menuZoomSelectionBottomRight(_:)):
             return viewModel.activeSelectionRect != nil
         case #selector(menuDeleteSelected(_:)):
-            return viewModel.selectedAnnotation != nil
+            return viewModel.selectedAnnotation != nil || viewModel.selectedAnnotationCount > 0
         case #selector(menuConvertRulerToArrow(_:)):
             return viewModel.hasSelectedRuler
         case #selector(menuToggleSnap(_:)):
@@ -543,6 +699,7 @@ enum EditorMainMenuBuilder {
         fileMenu.addItem(makeItem(L10n.tr("main_menu.file.print"), action: #selector(EditorWindowController.menuPrintImage(_:)), key: "p", mods: [.command, .shift], target: target))
         fileMenu.addItem(makeItem(L10n.tr("main_menu.file.share"), action: #selector(EditorWindowController.menuShareImage(_:)), key: "", mods: [], target: target))
         fileMenu.addItem(.separator())
+        fileMenu.addItem(makeItem(L10n.tr("main_menu.file.open_in_new_window"), action: #selector(EditorWindowController.menuOpenInNewWindow(_:)), key: "n", mods: [.command], target: target))
         fileMenu.addItem(makeItem(L10n.tr("main_menu.file.open_file"), action: #selector(EditorWindowController.menuOpenFile(_:)), key: "o", mods: [.command, .shift], target: target))
         fileMenu.addItem(makeItem(L10n.tr("main_menu.file.open_clipboard"), action: #selector(EditorWindowController.menuOpenClipboard(_:)), key: "v", mods: [.command, .shift], target: target))
         fileMenu.addItem(makeItem(L10n.tr("main_menu.file.restore_previous"), action: #selector(EditorWindowController.menuRestorePrevious(_:)), key: "[", mods: [.command], target: target))
@@ -560,6 +717,8 @@ enum EditorMainMenuBuilder {
         editMenu.addItem(makeItem(L10n.tr("main_menu.edit.redo"), action: #selector(EditorWindowController.menuRedo(_:)), key: "z", mods: [.command, .shift], target: target))
         editMenu.addItem(.separator())
         editMenu.addItem(makeItem(L10n.tr("main_menu.edit.reset_crop"), action: #selector(EditorWindowController.menuResetCrop(_:)), key: "", mods: [], target: target))
+        editMenu.addItem(makeItem(L10n.tr("main_menu.edit.trim_uniform_borders"), action: #selector(EditorWindowController.menuTrimUniformBorders(_:)), key: "", mods: [], target: target))
+        editMenu.addItem(makeItem(L10n.tr("main_menu.edit.expand_canvas"), action: #selector(EditorWindowController.menuExpandCanvas(_:)), key: "", mods: [], target: target))
         editMenu.addItem(makeItem(L10n.tr("main_menu.edit.rotate_cw"), action: #selector(EditorWindowController.menuRotateCW(_:)), key: "]", mods: [.command, .shift], target: target))
         editMenu.addItem(makeItem(L10n.tr("main_menu.edit.rotate_ccw"), action: #selector(EditorWindowController.menuRotateCCW(_:)), key: "[", mods: [.command, .shift], target: target))
         editMenu.addItem(makeItem(L10n.tr("main_menu.edit.rasterize"), action: #selector(EditorWindowController.menuRasterize(_:)), key: "r", mods: [.command, .shift], target: target))

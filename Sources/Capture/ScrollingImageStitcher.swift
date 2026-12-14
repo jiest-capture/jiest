@@ -275,6 +275,25 @@ internal struct ScrollingImageStitcher: Sendable {
         accumulatedHeight
     }
 
+    /// Whether at least one stitched frame beyond the initial anchor frame can be undone.
+    var canUndo: Bool {
+        acceptedFrames.count > 1
+    }
+
+    /// Removes the most recently accepted stitched frame so the user can re-align and re-stitch.
+    /// Preserves the initial anchor frame (returns `false` when fewer than 2 frames exist).
+    @discardableResult
+    mutating func undoLastAcceptedFrame() -> Bool {
+        guard acceptedFrames.count > 1, let removed = acceptedFrames.popLast() else {
+            return false
+        }
+        accumulatedHeight = max(0, accumulatedHeight - removed.clampedShiftFromPrevious)
+        frameCount = acceptedFrames.count
+        latestEstimatedTopSticky = acceptedFrames.reduce(0) { max($0, $1.observedTopSticky) }
+        latestEstimatedBottomSticky = acceptedFrames.reduce(0) { max($0, $1.observedBottomSticky) }
+        return true
+    }
+
     /// Fraction of viewport height (`0.2 ... 1.0`) belonging to the inner scrollable body
     /// after excluding detected sticky header and sticky footer bands.
     var effectiveScrollableBodyRatio: CGFloat {
@@ -614,7 +633,7 @@ internal struct ScrollingImageStitcher: Sendable {
         let targetTotalHeight = accumulatedHeight
 
         switch direction {
-        case .down:
+        case .down, .right:
             var slices: [CGImage] = []
             slices.reserveCapacity(n + 1)
 
@@ -800,7 +819,7 @@ internal struct ScrollingImageStitcher: Sendable {
         while yCurr < coreBotInCurr {
             let yPrev: Int
             switch direction {
-            case .down: yPrev = yCurr + shift
+            case .down, .right: yPrev = yCurr + shift
             case .up: yPrev = yCurr - shift
             }
             if yPrev >= 0 && yPrev < prev.height {
@@ -1108,7 +1127,7 @@ internal struct ScrollingImageStitcher: Sendable {
         let prevStart: Int
         let currStart: Int
         switch direction {
-        case .down:
+        case .down, .right:
             prevStart = bodyTop + shift
             currStart = bodyTop
         case .up:
@@ -1219,7 +1238,7 @@ internal struct ScrollingImageStitcher: Sendable {
         let prevStart: Int
         let currStart: Int
         switch direction {
-        case .down:
+        case .down, .right:
             prevStart = bodyTop + shift
             currStart = bodyTop
         case .up:
@@ -1436,7 +1455,7 @@ internal struct ScrollingImageStitcher: Sendable {
         for y in 0..<cap {
             topStat[y] = prev.rowMAD(row: y, to: curr, row: y)
             switch direction {
-            case .down:
+            case .down, .right:
                 topScroll[y] = prev.rowMAD(row: y + shift, to: curr, row: y)
             case .up:
                 topScroll[y] = prev.rowMAD(row: y, to: curr, row: y + shift)
@@ -1451,7 +1470,7 @@ internal struct ScrollingImageStitcher: Sendable {
             let y = h - 1 - b
             botStat[b] = prev.rowMAD(row: y, to: curr, row: y)
             switch direction {
-            case .down:
+            case .down, .right:
                 botScroll[b] = prev.rowMAD(row: y, to: curr, row: y - shift)
             case .up:
                 botScroll[b] = prev.rowMAD(row: y - shift, to: curr, row: y)

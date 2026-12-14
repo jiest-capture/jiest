@@ -17,7 +17,11 @@ struct BackdropInspectorView: View {
 
             ScrollView {
                 VStack(alignment: .leading, spacing: 14) {
+                    presetSection
+                    Divider().opacity(0.5)
                     modeSection
+                    Divider().opacity(0.5)
+                    mockupFrameSection
                     Divider().opacity(0.5)
                     geometrySlidersSection
                     Divider().opacity(0.5)
@@ -29,7 +33,7 @@ struct BackdropInspectorView: View {
             Divider().opacity(0.6)
             footerBar
         }
-        .frame(width: 278)
+        .frame(width: BSTheme.backdropInspectorWidth)
         .background(BSVisualEffectView(material: .sidebar, blendingMode: .withinWindow))
         .environment(\.locale, localization.resolvedLanguage.locale)
     }
@@ -57,6 +61,39 @@ struct BackdropInspectorView: View {
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 9)
+    }
+
+    private var presetSection: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text(L10n.tr("backdrop.presets"))
+                .font(.system(size: 11, weight: .semibold))
+                .foregroundStyle(.secondary)
+            ForEach(viewModel.preferencesStore.preferences.backdropPresets) { preset in
+                Button(preset.name) { viewModel.applyBackdropPreset(preset) }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+            }
+            Button(L10n.tr("backdrop.save_preset")) {
+                viewModel.saveCurrentBackdropPreset(named: L10n.tr("backdrop.custom_preset"))
+            }
+            .buttonStyle(.borderless)
+            .font(.system(size: 11))
+            if !viewModel.preferencesStore.preferences.annotationStylePresets.isEmpty {
+                Text(L10n.tr("editor.style_presets"))
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(.secondary)
+                ForEach(viewModel.preferencesStore.preferences.annotationStylePresets) { preset in
+                    Button(preset.name) { viewModel.applyAnnotationStylePreset(preset) }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                }
+            }
+            Button(L10n.tr("editor.save_style_preset")) {
+                viewModel.saveCurrentAnnotationStylePreset(named: L10n.tr("editor.custom_style_preset"))
+            }
+            .buttonStyle(.borderless)
+            .font(.system(size: 11))
+        }
     }
 
     // MARK: - Background Mode Tabs (Solid / Colormix / Image)
@@ -361,6 +398,103 @@ struct BackdropInspectorView: View {
         }
     }
 
+    // MARK: - Window Mockup Frame
+
+    private enum FramePickerOption: Int, CaseIterable {
+        case none = 0
+        case macOS = 1
+        case browser = 2
+    }
+
+    private var selectedFrameOption: FramePickerOption {
+        switch viewModel.backdrop.frameStyle {
+        case .none: return .none
+        case .macOSWindow: return .macOS
+        case .browserWindow: return .browser
+        }
+    }
+
+    private var mockupFrameSection: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text(L10n.tr("backdrop.frame.title"))
+                .font(.system(size: 11, weight: .semibold))
+                .foregroundStyle(.secondary)
+
+            Picker(
+                L10n.tr("backdrop.frame.title"),
+                selection: Binding(
+                    get: { selectedFrameOption },
+                    set: { option in
+                        switch option {
+                        case .none:
+                            viewModel.setBackdropFrameStyle(.none)
+                        case .macOS:
+                            viewModel.setBackdropFrameStyle(.macOSWindow(title: L10n.tr("app.name"), isDark: false))
+                        case .browser:
+                            viewModel.setBackdropFrameStyle(.browserWindow(urlText: "https://example.com", isDark: false))
+                        }
+                    }
+                )
+            ) {
+                Text(L10n.tr("backdrop.frame.none")).tag(FramePickerOption.none)
+                Text(L10n.tr("backdrop.frame.macos")).tag(FramePickerOption.macOS)
+                Text(L10n.tr("backdrop.frame.browser")).tag(FramePickerOption.browser)
+            }
+            .labelsHidden()
+            .pickerStyle(.segmented)
+            .controlSize(.small)
+
+            switch viewModel.backdrop.frameStyle {
+            case .none:
+                EmptyView()
+            case let .macOSWindow(title, isDark):
+                HStack(spacing: 6) {
+                    TextField(
+                        L10n.tr("backdrop.frame.window_title_placeholder"),
+                        text: Binding(
+                            get: { title },
+                            set: { viewModel.setBackdropFrameStyle(.macOSWindow(title: $0, isDark: isDark)) }
+                        )
+                    )
+                    .textFieldStyle(.roundedBorder)
+                    .controlSize(.small)
+                    Toggle(
+                        L10n.tr("backdrop.frame.dark"),
+                        isOn: Binding(
+                            get: { isDark },
+                            set: { viewModel.setBackdropFrameStyle(.macOSWindow(title: title, isDark: $0)) }
+                        )
+                    )
+                    .toggleStyle(.checkbox)
+                    .controlSize(.small)
+                    .fixedSize()
+                }
+            case let .browserWindow(urlText, isDark):
+                HStack(spacing: 6) {
+                    TextField(
+                        "https://example.com",
+                        text: Binding(
+                            get: { urlText },
+                            set: { viewModel.setBackdropFrameStyle(.browserWindow(urlText: $0, isDark: isDark)) }
+                        )
+                    )
+                    .textFieldStyle(.roundedBorder)
+                    .controlSize(.small)
+                    Toggle(
+                        L10n.tr("backdrop.frame.dark"),
+                        isOn: Binding(
+                            get: { isDark },
+                            set: { viewModel.setBackdropFrameStyle(.browserWindow(urlText: urlText, isDark: $0)) }
+                        )
+                    )
+                    .toggleStyle(.checkbox)
+                    .controlSize(.small)
+                    .fixedSize()
+                }
+            }
+        }
+    }
+
     // MARK: - 5 Backdrop Geometry Sliders (0...20)
 
     private var geometrySlidersSection: some View {
@@ -483,9 +617,15 @@ struct BackdropInspectorView: View {
     // MARK: - Footer
 
     private var footerBar: some View {
-        HStack {
+        HStack(spacing: 6) {
             Button(L10n.tr("common.remove"), role: .destructive) {
                 viewModel.removeBackdrop()
+            }
+            .controlSize(.small)
+            .fixedSize(horizontal: true, vertical: false)
+
+            Button(L10n.tr("common.reset")) {
+                viewModel.resetBackdropToDefaults()
             }
             .controlSize(.small)
             .fixedSize(horizontal: true, vertical: false)
@@ -493,7 +633,7 @@ struct BackdropInspectorView: View {
             Spacer()
 
             Button(L10n.tr("common.done")) {
-                viewModel.isBackdropInspectorVisible = false
+                viewModel.setBackdropInspectorVisible(false)
             }
             .buttonStyle(.borderedProminent)
             .controlSize(.small)

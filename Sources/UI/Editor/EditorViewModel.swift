@@ -5,9 +5,28 @@ import Foundation
 import SwiftUI
 import UniformTypeIdentifiers
 
+/// Mutually exclusive editor popover / inspector surfaces.
+enum EditorPopoverKind: Equatable, Sendable {
+    case backdrop
+    case resize
+    case export
+    case structuredOCR
+    case autoRedact
+    case color
+    case zoom
+}
+
 /// Main state & command coordinator for a single Jiest Editor Window (`SPEC §4, §5, §6`).
 @MainActor
 final class EditorViewModel: ObservableObject {
+    static let maxRecentColorsCount: Int = 6
+    static let minZoomLevel: CGFloat = 0.1
+    static let maxZoomLevel: CGFloat = 16.0
+    static let zoomLogMin: Double = log2(Double(minZoomLevel))
+    static let zoomLogMax: Double = log2(Double(maxZoomLevel))
+    static let zoomPresetLevels: [CGFloat] = [0.25, 0.5, 1.0, 2.0, 4.0, 8.0]
+    private static let recentColorsDefaultsKey = "jiest.editor.recentColorsHex"
+
     let session: any CanvasSessionControlling
     let preferencesStore: PreferencesStore
     let canvas: CanvasModuleServices
@@ -20,6 +39,7 @@ final class EditorViewModel: ObservableObject {
     @Published var activeTool: ToolType
     @Published var style: AnnotationStyle
     @Published var selectedAnnotation: Annotation?
+    @Published var selectedAnnotationCount: Int = 0
     @Published var activeSelectionRect: CGRect?
     @Published var zoomLevel: CGFloat
     @Published var measurementUnit: MeasurementUnit
@@ -36,9 +56,33 @@ final class EditorViewModel: ObservableObject {
     // MARK: - Inspector & Popover Presentation
 
     @Published var isBackdropInspectorVisible: Bool = false
+    @Published var isCommandPalettePresented: Bool = false
+    @Published var isShortcutSheetPresented: Bool = false
+    @Published var isLayerPanelVisible: Bool = false
+    @Published var layerRevision: Int = 0
     @Published var isColorPopoverPresented: Bool = false
     @Published var isZoomPopoverPresented: Bool = false
     @Published var isResizePopoverPresented: Bool = false
+    @Published var isExportPopoverPresented: Bool = false
+    @Published var isAutoRedactPopoverPresented: Bool = false
+    @Published var isStructuredOCRPopoverPresented: Bool = false
+    @Published var recentColors: [BSColor] = []
+
+    // MARK: - Smart Redaction, Structured OCR & Subject Lift State
+
+    @Published var lastDetectedSensitiveRegions: [SensitiveRegion] = []
+    @Published var selectedRedactionRegionIDs: Set<UUID> = []
+    @Published var isScanningRedaction: Bool = false
+    @Published var structuredOCRMode: StructuredOCRMode = .markdownTable
+    @Published var lastStructuredOCRResult: StructuredOCRResult?
+    @Published var isRunningStructuredOCR: Bool = false
+    @Published var liftedSubjectImage: CGImage?
+    @Published var isLiftingSubject: Bool = false
+
+    var isScanningSensitiveRegions: Bool {
+        get { isScanningRedaction }
+        set { isScanningRedaction = newValue }
+    }
 
     // MARK: - Window Preferences
 
@@ -62,17 +106,32 @@ final class EditorViewModel: ObservableObject {
     // MARK: - Counter Label Editing
 
     @Published var counterLabelInput: String = "1"
+    @Published var counterUseAlphabeticSequence: Bool = false
 
     // MARK: - Callbacks to Window Controller
 
     var onAlwaysOnTopChanged: (@MainActor (Bool) -> Void)?
     var onLargerWindowChanged: (@MainActor (Bool) -> Void)?
+    var onBackdropInspectorVisibilityChanged: (@MainActor (Bool) -> Void)?
     var onCommitPendingInlineEdits: (@MainActor () -> Void)?
     var onRequestCloseWindow: (@MainActor () -> Void)?
+    var onRequestOpenInNewWindow: (@MainActor () -> Void)?
+
+    private struct RedactionUndoTransaction {
+        let preBatchIDs: [UUID]
+        let postBatchIDs: [UUID]
+        let stepCount: Int
+    }
 
     private var cancellables: Set<AnyCancellable> = []
     private var isSyncingFromSession = false
     private var lastNonMosaicConcealMode: ConcealMode
+    private var structuredOCRTask: Task<Void, Never>?
+    private var activeStructuredOCRToken: UUID?
+    private var redactionScanTask: Task<Void, Never>?
+    private var subjectLiftTask: Task<Void, Never>?
+    private var undoBatchTransactions: [RedactionUndoTransaction] = []
+    private var redoBatchTransactions: [RedactionUndoTransaction] = []
 
     init(
         session: any CanvasSessionControlling,
@@ -83,6 +142,7 @@ final class EditorViewModel: ObservableObject {
         coordinator: (any AppCoordinating)?
     ) {
         self.session = session
+        session.returnToSelectAfterDrawing = preferencesStore.preferences.returnToSelectAfterDrawing
         self.preferencesStore = preferencesStore
         self.canvas = canvas
         self.tools = tools
@@ -97,6 +157,7 @@ final class EditorViewModel: ObservableObject {
         self.style = initialStyle
         self.lastNonMosaicConcealMode = (initialStyle.concealMode != .mosaic) ? initialStyle.concealMode : .blur
         self.selectedAnnotation = doc.annotations.first { $0.id == session.selectedAnnotationID }
+        self.selectedAnnotationCount = session.selectedAnnotationIDSet.count
         self.activeSelectionRect = session.activeSelectionRect
         self.zoomLevel = session.zoomLevel
         self.measurementUnit = session.measurementUnit
@@ -113,7 +174,8 @@ final class EditorViewModel: ObservableObject {
         self.largerWindow = prefs.largerDefaultWindow
         self.colorFormat = prefs.defaultColorFormat
         self.contrastStandard = prefs.defaultContrastStandard
-        self.counterLabelInput = "\(doc.nextCounterValue)"
+        self.counterUseAlphabeticSequence = session.counterUseAlphabeticSequence
+        self.counterLabelInput = session.nextCounterLabel
 
         if let initialHovered = session.hoveredPixelColor {
             self.hoveredColor = initialHovered
@@ -128,6 +190,7 @@ final class EditorViewModel: ObservableObject {
             }
         }
 
+        self.recentColors = Self.loadRecentColors()
         syncResizeFieldsFromDocument()
         bindStreams()
     }
@@ -187,6 +250,25 @@ final class EditorViewModel: ObservableObject {
                 }
             }
             .store(in: &cancellables)
+
+        let redactionConfigPublisher: AnyPublisher<(AutoRedactionConfig, [CustomRedactionRule]), Never> = preferencesStore.$preferences
+            .map { ($0.autoRedactionConfig, $0.customRedactionRules) }
+            .removeDuplicates { lhs, rhs in lhs.0 == rhs.0 && lhs.1 == rhs.1 }
+            .dropFirst()
+            .receive(on: RunLoop.main)
+            .eraseToAnyPublisher()
+        redactionConfigPublisher
+            .sink { [weak self] _ in
+                guard let self else { return }
+                self.redactionScanTask?.cancel()
+                self.isScanningRedaction = false
+                self.lastDetectedSensitiveRegions = []
+                self.selectedRedactionRegionIDs = []
+                if self.isAutoRedactPopoverPresented {
+                    self.scanSensitiveRegions()
+                }
+            }
+            .store(in: &cancellables)
     }
 
     func syncFromSession() {
@@ -201,6 +283,12 @@ final class EditorViewModel: ObservableObject {
         snapToObjects = session.snapToObjects
         canUndo = session.canUndo
         canRedo = session.canRedo
+        if !session.canUndo && !undoBatchTransactions.isEmpty {
+            undoBatchTransactions.removeAll()
+        }
+        if !session.canRedo && !redoBatchTransactions.isEmpty {
+            redoBatchTransactions.removeAll()
+        }
         canRestorePrevious = system.sessionHistory.canRestorePrevious
         canGoToNext = system.sessionHistory.canGoToNext
         hasCrop = doc.cropRect != nil
@@ -210,6 +298,7 @@ final class EditorViewModel: ObservableObject {
 
         let selected = doc.annotations.first { $0.id == session.selectedAnnotationID }
         selectedAnnotation = selected
+        selectedAnnotationCount = session.selectedAnnotationIDSet.count
         var syncedStyle = selected?.style ?? session.currentStyle
         if let selected {
             switch selected.kind {
@@ -225,14 +314,16 @@ final class EditorViewModel: ObservableObject {
             }
         }
         style = syncedStyle
+        layerRevision &+= 1
         if syncedStyle.concealMode != .mosaic {
             lastNonMosaicConcealMode = syncedStyle.concealMode
         }
 
+        counterUseAlphabeticSequence = session.counterUseAlphabeticSequence
         if case .counter(_, let label, _, _) = selected?.kind {
             counterLabelInput = label
         } else {
-            counterLabelInput = "\(doc.nextCounterValue)"
+            counterLabelInput = session.nextCounterLabel
         }
 
         syncResizeFieldsFromDocument()
@@ -267,6 +358,10 @@ final class EditorViewModel: ObservableObject {
             case .magnifier: return .magnifier
             case .ruler: return .ruler
             case .imageOverlay: return .imageOverlay
+            case .callout: return .callout
+            case .keycap: return .keycap
+            case .watermark: return .watermark
+            case .polyline: return .polyline
             }
         }
         return activeTool
@@ -359,11 +454,53 @@ final class EditorViewModel: ObservableObject {
             isColorPopoverPresented.toggle()
             return
         }
+        session.isToolLocked = false
         session.activeTool = tool
         if tool != .select {
             session.selectedAnnotationID = nil
         }
         syncFromSession()
+    }
+
+    func lockTool(_ tool: ToolType) {
+        session.isToolLocked = true
+        session.activeTool = tool
+        syncFromSession()
+    }
+
+    func applyBackdropPreset(_ preset: BackdropPreset) {
+        var next = preset.backdrop
+        next.isEnabled = true
+        updateBackdrop { current in
+            current = next
+        }
+    }
+
+    func saveCurrentBackdropPreset(named name: String) {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        let preset = BackdropPreset(name: trimmed, backdrop: backdrop, isBuiltIn: false)
+        preferencesStore.update { prefs in
+            prefs.backdropPresets.removeAll { $0.name == trimmed && !$0.isBuiltIn }
+            prefs.backdropPresets.append(preset)
+        }
+    }
+
+    func applyAnnotationStylePreset(_ preset: AnnotationStylePreset) {
+        selectTool(preset.toolType)
+        style = preset.style
+        session.currentStyle = preset.style
+        syncFromSession()
+    }
+
+    func saveCurrentAnnotationStylePreset(named name: String) {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        let preset = AnnotationStylePreset(name: trimmed, toolType: activeTool, style: style)
+        preferencesStore.update { prefs in
+            prefs.annotationStylePresets.removeAll { $0.name == trimmed && $0.toolType == self.activeTool }
+            prefs.annotationStylePresets.append(preset)
+        }
     }
 
     /// Selects the dedicated Mosaic tool (`.conceal` with `concealMode = .mosaic`).
@@ -456,7 +593,75 @@ final class EditorViewModel: ObservableObject {
 
     /// Updates `strokeColor` RGB while preserving the user's chosen `style.opacity`.
     func setStrokeColor(_ color: BSColor) {
-        updateStyle { $0.strokeColor = color.withAlpha(1.0) }
+        let normalized = color.withAlpha(1.0)
+        updateStyle { $0.strokeColor = normalized }
+        recordRecentColor(normalized)
+    }
+
+    func recordRecentColor(_ color: BSColor) {
+        let normalized = color.withAlpha(1.0)
+        let hex = normalized.hexString.uppercased()
+        var updated = recentColors.filter { $0.hexString.uppercased() != hex }
+        updated.insert(normalized, at: 0)
+        if updated.count > Self.maxRecentColorsCount {
+            updated = Array(updated.prefix(Self.maxRecentColorsCount))
+        }
+        recentColors = updated
+        if !UIRuntimeEnvironment.isUnitTestHost {
+            UserDefaults.standard.set(updated.map(\.hexString), forKey: Self.recentColorsDefaultsKey)
+        }
+    }
+
+    private static func loadRecentColors() -> [BSColor] {
+        guard !UIRuntimeEnvironment.isUnitTestHost,
+              let hexes = UserDefaults.standard.stringArray(forKey: recentColorsDefaultsKey) else {
+            return []
+        }
+        var seen: Set<String> = []
+        var loaded: [BSColor] = []
+        for hex in hexes {
+            let key = hex.uppercased()
+            guard !seen.contains(key), let parsed = BSColor(hex: hex) else { continue }
+            seen.insert(key)
+            loaded.append(parsed.withAlpha(1.0))
+            if loaded.count >= maxRecentColorsCount { break }
+        }
+        return loaded
+    }
+
+    /// Toggles high-contrast outer outline for transparent text annotations.
+    func setTextOutline(_ enabled: Bool) {
+        updateStyle { $0.hasTextOutline = enabled }
+    }
+
+    func bringSelectedToFront() {
+        session.bringSelectedToFront()
+        syncFromSession()
+    }
+
+    func bringSelectedForward() {
+        session.bringSelectedForward()
+        syncFromSession()
+    }
+
+    func sendSelectedBackward() {
+        session.sendSelectedBackward()
+        syncFromSession()
+    }
+
+    func sendSelectedToBack() {
+        session.sendSelectedToBack()
+        syncFromSession()
+    }
+
+    func alignSelectedAnnotations(_ alignment: AnnotationAlignment) {
+        session.alignSelectedAnnotations(alignment)
+        syncFromSession()
+    }
+
+    func distributeSelectedAnnotations(_ axis: AnnotationDistributionAxis) {
+        session.distributeSelectedAnnotations(axis)
+        syncFromSession()
     }
 
     /// Updates annotation opacity (`0.1...1.0`) for active style and any selected annotation.
@@ -521,10 +726,37 @@ final class EditorViewModel: ObservableObject {
     }
 
     func overrideCounterLabel(_ label: String) {
-        let trimmed = String(label.prefix(2))
+        let trimmed = String(label.prefix(3))
         counterLabelInput = trimmed
         guard !trimmed.isEmpty else { return }
-        session.overrideSelectedCounterLabel(trimmed)
+        if case .counter = selectedAnnotation?.kind {
+            session.overrideSelectedCounterLabel(trimmed)
+        } else if let numeric = Int(trimmed), numeric >= 1 {
+            session.setNextCounterValue(numeric)
+            syncFromSession()
+        } else if counterUseAlphabeticSequence, let first = trimmed.uppercased().unicodeScalars.first,
+                  first.value >= 65 && first.value <= 90 {
+            session.setNextCounterValue(Int(first.value - 64))
+            syncFromSession()
+        }
+    }
+
+    func setCounterUseAlphabeticSequence(_ enabled: Bool) {
+        session.counterUseAlphabeticSequence = enabled
+        syncFromSession()
+    }
+
+    func trimUniformBorders() {
+        let trimmed = session.trimUniformBorders()
+        syncFromSession()
+        if !trimmed {
+            showHUD(title: L10n.tr("hud.trim_uniform_borders_none"), subtitle: nil, symbol: "crop")
+        }
+    }
+
+    func expandCanvas(padding: CGFloat = 40) {
+        session.expandCanvas(top: padding, left: padding, bottom: padding, right: padding)
+        syncFromSession()
     }
 
     func convertSelectedRulerToDoubleArrow() {
@@ -666,8 +898,18 @@ final class EditorViewModel: ObservableObject {
 
     // MARK: - Zoom
 
+    static func zoomLevelToLogSlider(_ zoom: CGFloat) -> Double {
+        let clamped = min(max(Double(zoom), Double(minZoomLevel)), Double(maxZoomLevel))
+        return log2(clamped)
+    }
+
+    static func logSliderToZoomLevel(_ sliderValue: Double) -> CGFloat {
+        let clamped = min(max(sliderValue, zoomLogMin), zoomLogMax)
+        return min(max(CGFloat(pow(2.0, clamped)), minZoomLevel), maxZoomLevel)
+    }
+
     func setZoomLevel(_ value: CGFloat) {
-        let clamped = min(max(value, 0.1), 16.0)
+        let clamped = min(max(value, Self.minZoomLevel), Self.maxZoomLevel)
         session.zoomLevel = clamped
         zoomLevel = clamped
     }
@@ -792,13 +1034,89 @@ final class EditorViewModel: ObservableObject {
         }
     }
 
-    // MARK: - Backdrop Inspector
+    // MARK: - Unified Popover & Inspector Mutual Exclusion
 
-    func toggleBackdropInspector() {
-        isBackdropInspectorVisible.toggle()
-        if isBackdropInspectorVisible && !backdrop.isEnabled {
+    var hasAnyOpenPopover: Bool {
+        isColorPopoverPresented
+            || isZoomPopoverPresented
+            || isResizePopoverPresented
+            || isExportPopoverPresented
+            || isAutoRedactPopoverPresented
+            || isStructuredOCRPopoverPresented
+    }
+
+    func dismissAllPopovers(except keeping: EditorPopoverKind? = nil) {
+        if keeping != .color && isColorPopoverPresented {
+            isColorPopoverPresented = false
+        }
+        if keeping != .zoom && isZoomPopoverPresented {
+            isZoomPopoverPresented = false
+        }
+        if keeping != .resize && isResizePopoverPresented {
+            isResizePopoverPresented = false
+        }
+        if keeping != .export && isExportPopoverPresented {
+            isExportPopoverPresented = false
+        }
+        if keeping != .autoRedact && isAutoRedactPopoverPresented {
+            isAutoRedactPopoverPresented = false
+        }
+        if keeping != .structuredOCR && isStructuredOCRPopoverPresented {
+            isStructuredOCRPopoverPresented = false
+        }
+        if keeping != .backdrop && isBackdropInspectorVisible {
+            isBackdropInspectorVisible = false
+            onBackdropInspectorVisibilityChanged?(false)
+        }
+    }
+
+    func setBackdropInspectorVisible(_ visible: Bool) {
+        if visible {
+            dismissAllPopovers(except: .backdrop)
+        }
+        guard isBackdropInspectorVisible != visible else { return }
+        isBackdropInspectorVisible = visible
+        if visible && !backdrop.isEnabled {
             updateBackdrop { $0.isEnabled = true }
         }
+        onBackdropInspectorVisibilityChanged?(visible)
+    }
+
+    func toggleBackdropInspector() {
+        setBackdropInspectorVisible(!isBackdropInspectorVisible)
+    }
+
+    func toggleColorPopover() {
+        let next = !isColorPopoverPresented
+        if next {
+            dismissAllPopovers(except: .color)
+        }
+        isColorPopoverPresented = next
+    }
+
+    func toggleZoomPopover() {
+        let next = !isZoomPopoverPresented
+        if next {
+            dismissAllPopovers(except: .zoom)
+        }
+        isZoomPopoverPresented = next
+    }
+
+    func toggleResizePopover() {
+        let next = !isResizePopoverPresented
+        if next {
+            syncResizeFieldsFromDocument()
+            dismissAllPopovers(except: .resize)
+        }
+        isResizePopoverPresented = next
+    }
+
+    func toggleExportPopover() {
+        let next = !isExportPopoverPresented
+        if next {
+            dismissAllPopovers(except: .export)
+        }
+        isExportPopoverPresented = next
     }
 
     func updateBackdrop(_ mutate: (inout BackdropConfig) -> Void) {
@@ -816,7 +1134,7 @@ final class EditorViewModel: ObservableObject {
         session.removeBackdrop()
         preferencesStore.update { $0.defaultBackdrop.isEnabled = false }
         syncFromSession()
-        isBackdropInspectorVisible = false
+        setBackdropInspectorVisible(false)
     }
 
     func randomizeBackdropGradient() {
@@ -908,10 +1226,18 @@ final class EditorViewModel: ObservableObject {
 
     /// Commits any in-progress inline edits, copies the rendered screenshot to the system clipboard,
     /// syncs the edited document to history/capture stack, and closes the editor window.
+    private var didCopyForPendingClose: Bool = false
+
+    func consumeDidCopyForPendingClose() -> Bool {
+        defer { didCopyForPendingClose = false }
+        return didCopyForPendingClose
+    }
+
     @discardableResult
     func finishAndCopyToClipboard() -> Bool {
         onCommitPendingInlineEdits?()
         guard copyImage() else { return false }
+        didCopyForPendingClose = true
         session.selectedAnnotationID = nil
         session.activeSelectionRect = nil
         let latestDoc = session.document
@@ -932,14 +1258,25 @@ final class EditorViewModel: ObservableObject {
         }
     }
 
-    func saveImage() {
+    func saveImage(formatOverride: ImageExportFormat? = nil) {
         do {
             let rendered = try renderCurrentImage()
-            let savedURL = try coordinator?.saveRenderedImage(
-                rendered,
-                metadata: session.document.metadata,
-                customURL: nil
-            )
+            let savedURL: URL?
+            if let coordinator {
+                savedURL = try coordinator.saveDocument(
+                    session.document,
+                    renderedImage: rendered,
+                    customURL: nil,
+                    formatOverride: formatOverride
+                )
+            } else {
+                savedURL = try system.exportClipboard.saveImage(
+                    rendered,
+                    metadata: session.document.metadata,
+                    preferences: preferencesStore.preferences,
+                    customURL: nil
+                )
+            }
             if let savedURL {
                 session.markSaved(at: savedURL)
                 coordinator?.uiServices.menuBar.flashConfirmationIcon()
@@ -952,6 +1289,89 @@ final class EditorViewModel: ObservableObject {
             }
         } catch {
             showHUD(title: L10n.tr("hud.save_failed"), subtitle: error.localizedDescription, symbol: "exclamationmark.triangle")
+        }
+    }
+
+    func exportVectorPDF() {
+        saveImage(formatOverride: .pdf)
+    }
+
+    private var lastChosenSaveFolderURL: URL?
+
+    @discardableResult
+    func saveImage(to directoryURL: URL, formatOverride: ImageExportFormat? = nil) -> URL? {
+        onCommitPendingInlineEdits?()
+        do {
+            let rendered = try renderCurrentImage()
+            let savedURL: URL
+            if let coordinator {
+                savedURL = try coordinator.saveDocument(
+                    session.document,
+                    renderedImage: rendered,
+                    customURL: nil,
+                    formatOverride: formatOverride,
+                    destinationFolderURL: directoryURL
+                )
+            } else {
+                var folderPrefs = preferencesStore.preferences
+                folderPrefs.saveFolderPath = directoryURL.path
+                if let formatOverride {
+                    folderPrefs.saveFormat = formatOverride
+                }
+                savedURL = try system.exportClipboard.saveImage(
+                    rendered,
+                    metadata: session.document.metadata,
+                    preferences: folderPrefs,
+                    customURL: nil
+                )
+            }
+            lastChosenSaveFolderURL = directoryURL
+            session.markSaved(at: savedURL)
+            let latestDoc = session.document
+            system.sessionHistory.updateCurrent(latestDoc)
+            coordinator?.uiServices.captureStack.updateDocument(latestDoc)
+            coordinator?.uiServices.menuBar.flashConfirmationIcon()
+            showHUD(
+                title: L10n.tr("hud.saved"),
+                subtitle: "\(directoryURL.lastPathComponent)/\(savedURL.lastPathComponent)",
+                symbol: "checkmark.circle"
+            )
+            return savedURL
+        } catch {
+            showHUD(title: L10n.tr("hud.save_failed"), subtitle: error.localizedDescription, symbol: "exclamationmark.triangle")
+            return nil
+        }
+    }
+
+    func promptAndSaveToFolder() {
+        onCommitPendingInlineEdits?()
+        guard !UIRuntimeEnvironment.isUnitTestHost else { return }
+
+        let openPanel = NSOpenPanel()
+        openPanel.title = L10n.tr("editor.save_folder_panel.title")
+        openPanel.prompt = L10n.tr("common.save")
+        openPanel.canChooseDirectories = true
+        openPanel.canChooseFiles = false
+        openPanel.canCreateDirectories = true
+        openPanel.allowsMultipleSelection = false
+
+        let fileManager = FileManager.default
+        if let lastFolder = lastChosenSaveFolderURL, fileManager.fileExists(atPath: lastFolder.path) {
+            openPanel.directoryURL = lastFolder
+        } else {
+            let defaultFolder = (preferencesStore.preferences.saveFolderPath as NSString).expandingTildeInPath
+            let defaultURL = URL(fileURLWithPath: defaultFolder, isDirectory: true)
+            if fileManager.fileExists(atPath: defaultURL.path) {
+                openPanel.directoryURL = defaultURL
+            }
+        }
+
+        NSApp.activate(ignoringOtherApps: true)
+        openPanel.begin { [weak self] response in
+            Task { @MainActor [weak self] in
+                guard let self, response == .OK, let folderURL = openPanel.url else { return }
+                _ = self.saveImage(to: folderURL)
+            }
         }
     }
 
@@ -1023,22 +1443,30 @@ final class EditorViewModel: ObservableObject {
 
     /// One-click Auto-Redaction (M1-1): scans the base image for PII/secrets/faces and adds editable conceal layers.
     func performAutoRedaction() {
+        guard !isScanningRedaction else { return }
         let baseImage = session.document.baseImage
-        let config = preferencesStore.preferences.autoRedactionConfig
-        let primaryLang = preferencesStore.preferences.primaryOCRLanguage
+        let prefs = preferencesStore.preferences
+        let config = prefs.autoRedactionConfig
+        let primaryLang = prefs.primaryOCRLanguage
+        let customPatterns = prefs.customRedactionRules.filter { $0.isEnabled }.map { $0.pattern }
         let ocr = tools.ocr
-        var concealStyle = session.currentStyle
-        concealStyle.concealMode = config.concealMode
-        concealStyle.concealIntensity = config.concealIntensity
+        isScanningRedaction = true
 
-        Task { @MainActor [weak self] in
+        redactionScanTask = Task { @MainActor [weak self] in
             guard let self else { return }
+            defer {
+                self.isScanningRedaction = false
+                self.redactionScanTask = nil
+            }
             do {
                 let regions = try await ocr.detectSensitiveRegions(
                     in: baseImage,
                     config: config,
-                    primaryLanguage: primaryLang
+                    primaryLanguage: primaryLang,
+                    customRegexPatterns: customPatterns,
+                    customKeywords: []
                 )
+                guard !Task.isCancelled else { return }
                 guard !regions.isEmpty else {
                     self.showHUD(
                         title: L10n.tr("redact.hud.none_found"),
@@ -1047,25 +1475,9 @@ final class EditorViewModel: ObservableObject {
                     )
                     return
                 }
-                for region in regions {
-                    let annotation = Annotation(
-                        kind: .conceal(
-                            rect: region.imageBoundingBox,
-                            mode: config.concealMode,
-                            shape: .rectangle,
-                            textBoxes: nil
-                        ),
-                        style: concealStyle
-                    )
-                    self.session.addAnnotation(annotation)
-                }
-                self.syncFromSession()
-                self.showHUD(
-                    title: L10n.tr("redact.hud.applied_count", regions.count),
-                    subtitle: nil,
-                    symbol: "eye.slash.fill"
-                )
+                self.applyRedaction(for: regions)
             } catch {
+                guard !Task.isCancelled else { return }
                 self.showHUD(
                     title: L10n.tr("redact.hud.failed"),
                     subtitle: error.localizedDescription,
@@ -1077,14 +1489,25 @@ final class EditorViewModel: ObservableObject {
 
     /// Runs structured OCR (Markdown Table or Indented Code Block) and copies the formatted result to clipboard (M2-6).
     func runStructuredOCR(mode: StructuredOCRMode) {
+        guard !isRunningStructuredOCR else { return }
         let selection = session.activeSelectionRect
         let includeBackdrop = (selection == nil) && session.document.backdrop.isEnabled
         guard let rendered = try? renderCurrentImage(includeBackdrop: includeBackdrop) else { return }
         let primaryLang = preferencesStore.preferences.primaryOCRLanguage
         let ocr = tools.ocr
+        let token = UUID()
+        activeStructuredOCRToken = token
+        structuredOCRMode = mode
+        isRunningStructuredOCR = true
 
-        Task { @MainActor [weak self] in
+        structuredOCRTask = Task { @MainActor [weak self] in
             guard let self else { return }
+            defer {
+                if self.activeStructuredOCRToken == token {
+                    self.isRunningStructuredOCR = false
+                    self.structuredOCRTask = nil
+                }
+            }
             do {
                 let result = try await ocr.recognizeStructuredText(
                     in: rendered,
@@ -1092,6 +1515,7 @@ final class EditorViewModel: ObservableObject {
                     mode: mode,
                     primaryLanguage: primaryLang
                 )
+                guard !Task.isCancelled else { return }
                 guard !result.formattedText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
                     self.showHUD(title: L10n.tr("hud.no_text_or_qr"), subtitle: nil, symbol: "text.viewfinder")
                     return
@@ -1106,6 +1530,7 @@ final class EditorViewModel: ObservableObject {
                 }
                 self.showHUD(title: L10n.tr(titleKey), subtitle: nil, symbol: "doc.on.clipboard")
             } catch {
+                guard !Task.isCancelled else { return }
                 self.showHUD(title: L10n.tr("hud.ocr_failed"), subtitle: error.localizedDescription, symbol: "exclamationmark.triangle")
             }
         }
@@ -1113,14 +1538,21 @@ final class EditorViewModel: ObservableObject {
 
     /// Extracts the foreground subject onto a transparent canvas, copies it, and pins it to screen (M2-6).
     func performSubjectLift() {
-        let baseImage = session.document.baseImage
+        guard !isLiftingSubject else { return }
+        let sourceImage = makeSubjectLiftSourceImage()
         let scale = session.document.scaleFactor
         let imageProcessing = tools.imageProcessing
+        isLiftingSubject = true
 
-        Task { @MainActor [weak self] in
+        subjectLiftTask = Task { @MainActor [weak self] in
             guard let self else { return }
+            defer {
+                self.isLiftingSubject = false
+                self.subjectLiftTask = nil
+            }
             do {
-                let lifted = try await imageProcessing.extractForegroundSubject(from: baseImage)
+                let lifted = try await imageProcessing.extractForegroundSubject(from: sourceImage)
+                guard !Task.isCancelled else { return }
                 try self.system.exportClipboard.copyImageToClipboard(
                     lifted,
                     scaleFactor: scale,
@@ -1138,9 +1570,10 @@ final class EditorViewModel: ObservableObject {
                     symbol: "scissors"
                 )
             } catch {
+                guard !Task.isCancelled else { return }
                 self.showHUD(
                     title: L10n.tr("hud.subject_lift.failed"),
-                    subtitle: error.localizedDescription,
+                    subtitle: self.subjectLiftErrorSubtitle(for: error),
                     symbol: "exclamationmark.triangle"
                 )
             }
@@ -1174,12 +1607,21 @@ final class EditorViewModel: ObservableObject {
     /// Returns `true` when the editor window should hide/close.
     @discardableResult
     func handleEscapeKey() -> Bool {
-        if isBackdropInspectorVisible {
-            isBackdropInspectorVisible = false
+        if hasAnyOpenPopover {
+            dismissAllPopovers(except: .backdrop)
             return false
         }
-        if session.selectedAnnotationID != nil {
+        if liftedSubjectImage != nil {
+            dismissLiftedSubject()
+            return false
+        }
+        if isBackdropInspectorVisible {
+            setBackdropInspectorVisible(false)
+            return false
+        }
+        if session.selectedAnnotationID != nil || !session.selectedAnnotationIDSet.isEmpty {
             session.selectedAnnotationID = nil
+            session.setSelectedAnnotationIDs([])
             syncFromSession()
             return false
         }
@@ -1196,12 +1638,395 @@ final class EditorViewModel: ObservableObject {
 
         let prefs = preferencesStore.preferences
         if prefs.escHideCopyImage {
-            copyImage()
+            if copyImage() {
+                didCopyForPendingClose = true
+            }
         }
         if prefs.escHideSaveImage {
             saveImage()
         }
         return true
+    }
+
+    func copyContrastRatio() {
+        let text: String
+        if contrastStandard == .wcag21 {
+            text = String(format: "%.2f:1", contrastResult.wcagRatio)
+        } else {
+            text = contrastResult.apcaSummary
+        }
+        system.exportClipboard.copyTextToClipboard(text)
+        showHUD(title: L10n.tr("hud.copied_contrast_ratio"), subtitle: text, symbol: "doc.on.clipboard")
+    }
+
+    func setBackdropFrameStyle(_ frameStyle: BackdropFrameStyle) {
+        updateBackdrop { cfg in
+            cfg.isEnabled = true
+            cfg.frameStyle = frameStyle
+        }
+    }
+
+    func resetBackdropToDefaults() {
+        var defaults = BackdropConfig()
+        defaults.isEnabled = true
+        backdrop = defaults
+        session.updateBackdrop(defaults)
+        var persisted = defaults
+        persisted.isEnabled = false
+        preferencesStore.update { $0.defaultBackdrop = persisted }
+    }
+
+    // MARK: - Multi-Window & Coalesced Undo/Redo
+
+    func openCurrentDocumentInNewWindow() {
+        onCommitPendingInlineEdits?()
+        if let onRequestOpenInNewWindow {
+            onRequestOpenInNewWindow()
+            return
+        }
+        if let editorManager = coordinator?.uiServices.editorWindows as? EditorWindowManager {
+            editorManager.openEditorInNewWindow(for: session.document)
+        }
+    }
+
+    func undo() {
+        let currentIDs = session.document.annotations.map(\.id)
+        if let tx = undoBatchTransactions.last, currentIDs == tx.postBatchIDs {
+            undoBatchTransactions.removeLast()
+            redoBatchTransactions.append(tx)
+            for _ in 0..<tx.stepCount {
+                guard session.canUndo else { break }
+                session.undo()
+                if session.document.annotations.map(\.id) == tx.preBatchIDs {
+                    break
+                }
+            }
+        } else {
+            session.undo()
+        }
+        syncFromSession()
+    }
+
+    func redo() {
+        let currentIDs = session.document.annotations.map(\.id)
+        if let tx = redoBatchTransactions.last, currentIDs == tx.preBatchIDs {
+            redoBatchTransactions.removeLast()
+            undoBatchTransactions.append(tx)
+            for _ in 0..<tx.stepCount {
+                guard session.canRedo else { break }
+                session.redo()
+                if session.document.annotations.map(\.id) == tx.postBatchIDs {
+                    break
+                }
+            }
+        } else {
+            session.redo()
+        }
+        syncFromSession()
+    }
+
+    func cancelSmartToolTasks() {
+        structuredOCRTask?.cancel()
+        structuredOCRTask = nil
+        activeStructuredOCRToken = nil
+        isRunningStructuredOCR = false
+
+        redactionScanTask?.cancel()
+        redactionScanTask = nil
+        isScanningRedaction = false
+
+        subjectLiftTask?.cancel()
+        subjectLiftTask = nil
+        isLiftingSubject = false
+    }
+
+    // MARK: - Smart Popovers, Redaction Selection & Subject Lift
+
+    func presentStructuredOCRPopover() {
+        dismissAllPopovers(except: .structuredOCR)
+        isStructuredOCRPopoverPresented = true
+        if !isRunningStructuredOCR {
+            runStructuredOCRPreview(mode: structuredOCRMode)
+        }
+    }
+
+    func toggleStructuredOCRPopover() {
+        if isStructuredOCRPopoverPresented {
+            isStructuredOCRPopoverPresented = false
+        } else {
+            presentStructuredOCRPopover()
+        }
+    }
+
+    func presentAutoRedactPopover() {
+        dismissAllPopovers(except: .autoRedact)
+        isAutoRedactPopoverPresented = true
+        if !isScanningRedaction {
+            scanSensitiveRegions()
+        }
+    }
+
+    func toggleAutoRedactPopover() {
+        if isAutoRedactPopoverPresented {
+            isAutoRedactPopoverPresented = false
+        } else {
+            presentAutoRedactPopover()
+        }
+    }
+
+    var selectedRedactionRegions: [SensitiveRegion] {
+        lastDetectedSensitiveRegions.filter { selectedRedactionRegionIDs.contains($0.id) }
+    }
+
+    var allRedactionRegionsSelected: Bool {
+        !lastDetectedSensitiveRegions.isEmpty &&
+            lastDetectedSensitiveRegions.allSatisfy { selectedRedactionRegionIDs.contains($0.id) }
+    }
+
+    func toggleRedactionRegionSelection(_ id: UUID) {
+        if selectedRedactionRegionIDs.contains(id) {
+            selectedRedactionRegionIDs.remove(id)
+        } else {
+            selectedRedactionRegionIDs.insert(id)
+        }
+    }
+
+    func setAllRedactionRegionsSelected(_ selected: Bool) {
+        if selected {
+            selectedRedactionRegionIDs = Set(lastDetectedSensitiveRegions.map(\.id))
+        } else {
+            selectedRedactionRegionIDs.removeAll()
+        }
+    }
+
+    func applySelectedRedactions() {
+        applyRedaction(for: selectedRedactionRegions)
+    }
+
+    func scanSensitiveRegions() {
+        guard !isScanningRedaction else { return }
+        let baseImage = session.document.baseImage
+        let prefs = preferencesStore.preferences
+        let config = prefs.autoRedactionConfig
+        let primaryLang = prefs.primaryOCRLanguage
+        let customPatterns = prefs.customRedactionRules.filter { $0.isEnabled }.map { $0.pattern }
+        let ocr = tools.ocr
+        isScanningRedaction = true
+        redactionScanTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer {
+                self.isScanningRedaction = false
+                self.redactionScanTask = nil
+            }
+            do {
+                let regions = try await ocr.detectSensitiveRegions(
+                    in: baseImage,
+                    config: config,
+                    primaryLanguage: primaryLang,
+                    customRegexPatterns: customPatterns,
+                    customKeywords: []
+                )
+                guard !Task.isCancelled else { return }
+                self.lastDetectedSensitiveRegions = regions
+                self.selectedRedactionRegionIDs = Set(regions.map(\.id))
+                if regions.isEmpty {
+                    self.showHUD(title: L10n.tr("redact.hud.none_found"), subtitle: nil, symbol: "checkmark.shield")
+                }
+            } catch {
+                guard !Task.isCancelled else { return }
+                self.showHUD(
+                    title: L10n.tr("redact.hud.failed"),
+                    subtitle: error.localizedDescription,
+                    symbol: "exclamationmark.triangle"
+                )
+            }
+        }
+    }
+
+    func applyRedaction(for regions: [SensitiveRegion]) {
+        guard !regions.isEmpty else { return }
+        let config = preferencesStore.preferences.autoRedactionConfig
+        var concealStyle = session.currentStyle
+        concealStyle.concealMode = config.concealMode
+        concealStyle.concealIntensity = config.concealIntensity
+        if config.concealMode == .mosaic {
+            concealStyle.mosaicGranularity = min(max(config.concealIntensity * 5, 4), 48)
+        }
+        let preBatchIDs = session.document.annotations.map(\.id)
+        for region in regions {
+            let annotation = Annotation(
+                kind: .conceal(
+                    rect: region.imageBoundingBox,
+                    mode: config.concealMode,
+                    shape: .rectangle,
+                    textBoxes: nil
+                ),
+                style: concealStyle
+            )
+            session.addAnnotation(annotation)
+        }
+        let postBatchIDs = session.document.annotations.map(\.id)
+        if regions.count > 1 && postBatchIDs.count > preBatchIDs.count {
+            undoBatchTransactions.append(
+                RedactionUndoTransaction(
+                    preBatchIDs: preBatchIDs,
+                    postBatchIDs: postBatchIDs,
+                    stepCount: regions.count
+                )
+            )
+            redoBatchTransactions.removeAll()
+        }
+        let redactedIDs = Set(regions.map(\.id))
+        lastDetectedSensitiveRegions.removeAll { redactedIDs.contains($0.id) }
+        selectedRedactionRegionIDs.subtract(redactedIDs)
+        syncFromSession()
+        showHUD(
+            title: L10n.tr("redact.hud.applied_count", regions.count),
+            subtitle: nil,
+            symbol: "eye.slash.fill"
+        )
+    }
+
+    func runStructuredOCRPreview(mode: StructuredOCRMode) {
+        if isRunningStructuredOCR {
+            guard structuredOCRMode != mode else { return }
+            structuredOCRTask?.cancel()
+        }
+        let selection = session.activeSelectionRect
+        let includeBackdrop = (selection == nil) && session.document.backdrop.isEnabled
+        guard let rendered = try? renderCurrentImage(includeBackdrop: includeBackdrop) else { return }
+        let primaryLang = preferencesStore.preferences.primaryOCRLanguage
+        let ocr = tools.ocr
+        let token = UUID()
+        activeStructuredOCRToken = token
+        structuredOCRMode = mode
+        isRunningStructuredOCR = true
+        structuredOCRTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer {
+                if self.activeStructuredOCRToken == token {
+                    self.isRunningStructuredOCR = false
+                    self.structuredOCRTask = nil
+                }
+            }
+            do {
+                let result = try await ocr.recognizeStructuredText(
+                    in: rendered,
+                    regionOfInterest: selection,
+                    mode: mode,
+                    primaryLanguage: primaryLang
+                )
+                guard !Task.isCancelled, self.activeStructuredOCRToken == token else { return }
+                self.lastStructuredOCRResult = result
+            } catch {
+                guard !Task.isCancelled, self.activeStructuredOCRToken == token else { return }
+                self.showHUD(title: L10n.tr("hud.ocr_failed"), subtitle: error.localizedDescription, symbol: "exclamationmark.triangle")
+            }
+        }
+    }
+
+    func copyLastStructuredOCR() {
+        guard let text = lastStructuredOCRResult?.formattedText,
+              !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            return
+        }
+        system.exportClipboard.copyTextToClipboard(text)
+        coordinator?.uiServices.menuBar.flashConfirmationIcon()
+        showHUD(title: L10n.tr("hud.text_copied"), subtitle: nil, symbol: "doc.on.clipboard")
+    }
+
+    func liftSubjectForPreview() {
+        guard !isLiftingSubject else { return }
+        let sourceImage = makeSubjectLiftSourceImage()
+        let imageProcessing = tools.imageProcessing
+        isLiftingSubject = true
+        subjectLiftTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer {
+                self.isLiftingSubject = false
+                self.subjectLiftTask = nil
+            }
+            do {
+                let lifted = try await imageProcessing.extractForegroundSubject(from: sourceImage)
+                guard !Task.isCancelled else { return }
+                self.liftedSubjectImage = lifted
+            } catch {
+                guard !Task.isCancelled else { return }
+                self.showHUD(
+                    title: L10n.tr("hud.subject_lift.failed"),
+                    subtitle: self.subjectLiftErrorSubtitle(for: error),
+                    symbol: "exclamationmark.triangle"
+                )
+            }
+        }
+    }
+
+    private func makeSubjectLiftSourceImage() -> CGImage {
+        let rendered = (try? renderCurrentImage(includeBackdrop: false)) ?? session.document.baseImage
+        if let selection = session.activeSelectionRect {
+            let bounds = CGRect(x: 0, y: 0, width: rendered.width, height: rendered.height)
+            let clipped = selection.standardized.integral.intersection(bounds)
+            if !clipped.isEmpty, clipped.width >= 2, clipped.height >= 2,
+               let cropped = rendered.cropping(to: clipped) {
+                return cropped
+            }
+        }
+        return rendered
+    }
+
+    private func subjectLiftErrorSubtitle(for error: Error) -> String {
+        if error.localizedDescription.localizedCaseInsensitiveContains("No foreground subject") {
+            return L10n.tr("hud.subject_lift.no_subject_hint")
+        }
+        return L10n.tr("hud.subject_lift.retry_hint")
+    }
+
+    func copyLiftedSubject() {
+        guard let lifted = liftedSubjectImage else { return }
+        do {
+            try system.exportClipboard.copyImageToClipboard(
+                lifted,
+                scaleFactor: session.document.scaleFactor,
+                preferences: preferencesStore.preferences
+            )
+            coordinator?.uiServices.menuBar.flashConfirmationIcon()
+            showHUD(title: L10n.tr("hud.subject_lift.copied"), subtitle: nil, symbol: "doc.on.clipboard")
+        } catch {
+            showHUD(title: L10n.tr("hud.copy_failed"), subtitle: error.localizedDescription, symbol: "exclamationmark.triangle")
+        }
+    }
+
+    func pinLiftedSubject() {
+        guard let lifted = liftedSubjectImage else { return }
+        coordinator?.pinImage(
+            lifted,
+            scaleFactor: session.document.scaleFactor,
+            title: session.document.metadata.sourceWindowTitle
+        )
+        liftedSubjectImage = nil
+    }
+
+    func applyLiftedSubjectToCanvas() {
+        guard let lifted = liftedSubjectImage else { return }
+        guard let encoded = try? tools.imageEncoding.encode(
+            lifted,
+            format: .png,
+            quality: 1.0,
+            scaleFactor: max(session.document.scaleFactor, 1.0),
+            downscaleTo1x: false
+        ) else { return }
+        let rect = CGRect(x: 0, y: 0, width: lifted.width, height: lifted.height)
+        let annotation = Annotation(
+            kind: .imageOverlay(rect: rect, pngData: encoded.data, isSemiTransparent: false, cornerRadius: 0),
+            style: style
+        )
+        session.addAnnotation(annotation)
+        liftedSubjectImage = nil
+        syncFromSession()
+    }
+
+    func dismissLiftedSubject() {
+        liftedSubjectImage = nil
     }
 
     private func showHUD(title: String, subtitle: String?, symbol: String) {

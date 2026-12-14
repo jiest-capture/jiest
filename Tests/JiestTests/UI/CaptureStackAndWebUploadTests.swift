@@ -1321,4 +1321,82 @@ final class CaptureStackAndWebUploadTests: XCTestCase {
         // 3. Editor window was closed upon completion
         XCTAssertTrue(editorController.isWindowClosed, "Clicking 【完成并复制剪切板】 must close the editor window")
     }
+
+    func testEditorSaveToChosenFolderCommitsEditsAndWritesIntoSelectedDirectory() throws {
+        let previousLanguage = preferencesStore.preferences.appLanguage
+        defer { LocalizationManager.shared.apply(language: previousLanguage) }
+
+        // Verify 3-language button title & panel title parity
+        LocalizationManager.shared.apply(language: .simplifiedChinese)
+        XCTAssertEqual(L10n.tr("editor.toolbar.save_to_folder"), "保存")
+        XCTAssertEqual(L10n.tr("editor.save_folder_panel.title"), "选择截图保存文件夹")
+        LocalizationManager.shared.apply(language: .traditionalChinese)
+        XCTAssertEqual(L10n.tr("editor.toolbar.save_to_folder"), "儲存")
+        LocalizationManager.shared.apply(language: .english)
+        XCTAssertEqual(L10n.tr("editor.toolbar.save_to_folder"), "Save")
+        LocalizationManager.shared.apply(language: .simplifiedChinese)
+
+        let defaultFolder = FileManager.default.temporaryDirectory
+            .appendingPathComponent("JiestDefaultFolder-\(UUID().uuidString)", isDirectory: true)
+        let chosenFolder = FileManager.default.temporaryDirectory
+            .appendingPathComponent("JiestChosenFolder-\(UUID().uuidString)", isDirectory: true)
+        defer {
+            try? FileManager.default.removeItem(at: defaultFolder)
+            try? FileManager.default.removeItem(at: chosenFolder)
+        }
+
+        preferencesStore.update {
+            $0.saveFolderPath = defaultFolder.path
+            $0.saveFormat = .png
+            $0.downscaleRetinaTo1x = false
+        }
+
+        let capture = makeCaptureResult(mode: .area, width: 320, height: 180, color: .white)
+        coordinator.uiServices.editorWindows.openEditor(for: capture)
+
+        let editorManager = try XCTUnwrap(coordinator.uiServices.editorWindows as? EditorWindowManager)
+        let editorController = try XCTUnwrap(editorManager.activeEditorController)
+        defer { editorController.closeEditorWindow() }
+
+        var redStyle = AnnotationStyle()
+        redStyle.strokeColor = .annotationRed
+        redStyle.customBorderWidth = 10
+        redStyle.hasShadow = false
+        editorController.session.addAnnotation(
+            Annotation(
+                kind: .arrow(start: CGPoint(x: 30, y: 90), end: CGPoint(x: 290, y: 90), controlPoint: nil),
+                style: redStyle
+            )
+        )
+
+        if let scrollContainer = editorController.canvasView as? CanvasContainerScrollView {
+            scrollContainer.canvasView.beginInlineTextEditing(
+                annotationID: nil,
+                docOrigin: CGPoint(x: 60, y: 24),
+                boxSize: CGSize(width: 110, height: 32),
+                initialText: "保存测试"
+            )
+            XCTAssertNotNil(scrollContainer.canvasView.activeInlineTextView)
+        }
+
+        let savedURL = try XCTUnwrap(editorController.viewModel.saveImage(to: chosenFolder))
+        XCTAssertEqual(savedURL.deletingLastPathComponent().standardizedFileURL, chosenFolder.standardizedFileURL)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: savedURL.path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: defaultFolder.path))
+        XCTAssertEqual(editorController.session.document.annotations.count, 2)
+        XCTAssertEqual(editorController.session.document.lastSavedURL?.standardizedFileURL, savedURL.standardizedFileURL)
+        XCTAssertFalse(editorController.session.document.isDirty)
+        XCTAssertFalse(editorController.isWindowClosed)
+
+        let savedData = try Data(contentsOf: savedURL)
+        let decoded = try coordinator.toolsServices.imageEncoding.decodeImage(from: savedData)
+        let midPixel = try XCTUnwrap(
+            coordinator.toolsServices.imageProcessing.samplePixelColor(
+                at: CGPoint(x: decoded.width / 2, y: decoded.height / 2),
+                in: decoded
+            )
+        )
+        XCTAssertGreaterThan(midPixel.red, 0.75)
+        XCTAssertLessThan(midPixel.green, 0.35)
+    }
 }

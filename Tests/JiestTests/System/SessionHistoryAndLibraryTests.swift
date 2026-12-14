@@ -179,7 +179,9 @@ final class SessionHistoryAndLibraryTests: XCTestCase {
     // MARK: - CaptureLibraryService Tests
 
     func testCaptureLibraryScansFormatsFiltersLoadsAndDeletes() async throws {
-        let library = CaptureLibraryService(imageEncoding: tools.imageEncoding)
+        let sandbox = try TestLibrarySandbox(prefix: "SessionHistoryLibrary")
+        defer { sandbox.cleanup() }
+        let library = sandbox.makeLibraryService(imageEncoding: tools.imageEncoding)
 
         let t1 = Date(timeIntervalSince1970: 1_765_000_100)
         let t2 = Date(timeIntervalSince1970: 1_765_000_200)

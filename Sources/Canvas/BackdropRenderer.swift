@@ -3,6 +3,29 @@ import CoreImage
 import Foundation
 import ImageIO
 
+/// Rendered backdrop output paired with exact top-left pixel geometry of the source content.
+public struct BackdropRenderResult: Sendable {
+    public let image: CGImage
+    /// Origin of the uncropped input image's `(0, 0)` inside `image` (top-left pixel coordinates).
+    public let contentOrigin: CGPoint
+    /// Pixel size of the uncropped input image (`image.width × image.height`).
+    public let contentSize: CGSize
+    /// Visible (possibly auto-cropped) content rectangle inside `image` (top-left pixel coordinates).
+    public let visibleContentRect: CGRect
+
+    public init(
+        image: CGImage,
+        contentOrigin: CGPoint,
+        contentSize: CGSize,
+        visibleContentRect: CGRect
+    ) {
+        self.image = image
+        self.contentOrigin = contentOrigin
+        self.contentSize = contentSize
+        self.visibleContentRect = visibleContentRect
+    }
+}
+
 /// Pure `Sendable` renderer for Jiest's non-destructive Backdrop / Beautifier (SPEC §6).
 struct BackdropRenderer: Sendable {
     let imageProcessing: any ImageProcessingServicing
@@ -32,19 +55,45 @@ struct BackdropRenderer: Sendable {
         backdrop: BackdropConfig,
         scaleFactor: CGFloat
     ) throws -> CGImage {
+        try renderWithLayout(around: image, backdrop: backdrop, scaleFactor: scaleFactor).image
+    }
+
+    func renderWithLayout(
+        around image: CGImage,
+        backdrop: BackdropConfig,
+        scaleFactor: CGFloat
+    ) throws -> BackdropRenderResult {
         let scale = max(1.0, scaleFactor)
+        let originalSize = CGSize(width: CGFloat(image.width), height: CGFloat(image.height))
 
         // 1. Optional Auto-Crop uniform outer borders (SPEC §6.1)
-        let sourceImage: CGImage
+        let croppedImage: CGImage
+        let autoCropOrigin: CGPoint
         if backdrop.autoCrop {
-            if let detected = imageProcessing.detectAutoCropRect(in: image) ?? detectUniformBorderFallback(in: image),
+            if let detected = imageProcessing.detectAutoCropRect(in: image) ?? Self.detectUniformBorderRect(in: image),
                let cropped = try? CanvasGeometry.cropCGImage(image, to: detected) {
-                sourceImage = cropped
+                croppedImage = cropped
+                let std = detected.standardized
+                autoCropOrigin = CGPoint(x: std.minX.rounded(.down), y: std.minY.rounded(.down))
             } else {
-                sourceImage = image
+                croppedImage = image
+                autoCropOrigin = .zero
             }
         } else {
-            sourceImage = image
+            croppedImage = image
+            autoCropOrigin = .zero
+        }
+
+        // 1.5 Optional macOS / Browser Window Mockup Frame
+        let sourceImage: CGImage
+        let chromeOffset: CGPoint
+        if backdrop.frameStyle != .none,
+           let framed = try? CollageCompositor.renderWindowMockupFrame(around: croppedImage, style: backdrop.frameStyle) {
+            sourceImage = framed
+            chromeOffset = CollageCompositor.windowFrameContentOffset(for: backdrop.frameStyle)
+        } else {
+            sourceImage = croppedImage
+            chromeOffset = .zero
         }
 
         let imgW = CGFloat(sourceImage.width)
@@ -175,7 +224,30 @@ struct BackdropRenderer: Sendable {
         guard let output = ctx.makeImage() else {
             throw JiestError.imageProcessingFailed("Failed to finalize backdrop image.")
         }
-        return output
+
+        // Convert imageRect from CG bottom-left coordinates into top-left pixel coordinates of `output`
+        let sourceOriginTopLeft = CGPoint(
+            x: imageRect.minX,
+            y: CGFloat(canvasH) - imageRect.maxY
+        )
+        let visibleOrigin = CGPoint(
+            x: sourceOriginTopLeft.x + chromeOffset.x,
+            y: sourceOriginTopLeft.y + chromeOffset.y
+        )
+        let visibleRect = CGRect(
+            origin: visibleOrigin,
+            size: CGSize(width: CGFloat(croppedImage.width), height: CGFloat(croppedImage.height))
+        )
+        let contentOrigin = CGPoint(
+            x: visibleOrigin.x - autoCropOrigin.x,
+            y: visibleOrigin.y - autoCropOrigin.y
+        )
+        return BackdropRenderResult(
+            image: output,
+            contentOrigin: contentOrigin,
+            contentSize: originalSize,
+            visibleContentRect: visibleRect
+        )
     }
 
     // MARK: - Background Modes
@@ -555,7 +627,9 @@ struct BackdropRenderer: Sendable {
         )
     }
 
-    private func detectUniformBorderFallback(in image: CGImage) -> CGRect? {
+    /// Detects and returns the inner content rectangle after trimming uniform solid-color borders around all 4 edges.
+    /// Returns `nil` if no uniform border exists or the image is too small.
+    static func detectUniformBorderRect(in image: CGImage, tolerance: Int = 10) -> CGRect? {
         let w = image.width
         let h = image.height
         guard w > 8 && h > 8,
@@ -571,7 +645,7 @@ struct BackdropRenderer: Sendable {
         let refG = Int(ptr[1])
         let refB = Int(ptr[2])
         let refA = Int(ptr[3])
-        let threshold = 10
+        let threshold = max(0, tolerance)
 
         func matchesRef(x: Int, y: Int) -> Bool {
             let o = y * bpr + x * 4

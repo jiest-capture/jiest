@@ -5,6 +5,7 @@ import Vision
 
 /// On-device foreground subject extraction (Remove Background) using macOS 14+ Vision Subject Lift (M2-6).
 public enum SubjectLiftEngine {
+    private static let sharedCIContext = CIContext(options: [.useSoftwareRenderer: false])
 
     /// Extracts all detected foreground subject instances onto a transparent RGBA canvas.
     public static func extractForegroundSubject(from image: CGImage) async throws -> CGImage {
@@ -34,8 +35,7 @@ public enum SubjectLiftEngine {
                 croppedToInstancesExtent: true
             )
             let ciImage = CIImage(cvPixelBuffer: maskedPixelBuffer)
-            let context = CIContext(options: [.useSoftwareRenderer: false])
-            guard let outputCGImage = context.createCGImage(ciImage, from: ciImage.extent) else {
+            guard let outputCGImage = Self.sharedCIContext.createCGImage(ciImage, from: ciImage.extent) else {
                 throw JiestError.imageProcessingFailed("Failed to render lifted subject CGImage.")
             }
             return outputCGImage

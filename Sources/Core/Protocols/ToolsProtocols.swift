@@ -26,6 +26,14 @@ public protocol OCRServicing: Sendable {
         primaryLanguage: String
     ) async throws -> [SensitiveRegion]
 
+    func detectSensitiveRegions(
+        in image: CGImage,
+        config: AutoRedactionConfig,
+        primaryLanguage: String,
+        customRegexPatterns: [String],
+        customKeywords: [String]
+    ) async throws -> [SensitiveRegion]
+
     /// Recognizes text and formats it as Plain Text, Markdown Table, or Indented Code Block (M2-6).
     func recognizeStructuredText(
         in image: CGImage,
@@ -33,6 +41,13 @@ public protocol OCRServicing: Sendable {
         mode: StructuredOCRMode,
         primaryLanguage: String
     ) async throws -> StructuredOCRResult
+
+    /// Background indexing optimized OCR (auto-language detection, tiling for tall captures, compact LZFSE layout blob).
+    func recognizeForIndexing(
+        in image: CGImage,
+        primaryLanguage: String,
+        detectQRCodes: Bool
+    ) async throws -> (result: OCRResult, compactLayoutData: Data?)
 }
 
 public extension OCRServicing {
@@ -43,6 +58,21 @@ public extension OCRServicing {
     ) async throws -> [SensitiveRegion] {
         _ = (image, config, primaryLanguage)
         return []
+    }
+
+    func detectSensitiveRegions(
+        in image: CGImage,
+        config: AutoRedactionConfig,
+        primaryLanguage: String,
+        customRegexPatterns: [String],
+        customKeywords: [String] = []
+    ) async throws -> [SensitiveRegion] {
+        _ = (customRegexPatterns, customKeywords)
+        return try await detectSensitiveRegions(
+            in: image,
+            config: config,
+            primaryLanguage: primaryLanguage
+        )
     }
 
     func recognizeStructuredText(
@@ -59,6 +89,21 @@ public extension OCRServicing {
             detectQRCodes: false
         )
         return StructuredOCRResult(mode: mode, formattedText: raw.fullText, rawResult: raw)
+    }
+
+    func recognizeForIndexing(
+        in image: CGImage,
+        primaryLanguage: String,
+        detectQRCodes: Bool
+    ) async throws -> (result: OCRResult, compactLayoutData: Data?) {
+        let result = try await recognizeText(
+            in: image,
+            regionOfInterest: nil,
+            primaryLanguage: primaryLanguage,
+            removeLineBreaks: false,
+            detectQRCodes: detectQRCodes
+        )
+        return (result, nil)
     }
 }
 

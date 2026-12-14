@@ -3,6 +3,39 @@ import Foundation
 
 // MARK: - M3-7: Post-Capture Automation Rule Engine Models
 
+/// Capture mode categories selectable as automation rule conditions.
+public enum AutomationCaptureModeFilter: String, Sendable, Codable, CaseIterable, Hashable {
+    case area
+    case fullscreen
+    case activeWindow
+    case anyWindow
+    case scrolling
+    case delayed
+
+    public var displayName: String {
+        switch self {
+        case .area: return L10n.tr("capture_mode.area")
+        case .fullscreen: return L10n.tr("capture_mode.fullscreen")
+        case .activeWindow: return L10n.tr("capture_mode.active_window")
+        case .anyWindow: return L10n.tr("capture_mode.any_window")
+        case .scrolling: return L10n.tr("capture_mode.scrolling_down")
+        case .delayed: return L10n.tr("capture_mode.delayed")
+        }
+    }
+
+    public func matches(_ mode: CaptureMode) -> Bool {
+        switch (self, mode) {
+        case (.area, .area), (.area, .repeatArea): return true
+        case (.fullscreen, .fullscreen): return true
+        case (.activeWindow, .activeWindow): return true
+        case (.anyWindow, .anyWindow): return true
+        case (.scrolling, .scrollingDown), (.scrolling, .scrollingUp): return true
+        case (.delayed, .delayed): return true
+        default: return false
+        }
+    }
+}
+
 /// Matching predicates evaluated against a `CaptureMetadata` + pixel size after screenshot capture.
 public struct CaptureRuleCondition: Sendable, Codable, Equatable, Hashable {
     public var sourceBundleIDPrefix: String?
@@ -10,19 +43,43 @@ public struct CaptureRuleCondition: Sendable, Codable, Equatable, Hashable {
     public var windowTitleRegex: String?
     public var minPixelWidth: Int?
     public var minPixelHeight: Int?
+    public var captureModes: [AutomationCaptureModeFilter]?
+
+    private enum CodingKeys: String, CodingKey {
+        case sourceBundleIDPrefix
+        case sourceAppNameContains
+        case windowTitleRegex
+        case minPixelWidth
+        case minPixelHeight
+        case captureModes
+    }
 
     public init(
         sourceBundleIDPrefix: String? = nil,
         sourceAppNameContains: String? = nil,
         windowTitleRegex: String? = nil,
         minPixelWidth: Int? = nil,
-        minPixelHeight: Int? = nil
+        minPixelHeight: Int? = nil,
+        captureModes: [AutomationCaptureModeFilter]? = nil
     ) {
         self.sourceBundleIDPrefix = sourceBundleIDPrefix
         self.sourceAppNameContains = sourceAppNameContains
         self.windowTitleRegex = windowTitleRegex
         self.minPixelWidth = minPixelWidth
         self.minPixelHeight = minPixelHeight
+        self.captureModes = captureModes
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.init(
+            sourceBundleIDPrefix: try container.decodeIfPresent(String.self, forKey: .sourceBundleIDPrefix),
+            sourceAppNameContains: try container.decodeIfPresent(String.self, forKey: .sourceAppNameContains),
+            windowTitleRegex: try container.decodeIfPresent(String.self, forKey: .windowTitleRegex),
+            minPixelWidth: try container.decodeIfPresent(Int.self, forKey: .minPixelWidth),
+            minPixelHeight: try container.decodeIfPresent(Int.self, forKey: .minPixelHeight),
+            captureModes: try container.decodeIfPresent([AutomationCaptureModeFilter].self, forKey: .captureModes)
+        )
     }
 
     public func matches(metadata: CaptureMetadata, pixelSize: CGSize) -> Bool {
@@ -53,6 +110,11 @@ public struct CaptureRuleCondition: Sendable, Codable, Equatable, Hashable {
         }
         if let minH = minPixelHeight, Int(pixelSize.height) < minH {
             return false
+        }
+        if let modes = captureModes, !modes.isEmpty {
+            guard modes.contains(where: { $0.matches(metadata.mode) }) else {
+                return false
+            }
         }
         return true
     }

@@ -80,6 +80,9 @@ public final class URLCommandRouter: URLCommandRouting {
         case "settings":
             return parseSettingsRoute(pathParts: pathParts, queryValues: queryValues)
 
+        case "library":
+            return parseLibraryRoute(pathParts: pathParts, queryValues: queryValues)
+
         default:
             return nil
         }
@@ -185,6 +188,22 @@ public final class URLCommandRouter: URLCommandRouting {
                     actionTitle: nil,
                     onAction: nil
                 )
+            }
+
+        case .librarySearch(let query):
+            coordinator.showLibraryPopover(initialQuery: query)
+
+        case .libraryOpen(let path):
+            let expandedPath = (path as NSString).expandingTildeInPath
+            var isDir: ObjCBool = false
+            guard fileManager.fileExists(atPath: expandedPath, isDirectory: &isDir), !isDir.boolValue else {
+                return false
+            }
+            coordinator.openImageFile(URL(fileURLWithPath: expandedPath))
+
+        case .libraryReindex(let incremental):
+            Task { @MainActor in
+                await coordinator.rebuildLibraryOCRIndex(incremental: incremental, progress: nil)
             }
         }
 
@@ -299,6 +318,29 @@ public final class URLCommandRouter: URLCommandRouting {
             return .setManualScrolling(enabled: false)
         }
         return nil
+    }
+
+    private func parseLibraryRoute(
+        pathParts: [String],
+        queryValues: [String: [String]]
+    ) -> URLCommand? {
+        guard let action = pathParts.first else {
+            return .librarySearch(query: queryValues["q"]?.last ?? queryValues["query"]?.last)
+        }
+        switch action {
+        case "search":
+            return .librarySearch(query: queryValues["q"]?.last ?? queryValues["query"]?.last)
+        case "open":
+            guard let path = queryValues["path"]?.last?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !path.isEmpty else { return nil }
+            return .libraryOpen(path: path)
+        case "reindex":
+            let fullFlag = queryValues["full"]?.last?.lowercased()
+            let incremental = !(fullFlag == "1" || fullFlag == "true")
+            return .libraryReindex(incremental: incremental)
+        default:
+            return nil
+        }
     }
 
     private func parseThenActions(from values: [String]?) -> PostCaptureActions? {

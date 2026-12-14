@@ -328,7 +328,17 @@ internal enum OverlayDrawingHelpers {
             ? "   \(formatted)  (\(centerPX), \(centerPY))  ·  \(extraHint!)"
             : "   \(formatted)  (\(centerPX), \(centerPY))"
 
-        let pillOrigin = CGPoint(x: loupeRect.midX - 74, y: loupeRect.maxY + 8)
+        let pillSize = measurePillBadgeSize(text: labelText, fontSize: 11.5)
+        let pillX = loupeRect.midX - pillSize.width / 2
+        let bottomSafeLimit = viewBounds.maxY - 56
+        let pillY: CGFloat
+        if loupeRect.maxY + 8 + pillSize.height > bottomSafeLimit,
+           loupeRect.minY - 8 - pillSize.height >= viewBounds.minY + 12 {
+            pillY = loupeRect.minY - 8 - pillSize.height
+        } else {
+            pillY = loupeRect.maxY + 8
+        }
+        let pillOrigin = CGPoint(x: pillX, y: pillY)
         let pillRect = drawPillBadge(
             text: labelText,
             at: pillOrigin,

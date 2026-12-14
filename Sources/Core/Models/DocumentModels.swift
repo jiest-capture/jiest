@@ -102,6 +102,28 @@ public struct BackdropConfig: Sendable, Codable, Hashable {
     public var innerRadius: Double
     public var aspectRatio: BackdropAspectRatio
     public var autoCrop: Bool
+    public var frameStyle: BackdropFrameStyle
+
+    private enum CodingKeys: String, CodingKey {
+        case isEnabled
+        case mode
+        case solidColor
+        case gradientType
+        case gradientFrom
+        case gradientTo
+        case gradientSeed
+        case wallpaperPresetID
+        case customImageURL
+        case imageBlur
+        case padding
+        case shadow
+        case inset
+        case outerRadius
+        case innerRadius
+        case aspectRatio
+        case autoCrop
+        case frameStyle
+    }
 
     public init(
         isEnabled: Bool = false,
@@ -120,7 +142,8 @@ public struct BackdropConfig: Sendable, Codable, Hashable {
         outerRadius: Double = 12.0,
         innerRadius: Double = 20.0,
         aspectRatio: BackdropAspectRatio = .reset,
-        autoCrop: Bool = false
+        autoCrop: Bool = false,
+        frameStyle: BackdropFrameStyle = .none
     ) {
         self.isEnabled = isEnabled
         self.mode = mode
@@ -139,6 +162,32 @@ public struct BackdropConfig: Sendable, Codable, Hashable {
         self.innerRadius = min(max(innerRadius, 0.0), 20.0)
         self.aspectRatio = aspectRatio
         self.autoCrop = autoCrop
+        self.frameStyle = frameStyle
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let d = BackdropConfig()
+        self.init(
+            isEnabled: try c.decodeIfPresent(Bool.self, forKey: .isEnabled) ?? d.isEnabled,
+            mode: try c.decodeIfPresent(BackdropMode.self, forKey: .mode) ?? d.mode,
+            solidColor: try c.decodeIfPresent(BSColor.self, forKey: .solidColor) ?? d.solidColor,
+            gradientType: try c.decodeIfPresent(BackdropGradientType.self, forKey: .gradientType) ?? d.gradientType,
+            gradientFrom: try c.decodeIfPresent(BSColor.self, forKey: .gradientFrom) ?? d.gradientFrom,
+            gradientTo: try c.decodeIfPresent(BSColor.self, forKey: .gradientTo) ?? d.gradientTo,
+            gradientSeed: try c.decodeIfPresent(UInt64.self, forKey: .gradientSeed) ?? d.gradientSeed,
+            wallpaperPresetID: try c.decodeIfPresent(String.self, forKey: .wallpaperPresetID),
+            customImageURL: try c.decodeIfPresent(URL.self, forKey: .customImageURL),
+            imageBlur: try c.decodeIfPresent(Double.self, forKey: .imageBlur) ?? d.imageBlur,
+            padding: try c.decodeIfPresent(Double.self, forKey: .padding) ?? d.padding,
+            shadow: try c.decodeIfPresent(Double.self, forKey: .shadow) ?? d.shadow,
+            inset: try c.decodeIfPresent(Double.self, forKey: .inset) ?? d.inset,
+            outerRadius: try c.decodeIfPresent(Double.self, forKey: .outerRadius) ?? d.outerRadius,
+            innerRadius: try c.decodeIfPresent(Double.self, forKey: .innerRadius) ?? d.innerRadius,
+            aspectRatio: try c.decodeIfPresent(BackdropAspectRatio.self, forKey: .aspectRatio) ?? d.aspectRatio,
+            autoCrop: try c.decodeIfPresent(Bool.self, forKey: .autoCrop) ?? d.autoCrop,
+            frameStyle: try c.decodeIfPresent(BackdropFrameStyle.self, forKey: .frameStyle) ?? .none
+        )
     }
 }
 
@@ -285,7 +334,7 @@ public struct ScreenshotDocument: Sendable, Identifiable {
             cropRect: nil,
             rotation: .deg0,
             extendedCanvas: .zero,
-            annotations: [],
+            annotations: captureResult.initialAnnotations,
             backdrop: defaultBackdrop,
             metadata: captureResult.metadata,
             isDirty: false,
@@ -430,12 +479,14 @@ public struct CaptureHistoryEntry: Sendable, Codable, Identifiable, Equatable {
     public var isPinned: Bool
     public var isFavorite: Bool
     public var tags: [String]
+    public var autoTags: [String]
     public var hasEditableSidecar: Bool
     public var ocrPreviewText: String?
+    public var highlightedSnippet: String?
 
     private enum CodingKeys: String, CodingKey {
         case id, fileURL, thumbnailURL, capturedAt, pixelWidth, pixelHeight, scaleFactor, mode
-        case sourceAppName, sourceBundleID, isPinned, isFavorite, tags, hasEditableSidecar, ocrPreviewText
+        case sourceAppName, sourceBundleID, isPinned, isFavorite, tags, autoTags, hasEditableSidecar, ocrPreviewText, highlightedSnippet
     }
 
     public init(
@@ -452,8 +503,10 @@ public struct CaptureHistoryEntry: Sendable, Codable, Identifiable, Equatable {
         isPinned: Bool = false,
         isFavorite: Bool = false,
         tags: [String] = [],
+        autoTags: [String] = [],
         hasEditableSidecar: Bool = false,
-        ocrPreviewText: String? = nil
+        ocrPreviewText: String? = nil,
+        highlightedSnippet: String? = nil
     ) {
         self.id = id
         self.fileURL = fileURL
@@ -468,8 +521,10 @@ public struct CaptureHistoryEntry: Sendable, Codable, Identifiable, Equatable {
         self.isPinned = isPinned
         self.isFavorite = isFavorite
         self.tags = tags
+        self.autoTags = autoTags
         self.hasEditableSidecar = hasEditableSidecar
         self.ocrPreviewText = ocrPreviewText
+        self.highlightedSnippet = highlightedSnippet
     }
 
     public init(from decoder: any Decoder) throws {
@@ -487,8 +542,10 @@ public struct CaptureHistoryEntry: Sendable, Codable, Identifiable, Equatable {
         self.isPinned = try c.decodeIfPresent(Bool.self, forKey: .isPinned) ?? false
         self.isFavorite = try c.decodeIfPresent(Bool.self, forKey: .isFavorite) ?? false
         self.tags = try c.decodeIfPresent([String].self, forKey: .tags) ?? []
+        self.autoTags = try c.decodeIfPresent([String].self, forKey: .autoTags) ?? []
         self.hasEditableSidecar = try c.decodeIfPresent(Bool.self, forKey: .hasEditableSidecar) ?? false
         self.ocrPreviewText = try c.decodeIfPresent(String.self, forKey: .ocrPreviewText)
+        self.highlightedSnippet = try c.decodeIfPresent(String.self, forKey: .highlightedSnippet)
     }
 }
 
@@ -533,6 +590,9 @@ public enum SensitiveEntityKind: String, Sendable, Codable, CaseIterable, Hashab
     case jwt
     case creditCard
     case idCard
+    case address
+    case privateKey
+    case birthday
     case face
 
     public var displayName: String {
@@ -545,6 +605,9 @@ public enum SensitiveEntityKind: String, Sendable, Codable, CaseIterable, Hashab
         case .jwt: return L10n.tr("redact.kind.jwt")
         case .creditCard: return L10n.tr("redact.kind.credit_card")
         case .idCard: return L10n.tr("redact.kind.id_card")
+        case .address: return L10n.tr("redact.kind.address")
+        case .privateKey: return L10n.tr("redact.kind.private_key")
+        case .birthday: return L10n.tr("redact.kind.birthday")
         case .face: return L10n.tr("redact.kind.face")
         }
     }
@@ -575,18 +638,80 @@ public struct SensitiveRegion: Sendable, Codable, Identifiable, Hashable {
 
 /// User configuration for one-click Auto-Redaction.
 public struct AutoRedactionConfig: Sendable, Codable, Equatable {
+    public var autoRedactOnCapture: Bool
     public var enabledKinds: Set<SensitiveEntityKind>
     public var concealMode: ConcealMode
     public var concealIntensity: Int
+    /// Bumped when new entity kinds are introduced so a one-time migration can enable them
+    /// without turning a kind back on after the user disables it.
+    private var kindSchema: Int
+
+    private static let currentKindSchema = 2
+    /// Kinds that existed before address / private-key were split out into their own toggles.
+    private static let legacyDefaultKinds: Set<SensitiveEntityKind> = [
+        .email, .phone, .ipv4, .ipv6, .apiKey, .jwt, .creditCard, .idCard, .face
+    ]
+
+    private enum CodingKeys: String, CodingKey {
+        case autoRedactOnCapture
+        case enabledKinds
+        case concealMode
+        case concealIntensity
+        case kindSchema
+    }
 
     public init(
+        autoRedactOnCapture: Bool = false,
         enabledKinds: Set<SensitiveEntityKind> = Set(SensitiveEntityKind.allCases),
         concealMode: ConcealMode = .mosaic,
         concealIntensity: Int = 6
     ) {
+        self.autoRedactOnCapture = autoRedactOnCapture
         self.enabledKinds = enabledKinds
         self.concealMode = concealMode
         self.concealIntensity = min(max(concealIntensity, 1), 9)
+        self.kindSchema = Self.currentKindSchema
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.autoRedactOnCapture = try container.decodeIfPresent(Bool.self, forKey: .autoRedactOnCapture) ?? false
+        let decodedKinds = try container.decodeIfPresent(Set<SensitiveEntityKind>.self, forKey: .enabledKinds)
+            ?? Set(SensitiveEntityKind.allCases)
+        self.concealMode = try container.decodeIfPresent(ConcealMode.self, forKey: .concealMode) ?? .mosaic
+        let intensity = try container.decodeIfPresent(Int.self, forKey: .concealIntensity) ?? 6
+        self.concealIntensity = min(max(intensity, 1), 9)
+        let schema = try container.decodeIfPresent(Int.self, forKey: .kindSchema) ?? 0
+        if schema < Self.currentKindSchema {
+            var kinds = decodedKinds
+            if schema < 1 {
+                if kinds == Self.legacyDefaultKinds || kinds.contains(.apiKey) {
+                    kinds.insert(.privateKey)
+                }
+                if kinds == Self.legacyDefaultKinds || kinds.contains(.phone) || kinds.contains(.idCard) {
+                    kinds.insert(.address)
+                }
+            }
+            if schema < 2 {
+                if kinds == Self.legacyDefaultKinds || kinds.contains(.idCard) || kinds.contains(.address) {
+                    kinds.insert(.birthday)
+                }
+            }
+            self.enabledKinds = kinds
+            self.kindSchema = Self.currentKindSchema
+        } else {
+            self.enabledKinds = decodedKinds
+            self.kindSchema = schema
+        }
+    }
+
+    public func encode(to encoder: any Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(autoRedactOnCapture, forKey: .autoRedactOnCapture)
+        try container.encode(enabledKinds, forKey: .enabledKinds)
+        try container.encode(concealMode, forKey: .concealMode)
+        try container.encode(concealIntensity, forKey: .concealIntensity)
+        try container.encode(kindSchema, forKey: .kindSchema)
     }
 }
 

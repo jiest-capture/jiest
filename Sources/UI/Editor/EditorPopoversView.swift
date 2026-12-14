@@ -91,7 +91,7 @@ struct ColorHelperPopoverView: View {
             contrastCheckerSection
         }
         .padding(14)
-        .frame(width: 324)
+        .frame(width: BSTheme.editorPopoverWidthMedium)
         .environment(\.locale, localization.resolvedLanguage.locale)
     }
 
@@ -190,12 +190,12 @@ struct ColorHelperPopoverView: View {
                 .contentShape(Rectangle())
                 .onTapGesture {
                     if NSEvent.modifierFlags.contains(.option) {
-                        viewModel.toggleContrastStandard()
+                        viewModel.copyContrastRatio()
                     } else {
                         viewModel.toggleContrastStandard()
                     }
                 }
-                .help(L10n.tr("editor.color.toggle_standard_help"))
+                .help(L10n.tr("editor.color.toggle_or_copy_ratio_help"))
             }
 
             // Foreground & Background Pickers
@@ -315,10 +315,10 @@ struct ZoomPopoverView: View {
 
                 Slider(
                     value: Binding(
-                        get: { Double(viewModel.zoomLevel) },
-                        set: { viewModel.setZoomLevel(CGFloat($0)) }
+                        get: { EditorViewModel.zoomLevelToLogSlider(viewModel.zoomLevel) },
+                        set: { viewModel.setZoomLevel(EditorViewModel.logSliderToZoomLevel($0)) }
                     ),
-                    in: 0.1...8.0
+                    in: EditorViewModel.zoomLogMin...EditorViewModel.zoomLogMax
                 )
                 .controlSize(.small)
 
@@ -329,6 +329,18 @@ struct ZoomPopoverView: View {
                 }
                 .buttonStyle(BSToolbarIconButtonStyle(compact: true))
                 .help(L10n.tr("editor.zoom.in_help"))
+            }
+
+            HStack(spacing: 4) {
+                ForEach([CGFloat(0.5), 1.0, 2.0, 4.0], id: \.self) { preset in
+                    let isActive = abs(viewModel.zoomLevel - preset) < 0.02
+                    Button("\(Int((preset * 100).rounded()))%") {
+                        viewModel.setZoomLevel(preset)
+                    }
+                    .buttonStyle(BSToolbarIconButtonStyle(isSelected: isActive, compact: true))
+                    .font(.system(size: 10.5, weight: .medium, design: .monospaced))
+                    .frame(maxWidth: .infinity)
+                }
             }
 
             HStack(spacing: 6) {
@@ -352,7 +364,7 @@ struct ZoomPopoverView: View {
             .controlSize(.small)
         }
         .padding(12)
-        .frame(width: 268)
+        .frame(width: BSTheme.editorPopoverWidthSmall)
         .environment(\.locale, localization.resolvedLanguage.locale)
     }
 }
@@ -466,7 +478,350 @@ struct ResizePopoverView: View {
             }
         }
         .padding(12)
-        .frame(width: 276)
+        .frame(width: BSTheme.editorPopoverWidthSmall)
         .environment(\.locale, localization.resolvedLanguage.locale)
+    }
+}
+
+// MARK: - Auto-Redaction PII Scanner Popover
+
+struct AutoRedactionPopoverView: View {
+    @ObservedObject var viewModel: EditorViewModel
+    @ObservedObject private var localization = LocalizationManager.shared
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Label(L10n.tr("editor.redact.title"), systemImage: "eye.slash.fill")
+                    .font(.system(size: 12, weight: .semibold))
+                Spacer()
+                if viewModel.isScanningRedaction {
+                    ProgressView()
+                        .controlSize(.small)
+                }
+            }
+
+            if viewModel.isScanningRedaction && viewModel.lastDetectedSensitiveRegions.isEmpty {
+                Text(L10n.tr("editor.redact.scanning"))
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.vertical, 6)
+            } else if viewModel.lastDetectedSensitiveRegions.isEmpty {
+                Text(L10n.tr("editor.redact.empty_hint"))
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            } else {
+                HStack(spacing: 8) {
+                    Button(
+                        L10n.tr(
+                            viewModel.allRedactionRegionsSelected
+                                ? "editor.redact.deselect_all"
+                                : "editor.redact.select_all"
+                        )
+                    ) {
+                        viewModel.setAllRedactionRegionsSelected(!viewModel.allRedactionRegionsSelected)
+                    }
+                    .buttonStyle(.link)
+                    .font(.system(size: 11))
+                    .disabled(viewModel.isScanningRedaction)
+
+                    Spacer()
+
+                    Text(
+                        L10n.tr(
+                            "editor.redact.selected_count",
+                            viewModel.selectedRedactionRegions.count,
+                            viewModel.lastDetectedSensitiveRegions.count
+                        )
+                    )
+                    .font(.system(size: 10.5, design: .monospaced))
+                    .foregroundStyle(.secondary)
+                }
+
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 6) {
+                        ForEach(viewModel.lastDetectedSensitiveRegions) { region in
+                            HStack(spacing: 8) {
+                                Toggle(
+                                    isOn: Binding(
+                                        get: { viewModel.selectedRedactionRegionIDs.contains(region.id) },
+                                        set: { _ in viewModel.toggleRedactionRegionSelection(region.id) }
+                                    )
+                                ) {
+                                    EmptyView()
+                                }
+                                .labelsHidden()
+                                .toggleStyle(.checkbox)
+                                .controlSize(.small)
+
+                                Text(region.kind.displayName)
+                                    .font(.system(size: 9.5, weight: .semibold))
+                                    .padding(.horizontal, 5)
+                                    .padding(.vertical, 2)
+                                    .background(Capsule().fill(Color.orange.opacity(0.18)))
+                                    .foregroundStyle(.orange)
+                                    .fixedSize()
+
+                                Text(region.matchedPreview ?? region.kind.displayName)
+                                    .font(.system(size: 11, design: .monospaced))
+                                    .lineLimit(1)
+                                    .truncationMode(.middle)
+
+                                Spacer()
+
+                                Button(L10n.tr("editor.redact.apply_single")) {
+                                    viewModel.applyRedaction(for: [region])
+                                }
+                                .controlSize(.mini)
+                                .buttonStyle(.bordered)
+                                .disabled(viewModel.isScanningRedaction)
+                            }
+                        }
+                    }
+                }
+                .frame(maxHeight: 170)
+            }
+
+            HStack(spacing: 8) {
+                Button(
+                    L10n.tr(
+                        viewModel.lastDetectedSensitiveRegions.isEmpty
+                            ? "editor.redact.scan_now"
+                            : "editor.redact.rescan"
+                    )
+                ) {
+                    viewModel.scanSensitiveRegions()
+                }
+                .controlSize(.small)
+                .disabled(viewModel.isScanningRedaction)
+
+                Spacer()
+
+                if !viewModel.lastDetectedSensitiveRegions.isEmpty {
+                    Button(
+                        L10n.tr(
+                            "editor.redact.apply_selected",
+                            viewModel.selectedRedactionRegions.count
+                        )
+                    ) {
+                        viewModel.applySelectedRedactions()
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+                    .disabled(viewModel.selectedRedactionRegions.isEmpty || viewModel.isScanningRedaction)
+                }
+            }
+        }
+        .padding(12)
+        .frame(width: BSTheme.editorPopoverWidthMedium)
+        .environment(\.locale, localization.resolvedLanguage.locale)
+        .onAppear {
+            if viewModel.lastDetectedSensitiveRegions.isEmpty && !viewModel.isScanningRedaction {
+                viewModel.scanSensitiveRegions()
+            }
+        }
+    }
+}
+
+// MARK: - Structured OCR Preview Popover
+
+struct StructuredOCRPopoverView: View {
+    @ObservedObject var viewModel: EditorViewModel
+    @ObservedObject private var localization = LocalizationManager.shared
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Label(L10n.tr("editor.structured_ocr.title"), systemImage: "tablecells")
+                    .font(.system(size: 12, weight: .semibold))
+                Spacer()
+                if viewModel.isRunningStructuredOCR {
+                    ProgressView()
+                        .controlSize(.small)
+                }
+            }
+
+            Picker(L10n.tr("editor.structured_ocr.mode"), selection: $viewModel.structuredOCRMode) {
+                Text(L10n.tr("editor.structured_ocr.mode.table")).tag(StructuredOCRMode.markdownTable)
+                Text(L10n.tr("editor.structured_ocr.mode.code")).tag(StructuredOCRMode.codeBlock)
+                Text(L10n.tr("editor.structured_ocr.mode.plain")).tag(StructuredOCRMode.plainText)
+            }
+            .labelsHidden()
+            .pickerStyle(.segmented)
+            .controlSize(.small)
+            .onChange(of: viewModel.structuredOCRMode) { _, mode in
+                viewModel.runStructuredOCRPreview(mode: mode)
+            }
+
+            if let result = viewModel.lastStructuredOCRResult {
+                ScrollView {
+                    Text(result.formattedText.isEmpty ? L10n.tr("editor.structured_ocr.no_text") : result.formattedText)
+                        .font(.system(size: 11, design: .monospaced))
+                        .textSelection(.enabled)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(6)
+                }
+                .frame(height: 160)
+                .background(
+                    RoundedRectangle(cornerRadius: BSTheme.cornerRadiusSmall, style: .continuous)
+                        .fill(Color.primary.opacity(0.05))
+                )
+            } else if viewModel.isRunningStructuredOCR {
+                Text(L10n.tr("editor.structured_ocr.running"))
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
+                    .frame(height: 70, alignment: .center)
+            } else {
+                Text(L10n.tr("editor.structured_ocr.empty_hint"))
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
+                    .frame(height: 70, alignment: .center)
+            }
+
+            HStack {
+                Button(L10n.tr("editor.structured_ocr.run")) {
+                    viewModel.runStructuredOCRPreview(mode: viewModel.structuredOCRMode)
+                }
+                .controlSize(.small)
+                .disabled(viewModel.isRunningStructuredOCR)
+
+                Spacer()
+
+                Button(L10n.tr("editor.structured_ocr.copy")) {
+                    viewModel.copyLastStructuredOCR()
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.small)
+                .disabled(viewModel.lastStructuredOCRResult?.formattedText.isEmpty ?? true)
+            }
+        }
+        .padding(12)
+        .frame(width: BSTheme.editorPopoverWidthMedium)
+        .environment(\.locale, localization.resolvedLanguage.locale)
+        .onAppear {
+            if viewModel.lastStructuredOCRResult == nil && !viewModel.isRunningStructuredOCR {
+                viewModel.runStructuredOCRPreview(mode: viewModel.structuredOCRMode)
+            }
+        }
+    }
+}
+
+
+// MARK: - Export & Save Popover
+
+struct ExportPopoverView: View {
+    @ObservedObject var viewModel: EditorViewModel
+    @ObservedObject private var localization = LocalizationManager.shared
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text(L10n.tr("editor.export.title"))
+                .font(.system(size: 12, weight: .semibold))
+
+            VStack(spacing: 4) {
+                exportActionRow(
+                    title: L10n.tr("editor.export.save_default"),
+                    systemImage: "square.and.arrow.down",
+                    isProminent: true
+                ) {
+                    viewModel.isExportPopoverPresented = false
+                    viewModel.saveImage()
+                }
+
+                exportActionRow(
+                    title: L10n.tr("editor.export.save_as"),
+                    systemImage: "square.and.arrow.down.on.square"
+                ) {
+                    viewModel.isExportPopoverPresented = false
+                    viewModel.saveImageAs()
+                }
+            }
+
+            Divider()
+
+            Text(L10n.tr("editor.export.formats"))
+                .font(.system(size: 10.5, weight: .medium))
+                .foregroundStyle(.secondary)
+
+            LazyVGrid(columns: [GridItem(.flexible(), spacing: 6), GridItem(.flexible(), spacing: 6)], spacing: 6) {
+                exportFormatButton(L10n.tr("editor.export.png")) {
+                    viewModel.isExportPopoverPresented = false
+                    viewModel.saveImage(formatOverride: .png)
+                }
+                exportFormatButton(L10n.tr("editor.export.jpeg")) {
+                    viewModel.isExportPopoverPresented = false
+                    viewModel.saveImage(formatOverride: .jpeg)
+                }
+                exportFormatButton(L10n.tr("editor.export.webp")) {
+                    viewModel.isExportPopoverPresented = false
+                    viewModel.saveImage(formatOverride: .webp)
+                }
+                exportFormatButton(L10n.tr("editor.export.vector_pdf")) {
+                    viewModel.isExportPopoverPresented = false
+                    viewModel.exportVectorPDF()
+                }
+            }
+
+            Divider()
+
+            HStack(spacing: 6) {
+                Button {
+                    viewModel.isExportPopoverPresented = false
+                    viewModel.copyBase64()
+                } label: {
+                    Label(L10n.tr("main_menu.file.copy_base64"), systemImage: "chevron.left.forwardslash.chevron.right")
+                        .font(.system(size: 11))
+                        .lineLimit(1)
+                        .frame(maxWidth: .infinity)
+                }
+                .controlSize(.small)
+
+                Button {
+                    viewModel.isExportPopoverPresented = false
+                    viewModel.printCurrentImage()
+                } label: {
+                    Label(L10n.tr("main_menu.file.print"), systemImage: "printer")
+                        .font(.system(size: 11))
+                        .lineLimit(1)
+                        .frame(maxWidth: .infinity)
+                }
+                .controlSize(.small)
+            }
+        }
+        .padding(12)
+        .frame(width: BSTheme.editorPopoverWidthSmall)
+        .environment(\.locale, localization.resolvedLanguage.locale)
+    }
+
+    private func exportActionRow(
+        title: String,
+        systemImage: String,
+        isProminent: Bool = false,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button(action: action) {
+            HStack(spacing: 8) {
+                Image(systemName: systemImage)
+                    .font(.system(size: 11.5, weight: .medium))
+                    .frame(width: 16)
+                Text(title)
+                    .font(.system(size: 11.5, weight: isProminent ? .semibold : .regular))
+                    .lineLimit(1)
+                Spacer()
+            }
+            .padding(.horizontal, 8)
+            .padding(.vertical, 5)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(BSToolbarIconButtonStyle(isProminent: isProminent, compact: true))
+    }
+
+    private func exportFormatButton(_ title: String, action: @escaping () -> Void) -> some View {
+        Button(title, action: action)
+            .controlSize(.small)
+            .lineLimit(1)
+            .frame(maxWidth: .infinity)
     }
 }

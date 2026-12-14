@@ -5,6 +5,15 @@ import CoreText
 import Foundation
 import ImageIO
 
+/// Compatible text outline toggle backed by existing `AnnotationStyle` fields (no `Core/Models` schema change required).
+public extension AnnotationStyle {
+    /// Enables high-contrast outer text stroke when `fillMode == .transparent`.
+    var hasTextOutline: Bool {
+        get { arrowAlternateStyle }
+        set { arrowAlternateStyle = newValue }
+    }
+}
+
 /// Pure `Sendable` renderer for all 13 Jiest annotation types (SPEC §5).
 struct AnnotationRenderer: Sendable {
     let imageProcessing: any ImageProcessingServicing
@@ -29,8 +38,9 @@ struct AnnotationRenderer: Sendable {
     ) throws -> CGImage {
         guard !annotations.isEmpty else { return baseImage }
 
-        // Stable sort by zIndex preserving insertion order for ties
+        // Stable sort by zIndex preserving insertion order for ties. Hidden layers stay out of the bitmap.
         let ordered = annotations.enumerated()
+            .filter { !$0.element.isHidden }
             .sorted { lhs, rhs in
                 if lhs.element.zIndex != rhs.element.zIndex {
                     return lhs.element.zIndex < rhs.element.zIndex
@@ -133,7 +143,8 @@ struct AnnotationRenderer: Sendable {
                 in: ctx,
                 scaleFactor: scaleFactor,
                 originOffset: originOffset,
-                sourceImageForMagnifier: baseImage
+                sourceImageForMagnifier: baseImage,
+                canvasBounds: canvasBounds
             )
         }
 
@@ -152,7 +163,8 @@ struct AnnotationRenderer: Sendable {
         in ctx: CGContext,
         scaleFactor: CGFloat,
         originOffset: CGPoint = .zero,
-        sourceImageForMagnifier: CGImage? = nil
+        sourceImageForMagnifier: CGImage? = nil,
+        canvasBounds: CGRect = .null
     ) {
         let scale = max(1.0, scaleFactor)
         ctx.saveGState()
@@ -226,6 +238,30 @@ struct AnnotationRenderer: Sendable {
                 scale: scale,
                 in: ctx
             )
+        case .callout(let rect, let tailTip, let content):
+            withOpacityLayer(opacity: annotation.style.opacity, in: ctx) {
+                drawCallout(rect: rect, tailTip: tailTip, content: content, style: annotation.style, scale: scale, in: ctx)
+            }
+        case .keycap(let position, let keys):
+            withOpacityLayer(opacity: annotation.style.opacity, in: ctx) {
+                drawKeycap(position: position, keys: keys, style: annotation.style, scale: scale, in: ctx)
+            }
+        case .watermark(let text, let tiled, let angleDegrees, let opacity, let fontSize):
+            drawWatermark(
+                text: text,
+                tiled: tiled,
+                angleDegrees: angleDegrees,
+                opacity: opacity,
+                fontSize: fontSize,
+                style: annotation.style,
+                scale: scale,
+                canvasBounds: canvasBounds,
+                in: ctx
+            )
+        case .polyline(let points, let hasArrowhead):
+            withOpacityLayer(opacity: annotation.style.opacity, in: ctx) {
+                drawPolyline(points: points, hasArrowhead: hasArrowhead, style: annotation.style, scale: scale, in: ctx)
+            }
         }
 
         ctx.restoreGState()
@@ -727,20 +763,54 @@ struct AnnotationRenderer: Sendable {
 
         // Draw text using CoreText in local unflipped coordinates
         let textRect = layout.textRect
+        let framePath = CGPath(rect: CGRect(origin: .zero, size: CGSize(width: max(1, textRect.width), height: max(1, textRect.height))), transform: nil)
+        let shouldDrawOutline = style.fillMode == .transparent && (style.hasTextOutline || style.customBorderWidth != nil)
+        let ctmScale = max(0.1, hypot(ctx.ctm.a, ctx.ctm.b))
+        let effectiveShadowScale = scale * ctmScale
+
         ctx.saveGState()
-        if style.fillMode == .transparent && style.hasShadow {
-            let shadowLum = textColor.relativeLuminance > 0.5 ? 0.0 : 1.0
-            ctx.setShadow(
-                offset: CGSize(width: 0, height: -1.5 * scale),
-                blur: 3.0 * scale,
-                color: CGColor(srgbRed: shadowLum, green: shadowLum, blue: shadowLum, alpha: 0.45)
-            )
-        }
         ctx.translateBy(x: textRect.minX, y: textRect.maxY)
         ctx.scaleBy(x: 1, y: -1)
         ctx.textMatrix = .identity
 
-        let framePath = CGPath(rect: CGRect(origin: .zero, size: CGSize(width: max(1, textRect.width), height: max(1, textRect.height))), transform: nil)
+        if shouldDrawOutline {
+            let fontSize = max(1.0, style.resolvedFontSize * scale)
+            let outlineWidthPx = style.customBorderWidth.map { max(1.5, $0) * scale } ?? max(2.2 * scale, fontSize * 0.09)
+            let strokePercent = min(max((outlineWidthPx / fontSize) * 200.0, 4.0), 32.0)
+            let outlineColor = contrastingForeground(for: textColor)
+            let strokeLayout = CanvasGeometry.layoutText(
+                origin: origin,
+                boxSize: boxSize,
+                content: content,
+                style: style,
+                scaleFactor: scale,
+                foregroundColor: textColor.cgColor,
+                strokeColor: outlineColor.cgColor,
+                strokeWidthPercent: strokePercent
+            )
+            ctx.saveGState()
+            if style.hasShadow {
+                let shadowLum = textColor.relativeLuminance > 0.5 ? 0.0 : 1.0
+                ctx.setShadow(
+                    offset: CGSize(width: 0, height: -1.5 * effectiveShadowScale),
+                    blur: 3.0 * effectiveShadowScale,
+                    color: CGColor(srgbRed: shadowLum, green: shadowLum, blue: shadowLum, alpha: 0.45)
+                )
+            }
+            ctx.setLineJoin(.round)
+            ctx.setLineCap(.round)
+            let strokeFrame = CTFramesetterCreateFrame(strokeLayout.framesetter, CFRange(location: 0, length: 0), framePath, nil)
+            CTFrameDraw(strokeFrame, ctx)
+            ctx.restoreGState()
+        } else if style.fillMode == .transparent && style.hasShadow {
+            let shadowLum = textColor.relativeLuminance > 0.5 ? 0.0 : 1.0
+            ctx.setShadow(
+                offset: CGSize(width: 0, height: -1.5 * effectiveShadowScale),
+                blur: 3.0 * effectiveShadowScale,
+                color: CGColor(srgbRed: shadowLum, green: shadowLum, blue: shadowLum, alpha: 0.45)
+            )
+        }
+
         let frame = CTFramesetterCreateFrame(framesetter, CFRange(location: 0, length: 0), framePath, nil)
         CTFrameDraw(frame, ctx)
         ctx.restoreGState()
@@ -1264,20 +1334,38 @@ struct AnnotationRenderer: Sendable {
         ctx.strokePath()
         ctx.restoreGState()
 
-        // Draw centered numeral/label via CoreText
+        // Draw centered numeral/alphabetic label via CoreText with adaptive fit for multi-char badges
         let displayLabel = label.isEmpty ? "1" : label
-        let fontSize = radius * (displayLabel.count > 1 ? 0.92 : 1.15)
-        let font = CTFontCreateWithName("SFProRounded-Bold" as CFString, fontSize, nil)
-        let attrs: [CFString: Any] = [
+        let baseFontRatio: CGFloat
+        switch displayLabel.count {
+        case ...1:
+            baseFontRatio = 1.15
+        case 2:
+            baseFontRatio = 0.90
+        default:
+            baseFontRatio = 0.72
+        }
+        var fontSize = radius * baseFontRatio
+        var font = CTFontCreateWithName("SFProRounded-Bold" as CFString, fontSize, nil)
+        var attrs: [CFString: Any] = [
             kCTFontAttributeName: font,
             kCTForegroundColorAttributeName: textColor.cgColor
         ]
-        let attrStr = CFAttributedStringCreate(nil, displayLabel as CFString, attrs as CFDictionary)!
-        let line = CTLineCreateWithAttributedString(attrStr)
+        var attrStr = CFAttributedStringCreate(nil, displayLabel as CFString, attrs as CFDictionary)!
+        var line = CTLineCreateWithAttributedString(attrStr)
         var ascent: CGFloat = 0
         var descent: CGFloat = 0
         var leading: CGFloat = 0
-        let lineWidth = CGFloat(CTLineGetTypographicBounds(line, &ascent, &descent, &leading))
+        var lineWidth = CGFloat(CTLineGetTypographicBounds(line, &ascent, &descent, &leading))
+        let maxLabelWidth = radius * 1.56
+        if lineWidth > maxLabelWidth && lineWidth > 0 {
+            fontSize = max(6.0 * scale, fontSize * (maxLabelWidth / lineWidth))
+            font = CTFontCreateWithName("SFProRounded-Bold" as CFString, fontSize, nil)
+            attrs[kCTFontAttributeName] = font
+            attrStr = CFAttributedStringCreate(nil, displayLabel as CFString, attrs as CFDictionary)!
+            line = CTLineCreateWithAttributedString(attrStr)
+            lineWidth = CGFloat(CTLineGetTypographicBounds(line, &ascent, &descent, &leading))
+        }
 
         ctx.saveGState()
         ctx.translateBy(x: position.x, y: position.y)
@@ -1651,9 +1739,11 @@ struct AnnotationRenderer: Sendable {
 
     private func applyShadowIfNeeded(style: AnnotationStyle, scale: CGFloat, in ctx: CGContext) {
         guard style.hasShadow else { return }
+        let ctmScale = max(0.1, hypot(ctx.ctm.a, ctx.ctm.b))
+        let effectiveScale = scale * ctmScale
         ctx.setShadow(
-            offset: CGSize(width: 0, height: -2.0 * scale),
-            blur: 4.0 * scale,
+            offset: CGSize(width: 0, height: -2.0 * effectiveScale),
+            blur: 4.0 * effectiveScale,
             color: CGColor(srgbRed: 0, green: 0, blue: 0, alpha: 0.28)
         )
     }
@@ -1717,5 +1807,197 @@ struct AnnotationRenderer: Sendable {
             blue: (bSum / count) / 255.0,
             alpha: 1.0
         )
+    }
+
+    // MARK: - Callout, Keycap, Watermark, Polyline
+
+    private func drawCallout(
+        rect: CGRect,
+        tailTip: CGPoint,
+        content: String,
+        style: AnnotationStyle,
+        scale: CGFloat,
+        in ctx: CGContext
+    ) {
+        let box = rect.standardized
+        guard box.width > 2, box.height > 2 else { return }
+        let radius = min(max(8, style.cornerRadius), min(box.width, box.height) / 2)
+        let fill = style.fillMode == .transparent
+            ? style.strokeColor.cgColor.copy(alpha: 0.16) ?? style.strokeColor.cgColor
+            : style.strokeColor.cgColor.copy(alpha: style.fillMode == .opaque ? 0.92 : 0.55) ?? style.strokeColor.cgColor
+        applyShadowIfNeeded(style: style, scale: scale, in: ctx)
+        let bubble = CGPath(roundedRect: box, cornerWidth: radius, cornerHeight: radius, transform: nil)
+        ctx.setFillColor(fill)
+        ctx.addPath(bubble)
+        ctx.fillPath()
+
+        let anchor = CGPoint(
+            x: min(max(tailTip.x, box.minX), box.maxX),
+            y: min(max(tailTip.y, box.minY), box.maxY)
+        )
+        if hypot(tailTip.x - anchor.x, tailTip.y - anchor.y) > 4 {
+            ctx.beginPath()
+            ctx.move(to: tailTip)
+            ctx.addLine(to: CGPoint(x: anchor.x - 8, y: anchor.y))
+            ctx.addLine(to: CGPoint(x: anchor.x + 8, y: anchor.y))
+            ctx.closePath()
+            ctx.setFillColor(fill)
+            ctx.fillPath()
+        }
+        ctx.setStrokeColor(style.strokeColor.cgColor)
+        ctx.setLineWidth(max(1.5, style.resolvedStrokeWidth * scale * 0.35))
+        ctx.addPath(bubble)
+        ctx.strokePath()
+
+        let text = content.isEmpty ? " " : content
+        let fontSize = max(12, style.resolvedFontSize) * scale
+        let font = NSFont.systemFont(ofSize: fontSize, weight: .medium)
+        let paragraph = NSMutableParagraphStyle()
+        paragraph.alignment = .center
+        let attrs: [NSAttributedString.Key: Any] = [
+            .font: font,
+            .foregroundColor: NSColor.white,
+            .paragraphStyle: paragraph
+        ]
+        let inset = box.insetBy(dx: 8 * scale, dy: 6 * scale)
+        NSGraphicsContext.saveGraphicsState()
+        NSGraphicsContext.current = NSGraphicsContext(cgContext: ctx, flipped: true)
+        (text as NSString).draw(with: inset, options: [.usesLineFragmentOrigin], attributes: attrs)
+        NSGraphicsContext.restoreGraphicsState()
+    }
+
+    private func drawKeycap(
+        position: CGPoint,
+        keys: [String],
+        style: AnnotationStyle,
+        scale: CGFloat,
+        in ctx: CGContext
+    ) {
+        let labels = keys.isEmpty ? ["⌘"] : keys
+        let fontSize = max(12, style.resolvedFontSize) * scale
+        let font = NSFont.monospacedSystemFont(ofSize: fontSize, weight: .semibold)
+        let gap = 6 * scale
+        var x = position.x
+        let height = fontSize * 1.7
+        applyShadowIfNeeded(style: style, scale: scale, in: ctx)
+        for label in labels {
+            let textWidth = (label as NSString).size(withAttributes: [.font: font]).width
+            let width = max(height, textWidth + 16 * scale)
+            let keyRect = CGRect(x: x, y: position.y, width: width, height: height)
+            let path = CGPath(roundedRect: keyRect, cornerWidth: 6 * scale, cornerHeight: 6 * scale, transform: nil)
+            ctx.setFillColor(NSColor.white.withAlphaComponent(0.94).cgColor)
+            ctx.addPath(path)
+            ctx.fillPath()
+            ctx.setStrokeColor(style.strokeColor.cgColor)
+            ctx.setLineWidth(max(1, style.resolvedStrokeWidth * scale * 0.25))
+            ctx.addPath(path)
+            ctx.strokePath()
+            let attrs: [NSAttributedString.Key: Any] = [
+                .font: font,
+                .foregroundColor: NSColor.black
+            ]
+            let size = (label as NSString).size(withAttributes: attrs)
+            NSGraphicsContext.saveGraphicsState()
+            NSGraphicsContext.current = NSGraphicsContext(cgContext: ctx, flipped: true)
+            (label as NSString).draw(
+                at: CGPoint(x: keyRect.midX - size.width / 2, y: keyRect.midY - size.height / 2),
+                withAttributes: attrs
+            )
+            NSGraphicsContext.restoreGraphicsState()
+            x += width + gap
+        }
+    }
+
+    private func drawWatermark(
+        text: String,
+        tiled: Bool,
+        angleDegrees: CGFloat,
+        opacity: CGFloat,
+        fontSize: CGFloat,
+        style: AnnotationStyle,
+        scale: CGFloat,
+        canvasBounds: CGRect,
+        in ctx: CGContext
+    ) {
+        let label = text.isEmpty ? "CONFIDENTIAL" : text
+        let bounds = canvasBounds.isNull || canvasBounds.isEmpty
+            ? CGRect(x: 0, y: 0, width: 1600, height: 1200)
+            : canvasBounds
+        let size = max(14, fontSize) * scale
+        let font = NSFont.systemFont(ofSize: size, weight: .bold)
+        let color = style.strokeColor.nsColor.withAlphaComponent(min(max(opacity, 0.05), 0.85))
+        let attrs: [NSAttributedString.Key: Any] = [
+            .font: font,
+            .foregroundColor: color
+        ]
+        let textSize = (label as NSString).size(withAttributes: attrs)
+        ctx.saveGState()
+        if tiled {
+            ctx.translateBy(x: bounds.midX, y: bounds.midY)
+            ctx.rotate(by: angleDegrees * .pi / 180)
+            let stepX = textSize.width + 80 * scale
+            let stepY = textSize.height + 64 * scale
+            let span = max(bounds.width, bounds.height) * 1.6
+            var y = -span
+            while y < span {
+                var x = -span
+                while x < span {
+                    NSGraphicsContext.saveGraphicsState()
+                    NSGraphicsContext.current = NSGraphicsContext(cgContext: ctx, flipped: true)
+                    (label as NSString).draw(at: CGPoint(x: x, y: y), withAttributes: attrs)
+                    NSGraphicsContext.restoreGraphicsState()
+                    x += stepX
+                }
+                y += stepY
+            }
+        } else {
+            let origin = CGPoint(
+                x: bounds.maxX - textSize.width - 18 * scale,
+                y: bounds.maxY - textSize.height - 16 * scale
+            )
+            NSGraphicsContext.saveGraphicsState()
+            NSGraphicsContext.current = NSGraphicsContext(cgContext: ctx, flipped: true)
+            (label as NSString).draw(at: origin, withAttributes: attrs)
+            NSGraphicsContext.restoreGraphicsState()
+        }
+        ctx.restoreGState()
+    }
+
+    private func drawPolyline(
+        points: [CGPoint],
+        hasArrowhead: Bool,
+        style: AnnotationStyle,
+        scale: CGFloat,
+        in ctx: CGContext
+    ) {
+        guard points.count >= 2 else { return }
+        applyShadowIfNeeded(style: style, scale: scale, in: ctx)
+        ctx.setStrokeColor(style.strokeColor.cgColor)
+        ctx.setLineWidth(style.resolvedStrokeWidth * scale)
+        ctx.setLineCap(.round)
+        ctx.setLineJoin(.round)
+        if style.lineStyle == .dashed {
+            let dash = style.resolvedStrokeWidth * scale * 2.2
+            ctx.setLineDash(phase: 0, lengths: [dash, dash * 0.7])
+        }
+        ctx.beginPath()
+        ctx.move(to: points[0])
+        for point in points.dropFirst() {
+            ctx.addLine(to: point)
+        }
+        ctx.strokePath()
+        ctx.setLineDash(phase: 0, lengths: [])
+        guard hasArrowhead, let start = points.dropLast().last, let end = points.last else { return }
+        let angle = atan2(end.y - start.y, end.x - start.x)
+        let head = max(10, style.resolvedStrokeWidth * scale * 3.2)
+        let p1 = CGPoint(x: end.x - cos(angle - 0.45) * head, y: end.y - sin(angle - 0.45) * head)
+        let p2 = CGPoint(x: end.x - cos(angle + 0.45) * head, y: end.y - sin(angle + 0.45) * head)
+        ctx.beginPath()
+        ctx.move(to: end)
+        ctx.addLine(to: p1)
+        ctx.addLine(to: p2)
+        ctx.closePath()
+        ctx.setFillColor(style.strokeColor.cgColor)
+        ctx.fillPath()
     }
 }

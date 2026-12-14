@@ -69,7 +69,7 @@
   - 支持 `Auto (PNG/JPEG)` 智能格式选择、`PNG`、`JPEG`、`WebP`（内置 RFC 9649 无损编码器）、`HEIC` 导出及 Retina `1×` 自动降采样选项。
   - 支持复制图片（PNG + TIFF 双格式）、复制 `data:image/...;base64,...` Data URI、保存/另存为、`NSFilePromiseProvider` 拖拽导出、打印、macOS 系统分享面板。
   - 内置 **S3 兼容对象存储上传**（AWS S3 / Cloudflare R2 / MinIO / 阿里云 OSS 等），采用 **AWS Signature V4** 签名，Secret Key 仅保存在 macOS **Keychain** 钥匙串中，上传成功后自动复制公开链接并记录上传历史。
-- **自定义文件名模板**：兼容标准 `strftime` 时间占位符，并扩展 `%Q`（毫秒/序号）、`%n`（递增计数）、`%t`（窗口标题）、`%w`（宽度）、`%h`（高度）令牌。
+- **自定义文件名模板**：兼容标准 `strftime` 时间占位符，并扩展 `%Q`（季度 `Q1`–`Q4`）、`%n`（来源应用名，无来源时为 `Screen`）、`%t`（Unix 秒级时间戳）、`%w`（宽度，px）、`%h`（高度，px）令牌。
 - **全局快捷键冲突检测与一键接管**：实时检测内部快捷键、第三方应用（如 CleanShot X、Snipaste、Raycast 等）及 macOS 系统截图快捷键冲突；支持一键关闭系统默认 `⇧⌘3` / `⇧⌘4` / `⇧⌘5` 并绑定给 Jiest，且随时可一键恢复系统原设置。
 - **多语言与主题外观**：内置 **简体中文**、**繁體中文**、**English** 三套完整本地化资源，切换后所有打开窗口与菜单栏即时刷新生效；支持跟随系统 / 浅色 / 深色外观主题与开机自启（`SMAppService`）。
 

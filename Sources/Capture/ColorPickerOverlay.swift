@@ -270,9 +270,7 @@ internal final class ColorPickerOverlayCoordinator {
             layer.window.close()
         }
         layers.removeAll()
-        if sample == nil {
-            CaptureRuntimeEnvironment.restorePreviousAppIfAppropriate(prevApp)
-        }
+        CaptureRuntimeEnvironment.restorePreviousAppIfAppropriate(prevApp)
 
         let cont = continuation
         continuation = nil
@@ -363,9 +361,10 @@ private final class ColorPickerOverlayView: NSView {
 
         let hint = L10n.tr("capture_hud.color_picker.hint", coord.format.displayName)
         let pillWidth = OverlayDrawingHelpers.measurePillBadgeSize(text: hint, fontSize: 11.5).width
+        let hintY = (localCursor.y > bounds.height - 96) ? 18 : (bounds.height - 44)
         _ = OverlayDrawingHelpers.drawPillBadge(
             text: hint,
-            at: CGPoint(x: max(12, (bounds.width - pillWidth) / 2), y: bounds.height - 44),
+            at: CGPoint(x: max(12, (bounds.width - pillWidth) / 2), y: hintY),
             in: context,
             fontSize: 11.5,
             clampBounds: bounds

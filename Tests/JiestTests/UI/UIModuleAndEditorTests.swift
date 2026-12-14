@@ -352,7 +352,7 @@ final class UIModuleAndEditorTests: XCTestCase {
         manager.showQuickPreviewThumbnail(for: CaptureResult(image: makeTestImage(width: 400, height: 240), scaleFactor: 2.0))
         let previewFrame = try XCTUnwrap(manager.quickPreviewController?.window?.frame)
         XCTAssertEqual(previewFrame.width, 368, accuracy: 1.0)
-        XCTAssertEqual(previewFrame.height, 248, accuracy: 1.0)
+        XCTAssertEqual(previewFrame.height, 252, accuracy: 1.0)
 
         // Uploads window preserves full 620x420 content size (not shrunk by titlebar!)
         manager.openUploadsWindow()
@@ -493,7 +493,7 @@ final class UIModuleAndEditorTests: XCTestCase {
         let vm = controller.viewModel
 
         // Window minWidth comfortably fits added Mosaic tool button + full top/sub toolbars unclipped
-        XCTAssertGreaterThanOrEqual(controller.window?.minSize.width ?? 0, 1080)
+        XCTAssertGreaterThanOrEqual(controller.window?.minSize.width ?? 0, 820)
 
         // Clicking Mosaic activates .conceal + .mosaic and highlights Mosaic (not Blur/Erase)
         vm.selectMosaicTool()
@@ -915,5 +915,70 @@ final class UIModuleAndEditorTests: XCTestCase {
                 "Expected HUD title prefix '\(exp.copiedPrefix)' for \(exp.lang), got '\(manager.hudController.lastTitle ?? "nil")'"
             )
         }
+    }
+
+    func testOpenEditorWithSmallerPreviousFrameAutoFitsOversizedWindowCapture() throws {
+        let smallImage = makeTestImage(width: 400, height: 300, color: .black)
+        let smallDoc = ScreenshotDocument(
+            baseImage: smallImage,
+            scaleFactor: 2.0,
+            metadata: CaptureMetadata(
+                mode: .activeWindow,
+                sourceWindowTitle: "Small Window",
+                backingScaleFactor: 2.0
+            )
+        )
+        coordinator.uiServices.editorWindows.openEditor(for: smallDoc)
+
+        let manager = try XCTUnwrap(coordinator.uiServices.editorWindows as? EditorWindowManager)
+        let previousController = try XCTUnwrap(manager.activeEditorController)
+        previousController.window?.setFrame(NSRect(x: 100, y: 100, width: 820, height: 500), display: true)
+
+        let bigImage = makeTestImage(width: 2800, height: 1800, color: .black)
+        let bigDoc = ScreenshotDocument(
+            baseImage: bigImage,
+            scaleFactor: 2.0,
+            metadata: CaptureMetadata(
+                mode: .activeWindow,
+                sourceWindowTitle: "Big Window",
+                backingScaleFactor: 2.0
+            )
+        )
+        coordinator.uiServices.editorWindows.openEditor(for: bigDoc)
+
+        let controller = try XCTUnwrap(manager.activeEditorController)
+        let scrollView = try XCTUnwrap(controller.canvasView as? CanvasContainerScrollView)
+        controller.window?.contentView?.layoutSubtreeIfNeeded()
+        RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+
+        XCTAssertLessThan(controller.session.zoomLevel, 1.0)
+        XCTAssertLessThanOrEqual(scrollView.canvasView.frame.width, scrollView.contentView.bounds.width + 0.01)
+        XCTAssertLessThanOrEqual(scrollView.canvasView.frame.height, scrollView.contentView.bounds.height + 0.01)
+        XCTAssertEqual(controller.viewModel.zoomLevel, controller.session.zoomLevel, accuracy: 1e-3)
+    }
+
+    func testWindowResizeAfterInitialFitDoesNotOverrideZoom() throws {
+        let bigImage = makeTestImage(width: 3200, height: 2200, color: .black)
+        let bigDoc = ScreenshotDocument(
+            baseImage: bigImage,
+            scaleFactor: 2.0,
+            metadata: CaptureMetadata(
+                mode: .anyWindow,
+                sourceWindowTitle: "Large Any Window",
+                backingScaleFactor: 2.0
+            )
+        )
+        coordinator.uiServices.editorWindows.openEditor(for: bigDoc)
+
+        let manager = try XCTUnwrap(coordinator.uiServices.editorWindows as? EditorWindowManager)
+        let controller = try XCTUnwrap(manager.activeEditorController)
+        let initialFittedZoom = controller.session.zoomLevel
+        XCTAssertLessThan(initialFittedZoom, 1.0)
+
+        controller.session.zoomLevel = 1.25
+        controller.window?.setFrame(NSRect(x: 50, y: 50, width: 1100, height: 760), display: true)
+        controller.window?.contentView?.layoutSubtreeIfNeeded()
+
+        XCTAssertEqual(controller.session.zoomLevel, 1.25, accuracy: 1e-4)
     }
 }

@@ -13,16 +13,18 @@ final class EditorWindowManager: EditorWindowManaging {
     private let system: SystemModuleServices
     private weak var coordinator: (any AppCoordinating)?
 
+    private(set) var editorControllers: [EditorWindowController] = []
     private(set) var activeEditorController: EditorWindowController?
     private(set) var preferencesController: PreferencesWindowController?
     private(set) var uploadsController: UploadsWindowController?
     private(set) var quickPreviewController: QuickPreviewWindowController?
+    private var quickPreviewStack: [QuickPreviewWindowController] = []
     private(set) var permissionController: PermissionOnboardingWindowController?
     private(set) var isEditorTemporarilyHidden: Bool = false
     let hudController = HUDNotificationController()
 
     private var lastOpenedID: UUID?
-    private var activeSessionCancellable: AnyCancellable?
+    private var sessionCancellables: [ObjectIdentifier: AnyCancellable] = [:]
 
     var activeSession: (any CanvasSessionControlling)? {
         activeEditorController?.session
@@ -60,6 +62,16 @@ final class EditorWindowManager: EditorWindowManaging {
     }
 
     func openEditor(for document: ScreenshotDocument) {
+        switch preferencesStore.preferences.editorWindowMode {
+        case .multiWindow:
+            openEditorInNewWindow(for: document)
+            return
+        case .tabbed:
+            openEditorTabbed(for: document)
+            return
+        case .singleReuse:
+            break
+        }
         dismissQuickPreviewThumbnail()
         lastOpenedID = document.id
 
@@ -69,6 +81,73 @@ final class EditorWindowManager: EditorWindowManaging {
             coordinator?.uiServices.captureStack.updateDocument(currentDoc)
         }
 
+        // Default single-window reuse: preserve active window frame & present replacement before closing previous
+        let previousController = activeEditorController
+        let initialFrameOverride: NSRect?
+        if let previousFrame = previousController?.window?.frame,
+           previousFrame.width >= 600,
+           previousFrame.height >= 420 {
+            initialFrameOverride = previousFrame
+        } else {
+            initialFrameOverride = nil
+        }
+
+        let controller = makeEditorController(for: document, initialFrameOverride: initialFrameOverride)
+        editorControllers.append(controller)
+        activeEditorController = controller
+        controller.presentWindow()
+
+        if let previousController, previousController !== controller {
+            editorControllers.removeAll { $0 === previousController }
+            sessionCancellables.removeValue(forKey: ObjectIdentifier(previousController))
+            previousController.close()
+        }
+    }
+
+    func openEditorInNewWindow(for result: CaptureResult) {
+        let doc = ScreenshotDocument(
+            captureResult: result,
+            defaultBackdrop: preferencesStore.preferences.defaultBackdrop
+        )
+        openEditorInNewWindow(for: doc)
+    }
+
+    func openEditorInNewWindow(for document: ScreenshotDocument) {
+        dismissQuickPreviewThumbnail()
+        lastOpenedID = document.id
+
+        let referenceFrame = activeEditorController?.window?.frame ?? editorControllers.last?.window?.frame
+        let cascadedFrame = computeCascadedFrame(from: referenceFrame, for: document)
+        let controller = makeEditorController(for: document, initialFrameOverride: cascadedFrame)
+        editorControllers.append(controller)
+        activeEditorController = controller
+        controller.presentWindow()
+    }
+
+    private func openEditorTabbed(for document: ScreenshotDocument) {
+        dismissQuickPreviewThumbnail()
+        lastOpenedID = document.id
+        if let host = activeEditorController?.window {
+            host.tabbingMode = .preferred
+            let controller = makeEditorController(for: document, initialFrameOverride: host.frame)
+            controller.window?.tabbingMode = .preferred
+            controller.window?.tabbingIdentifier = "jiest.editor"
+            host.tabbingIdentifier = "jiest.editor"
+            editorControllers.append(controller)
+            activeEditorController = controller
+            if let newWindow = controller.window {
+                host.addTabbedWindow(newWindow, ordered: .above)
+            }
+            controller.presentWindow()
+            return
+        }
+        openEditorInNewWindow(for: document)
+    }
+
+    private func makeEditorController(
+        for document: ScreenshotDocument,
+        initialFrameOverride: NSRect?
+    ) -> EditorWindowController {
         let prefs = preferencesStore.preferences
         let session = canvas.sessionProvider.makeSession(
             for: document,
@@ -77,42 +156,94 @@ final class EditorWindowManager: EditorWindowManaging {
             snapToObjects: prefs.snapToObjects,
             tools: tools
         )
-
-        // Reuse frame or replace cleanly without stacking stale windows
-        let previousController = activeEditorController
         let controller = EditorWindowController(
             session: session,
             preferencesStore: preferencesStore,
             canvas: canvas,
             tools: tools,
             system: system,
-            coordinator: coordinator
+            coordinator: coordinator,
+            initialFrameOverride: initialFrameOverride
         )
+        let controllerKey = ObjectIdentifier(controller)
+
+        controller.onWindowDidBecomeKey = { [weak self, weak controller] in
+            guard let self, let controller, !controller.isWindowClosed else { return }
+            self.activeEditorController = controller
+            self.lastOpenedID = controller.session.document.id
+        }
+
+        controller.viewModel.onRequestOpenInNewWindow = { [weak self, weak controller] in
+            guard let self, let controller else { return }
+            self.openEditorInNewWindow(for: controller.session.document)
+        }
+
         controller.onWindowClosed = { [weak self, weak controller] in
             guard let self, let controller else { return }
             let latestDoc = controller.session.document
             self.coordinator?.uiServices.captureStack.updateDocument(latestDoc)
-            if self.activeEditorController === controller {
+            let wasActive = (self.activeEditorController === controller)
+            if wasActive {
                 self.system.sessionHistory.updateCurrent(latestDoc)
+            }
+            self.editorControllers.removeAll { $0 === controller }
+            self.sessionCancellables.removeValue(forKey: controllerKey)
+            if wasActive {
+                self.activeEditorController = self.editorControllers.last
+                if let nextActive = self.activeEditorController {
+                    self.lastOpenedID = nextActive.session.document.id
+                }
             }
         }
 
         // Live-sync every annotation (arrows, comments, blur, crop, backdrop) back to SessionHistory & CaptureStack
-        activeSessionCancellable = session.stateDidChange
+        sessionCancellables[controllerKey] = session.stateDidChange
             .receive(on: RunLoop.main)
-            .sink { [weak self, weak session] _ in
-                guard let self, let latestDoc = session?.document else { return }
-                self.system.sessionHistory.updateCurrent(latestDoc)
+            .sink { [weak self, weak controller, weak session] _ in
+                guard let self, let controller, let latestDoc = session?.document else { return }
                 self.coordinator?.uiServices.captureStack.updateDocument(latestDoc)
+                if self.activeEditorController === controller {
+                    self.system.sessionHistory.updateCurrent(latestDoc)
+                }
             }
 
-        activeEditorController = controller
-        previousController?.close()
-        controller.presentWindow()
+        return controller
+    }
+
+    private func computeCascadedFrame(from referenceFrame: NSRect?, for document: ScreenshotDocument) -> NSRect {
+        let baseFrame: NSRect
+        if let referenceFrame, referenceFrame.width >= 600, referenceFrame.height >= 420 {
+            baseFrame = referenceFrame
+        } else {
+            baseFrame = EditorWindowController.computeInitialFrame(
+                for: document,
+                largerWindow: preferencesStore.preferences.largerDefaultWindow
+            )
+        }
+        guard referenceFrame != nil else { return baseFrame }
+
+        let referenceCenter = NSPoint(x: baseFrame.midX, y: baseFrame.midY)
+        let targetScreen = NSScreen.screens.first(where: { $0.frame.contains(referenceCenter) })
+            ?? EditorWindowController.resolveTargetScreen(for: document)
+        let visible = targetScreen?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
+        let step: CGFloat = 28
+        var nextX = baseFrame.origin.x + step
+        var nextY = baseFrame.origin.y - step
+
+        if nextX + baseFrame.width > visible.maxX {
+            nextX = visible.minX + step
+        }
+        if nextY < visible.minY {
+            nextY = max(visible.minY, visible.maxY - baseFrame.height - step)
+        }
+        return NSRect(x: nextX, y: nextY, width: baseFrame.width, height: baseFrame.height)
     }
 
     func bringEditorToFront() {
         isEditorTemporarilyHidden = false
+        if activeEditorController == nil {
+            activeEditorController = editorControllers.last
+        }
         if let activeEditorController {
             activeEditorController.presentWindow()
         }
@@ -122,8 +253,13 @@ final class EditorWindowManager: EditorWindowManaging {
         isEditorTemporarilyHidden = hidden
         guard !UIRuntimeEnvironment.isUnitTestHost else { return }
         if hidden {
-            activeEditorController?.window?.orderOut(nil)
+            for controller in editorControllers where !controller.isWindowClosed {
+                controller.window?.orderOut(nil)
+            }
         } else {
+            for controller in editorControllers where !controller.isWindowClosed && controller !== activeEditorController {
+                controller.window?.orderFront(nil)
+            }
             activeEditorController?.presentWindow()
         }
     }
@@ -157,8 +293,15 @@ final class EditorWindowManager: EditorWindowManaging {
     }
 
     func showQuickPreviewThumbnail(for result: CaptureResult) {
-        dismissQuickPreviewThumbnail()
         lastOpenedID = result.id
+        let limit = max(1, preferencesStore.preferences.quickPreviewMaxStackCount)
+        while quickPreviewStack.count >= limit {
+            let oldest = quickPreviewStack.removeFirst()
+            if quickPreviewController === oldest {
+                quickPreviewController = quickPreviewStack.last
+            }
+            oldest.dismiss()
+        }
 
         let controller = QuickPreviewWindowController(
             result: result,
@@ -166,20 +309,24 @@ final class EditorWindowManager: EditorWindowManaging {
             system: system,
             coordinator: coordinator
         )
+        controller.stackSlot = quickPreviewStack.count
         controller.onDismiss = { [weak self, weak controller] in
             guard let self, let controller else { return }
+            self.quickPreviewStack.removeAll { $0 === controller }
             if self.quickPreviewController === controller {
-                self.quickPreviewController = nil
+                self.quickPreviewController = self.quickPreviewStack.last
             }
         }
+        quickPreviewStack.append(controller)
         quickPreviewController = controller
         controller.present()
     }
 
     func dismissQuickPreviewThumbnail() {
-        guard let existing = quickPreviewController else { return }
+        let existing = quickPreviewStack
+        quickPreviewStack.removeAll()
         quickPreviewController = nil
-        existing.dismiss()
+        existing.forEach { $0.dismiss() }
     }
 
     func showHUDNotification(

@@ -5,6 +5,22 @@ import Foundation
 import ImageIO
 import UniformTypeIdentifiers
 
+/// Alignment target for batch annotation alignment in `CanvasSession.alignSelectedAnnotations(_:)`. 
+public enum AnnotationAlignment: String, Sendable, CaseIterable, Hashable {
+    case left
+    case centerHorizontal
+    case right
+    case top
+    case centerVertical
+    case bottom
+}
+
+/// Axis for equal-spacing batch annotation distribution in `CanvasSession.distributeSelectedAnnotations(_:)`. 
+public enum AnnotationDistributionAxis: String, Sendable, CaseIterable, Hashable {
+    case horizontal
+    case vertical
+}
+
 /// Zoom navigation directives dispatched from `CanvasSession` to the hosted `InteractiveCanvasView`.
 enum CanvasZoomCommand: Sendable, Equatable {
     case zoomToFit
@@ -110,6 +126,20 @@ final class CanvasSession: CanvasSessionControlling {
         }
     }
 
+    /// Switches auto-generated step counter badges between numeric (`1, 2, 3...`) and alphabetic (`A, B, C...`) sequences.
+    var counterUseAlphabeticSequence: Bool = false {
+        didSet {
+            if counterUseAlphabeticSequence != oldValue {
+                subject.send()
+            }
+        }
+    }
+
+    /// Formatted label for the next step counter badge respecting `counterUseAlphabeticSequence`.
+    var nextCounterLabel: String {
+        Self.counterLabel(for: document.nextCounterValue, alphabetic: counterUseAlphabeticSequence)
+    }
+
     var canUndo: Bool { !undoStack.isEmpty }
     var canRedo: Bool { !redoStack.isEmpty }
     var stateDidChange: AnyPublisher<Void, Never> { subject.eraseToAnyPublisher() }
@@ -125,14 +155,26 @@ final class CanvasSession: CanvasSessionControlling {
     let tools: ToolsModuleServices
     let preferencesStore: PreferencesStore?
 
-    private var undoStack: [DocumentSnapshot] = []
-    private var redoStack: [DocumentSnapshot] = []
+    private struct UndoEntry: Sendable {
+        let snapshot: DocumentSnapshot
+        let manualExtendedCanvas: ExtendedCanvasInsets
+    }
+
+    private var undoStack: [UndoEntry] = []
+    private var redoStack: [UndoEntry] = []
     private let maxUndoDepth = 100
     /// Memory budget for distinct `CGImage` buffers retained across undo snapshots (512 MB).
     private let maxUndoDistinctImageBytes = 512 * 1024 * 1024
-    private var interactiveSnapshotPending: DocumentSnapshot?
+    private var interactiveSnapshotPending: UndoEntry?
+    private var manualExtendedCanvas: ExtendedCanvasInsets = .zero
+    private var lastNudgeTimestamp: TimeInterval?
+    private var lastNudgeTargetIDs: Set<UUID> = []
+    private let nudgeCoalesceInterval: TimeInterval = 0.3
     private var isSyncingStyleFromSelection = false
     private var copiedAnnotations: [Annotation] = []
+    private var copiedStyle: AnnotationStyle?
+    var returnToSelectAfterDrawing: Bool = false
+    var isToolLocked: Bool = false
     private let subject = PassthroughSubject<Void, Never>()
     private let zoomDidChangeSubject = PassthroughSubject<CGFloat, Never>()
     private let zoomSubject = PassthroughSubject<CanvasZoomCommand, Never>()
@@ -157,13 +199,39 @@ final class CanvasSession: CanvasSessionControlling {
         self.renderer = renderer
         self.tools = tools
         self.preferencesStore = preferencesStore
+        self.manualExtendedCanvas = Self.extractManualExtendedInsets(from: document)
+        if !document.annotations.isEmpty {
+            var cleanDoc = document
+            cleanDoc.annotations = []
+            cleanDoc.isDirty = false
+            self.undoStack = [
+                UndoEntry(snapshot: DocumentSnapshot(from: cleanDoc), manualExtendedCanvas: self.manualExtendedCanvas)
+            ]
+        }
     }
 
     // MARK: - Undo / Redo
 
+    private func makeCurrentUndoEntry() -> UndoEntry {
+        UndoEntry(snapshot: DocumentSnapshot(from: document), manualExtendedCanvas: manualExtendedCanvas)
+    }
+
+    private func resetNudgeCoalescing() {
+        lastNudgeTimestamp = nil
+        lastNudgeTargetIDs.removeAll()
+    }
+
     private func pushUndoSnapshot(_ snapshot: DocumentSnapshot? = nil) {
-        let snap = snapshot ?? DocumentSnapshot(from: document)
-        undoStack.append(snap)
+        let entry = UndoEntry(
+            snapshot: snapshot ?? DocumentSnapshot(from: document),
+            manualExtendedCanvas: manualExtendedCanvas
+        )
+        pushUndoEntry(entry)
+    }
+
+    private func pushUndoEntry(_ entry: UndoEntry) {
+        resetNudgeCoalescing()
+        undoStack.append(entry)
         if undoStack.count > maxUndoDepth {
             undoStack.removeFirst(undoStack.count - maxUndoDepth)
         }
@@ -171,14 +239,27 @@ final class CanvasSession: CanvasSessionControlling {
         redoStack.removeAll()
     }
 
+    private func snapshotMatchesCurrentDocument(_ entry: UndoEntry) -> Bool {
+        let snap = entry.snapshot
+        return ObjectIdentifier(snap.baseImage) == ObjectIdentifier(document.baseImage)
+            && snap.scaleFactor == document.scaleFactor
+            && snap.cropRect == document.cropRect
+            && snap.rotation == document.rotation
+            && snap.extendedCanvas == document.extendedCanvas
+            && snap.annotations == document.annotations
+            && snap.backdrop == document.backdrop
+            && snap.nextCounterValue == document.nextCounterValue
+            && entry.manualExtendedCanvas == manualExtendedCanvas
+    }
+
     private func pruneUndoStackForMemoryBudget() {
         while undoStack.count > 1 {
             var seenImages: Set<ObjectIdentifier> = [ObjectIdentifier(document.baseImage)]
             var distinctBytes = 0
-            for snap in undoStack {
-                let id = ObjectIdentifier(snap.baseImage)
+            for entry in undoStack {
+                let id = ObjectIdentifier(entry.snapshot.baseImage)
                 if seenImages.insert(id).inserted {
-                    distinctBytes += max(1, snap.baseImage.bytesPerRow * snap.baseImage.height)
+                    distinctBytes += max(1, entry.snapshot.baseImage.bytesPerRow * entry.snapshot.baseImage.height)
                 }
             }
             if distinctBytes <= maxUndoDistinctImageBytes {
@@ -188,7 +269,10 @@ final class CanvasSession: CanvasSessionControlling {
         }
     }
 
-    private func applySnapshot(_ snapshot: DocumentSnapshot) {
+    private func applyUndoEntry(_ entry: UndoEntry) {
+        resetNudgeCoalescing()
+        let snapshot = entry.snapshot
+        manualExtendedCanvas = entry.manualExtendedCanvas
         document.baseImage = snapshot.baseImage
         document.scaleFactor = snapshot.scaleFactor
         document.cropRect = snapshot.cropRect
@@ -231,21 +315,22 @@ final class CanvasSession: CanvasSessionControlling {
 
     func undo() {
         guard let previous = undoStack.popLast() else { return }
-        redoStack.append(DocumentSnapshot(from: document))
-        applySnapshot(previous)
+        redoStack.append(makeCurrentUndoEntry())
+        applyUndoEntry(previous)
     }
 
     func redo() {
         guard let next = redoStack.popLast() else { return }
-        undoStack.append(DocumentSnapshot(from: document))
-        applySnapshot(next)
+        undoStack.append(makeCurrentUndoEntry())
+        applyUndoEntry(next)
     }
 
     // MARK: - Coalesced Interactive Editing (60fps Drag / Handle Moves)
 
     func beginInteractiveMutation() {
+        resetNudgeCoalescing()
         if interactiveSnapshotPending == nil {
-            interactiveSnapshotPending = DocumentSnapshot(from: document)
+            interactiveSnapshotPending = makeCurrentUndoEntry()
         }
     }
 
@@ -275,7 +360,8 @@ final class CanvasSession: CanvasSessionControlling {
     func commitInteractiveMutation() {
         guard let pending = interactiveSnapshotPending else { return }
         interactiveSnapshotPending = nil
-        pushUndoSnapshot(pending)
+        guard !snapshotMatchesCurrentDocument(pending) else { return }
+        pushUndoEntry(pending)
         reschedulePendingTextConcealOCR()
         subject.send()
     }
@@ -283,7 +369,7 @@ final class CanvasSession: CanvasSessionControlling {
     func cancelInteractiveMutation() {
         guard let pending = interactiveSnapshotPending else { return }
         interactiveSnapshotPending = nil
-        applySnapshot(pending)
+        applyUndoEntry(pending)
     }
 
     // MARK: - Annotations CRUD
@@ -375,6 +461,260 @@ final class CanvasSession: CanvasSessionControlling {
         }
     }
 
+    // MARK: - Multi-Selection, Z-Order, Batch Alignment & Distribution
+
+    /// Toggles membership of `id` in the multi-selection set (used by `Shift+Click`).
+    func toggleAnnotationSelection(_ id: UUID) {
+        guard document.annotations.contains(where: { $0.id == id }) else { return }
+        var updated = activeSelectedIDs()
+        if updated.contains(id) {
+            updated.remove(id)
+        } else {
+            updated.insert(id)
+        }
+        let nextPrimary: UUID?
+        if updated.contains(id) {
+            nextPrimary = id
+        } else {
+            nextPrimary = document.annotations.last(where: { updated.contains($0.id) })?.id
+        }
+        setSelectedAnnotationIDs(updated, primary: nextPrimary)
+    }
+
+    /// Replaces the current multi-selection set cleanly while keeping `selectedAnnotationID` synchronized.
+    func setSelectedAnnotationIDs(_ ids: Set<UUID>, primary: UUID? = nil) {
+        let validIDs = Set(document.annotations.map(\.id))
+        let filtered = ids.intersection(validIDs)
+        selectedAnnotationIDs = filtered
+        let resolvedPrimary: UUID?
+        if let primary, filtered.contains(primary) {
+            resolvedPrimary = primary
+        } else {
+            resolvedPrimary = document.annotations.last(where: { filtered.contains($0.id) })?.id
+        }
+        if selectedAnnotationID != resolvedPrimary {
+            selectedAnnotationID = resolvedPrimary
+        } else {
+            if let resolvedPrimary,
+               let ann = document.annotations.first(where: { $0.id == resolvedPrimary }) {
+                syncCurrentStyle(from: ann)
+            }
+            subject.send()
+        }
+        if !filtered.isEmpty && activeSelectionRect != nil {
+            activeSelectionRect = nil
+        }
+    }
+
+    /// Moves all selected annotations above all unselected annotations while preserving their relative order.
+    func bringSelectedToFront() {
+        reorderSelectedAnnotations { ordered, selectedIDs in
+            let unselected = ordered.filter { !selectedIDs.contains($0.id) }
+            let selected = ordered.filter { selectedIDs.contains($0.id) }
+            return unselected + selected
+        }
+    }
+
+    /// Moves all selected annotations below all unselected annotations while preserving their relative order.
+    func sendSelectedToBack() {
+        reorderSelectedAnnotations { ordered, selectedIDs in
+            let selected = ordered.filter { selectedIDs.contains($0.id) }
+            let unselected = ordered.filter { !selectedIDs.contains($0.id) }
+            return selected + unselected
+        }
+    }
+
+    /// Steps each selected annotation one layer upward in z-order.
+    func bringSelectedForward() {
+        reorderSelectedAnnotations { ordered, selectedIDs in
+            var result = ordered
+            guard result.count >= 2 else { return result }
+            for i in stride(from: result.count - 2, through: 0, by: -1) {
+                if selectedIDs.contains(result[i].id) && !selectedIDs.contains(result[i + 1].id) {
+                    result.swapAt(i, i + 1)
+                }
+            }
+            return result
+        }
+    }
+
+    /// Steps each selected annotation one layer downward in z-order.
+    func sendSelectedBackward() {
+        reorderSelectedAnnotations { ordered, selectedIDs in
+            var result = ordered
+            guard result.count >= 2 else { return result }
+            for i in 1..<result.count {
+                if selectedIDs.contains(result[i].id) && !selectedIDs.contains(result[i - 1].id) {
+                    result.swapAt(i, i - 1)
+                }
+            }
+            return result
+        }
+    }
+
+    private func reorderSelectedAnnotations(
+        transform: ([Annotation], Set<UUID>) -> [Annotation]
+    ) {
+        let targetIDs = activeSelectedIDs()
+        guard !targetIDs.isEmpty, document.annotations.count > 1 else { return }
+
+        let indexed = document.annotations.enumerated().sorted { lhs, rhs in
+            if lhs.element.zIndex != rhs.element.zIndex {
+                return lhs.element.zIndex < rhs.element.zIndex
+            }
+            return lhs.offset < rhs.offset
+        }
+        let ordered = indexed.map(\.element)
+        var reordered = transform(ordered, targetIDs)
+        let previousOrderIDs = ordered.map(\.id)
+        let newOrderIDs = reordered.map(\.id)
+        guard previousOrderIDs != newOrderIDs else { return }
+
+        pushUndoSnapshot()
+        for i in reordered.indices {
+            reordered[i].zIndex = i
+        }
+        document.annotations = reordered
+        document.isDirty = true
+        subject.send()
+    }
+
+    /// Aligns selected unlocked annotations to their shared selection bounds (or canvas bounds when only 1 is selected).
+    func alignSelectedAnnotations(_ alignment: AnnotationAlignment) {
+        let targetIDs = activeSelectedIDs()
+        guard !targetIDs.isEmpty else { return }
+
+        let scale = max(1.0, document.scaleFactor)
+        let selectedEntries: [(index: Int, annotation: Annotation, box: CGRect)] = document.annotations.enumerated().compactMap { idx, ann in
+            guard targetIDs.contains(ann.id) else { return nil }
+            let box = CanvasGeometry.visualBoundingBox(for: ann, scaleFactor: scale)
+            return (idx, ann, box)
+        }
+        guard !selectedEntries.isEmpty else { return }
+
+        let referenceRect: CGRect
+        if selectedEntries.count >= 2 {
+            var unionRect = selectedEntries[0].box
+            for entry in selectedEntries.dropFirst() {
+                unionRect = unionRect.union(entry.box)
+            }
+            referenceRect = unionRect
+        } else {
+            referenceRect = CGRect(origin: .zero, size: document.pixelSize)
+        }
+
+        var deltas: [(index: Int, dx: CGFloat, dy: CGFloat)] = []
+        for entry in selectedEntries where !entry.annotation.isLocked {
+            var dx: CGFloat = 0
+            var dy: CGFloat = 0
+            switch alignment {
+            case .left:
+                dx = referenceRect.minX - entry.box.minX
+            case .centerHorizontal:
+                dx = referenceRect.midX - entry.box.midX
+            case .right:
+                dx = referenceRect.maxX - entry.box.maxX
+            case .top:
+                dy = referenceRect.minY - entry.box.minY
+            case .centerVertical:
+                dy = referenceRect.midY - entry.box.midY
+            case .bottom:
+                dy = referenceRect.maxY - entry.box.maxY
+            }
+            if abs(dx) > 0.01 || abs(dy) > 0.01 {
+                deltas.append((entry.index, dx, dy))
+            }
+        }
+        guard !deltas.isEmpty else { return }
+
+        pushUndoSnapshot()
+        for move in deltas {
+            document.annotations[move.index] = CanvasGeometry.translateAnnotation(
+                document.annotations[move.index],
+                dx: move.dx,
+                dy: move.dy
+            )
+        }
+        recomputeExtendedCanvas()
+        document.isDirty = true
+        subject.send()
+    }
+
+    /// Distributes 3+ selected annotations with equal spacing along the requested axis.
+    func distributeSelectedAnnotations(_ axis: AnnotationDistributionAxis) {
+        let targetIDs = activeSelectedIDs()
+        guard targetIDs.count >= 3 else { return }
+
+        let scale = max(1.0, document.scaleFactor)
+        var entries: [(index: Int, annotation: Annotation, box: CGRect)] = document.annotations.enumerated().compactMap { idx, ann in
+            guard targetIDs.contains(ann.id) else { return nil }
+            let box = CanvasGeometry.visualBoundingBox(for: ann, scaleFactor: scale)
+            return (idx, ann, box)
+        }
+        guard entries.count >= 3 else { return }
+
+        switch axis {
+        case .horizontal:
+            entries.sort { lhs, rhs in
+                if lhs.box.minX != rhs.box.minX { return lhs.box.minX < rhs.box.minX }
+                return lhs.index < rhs.index
+            }
+        case .vertical:
+            entries.sort { lhs, rhs in
+                if lhs.box.minY != rhs.box.minY { return lhs.box.minY < rhs.box.minY }
+                return lhs.index < rhs.index
+            }
+        }
+
+        let firstBox = entries.first!.box
+        let lastBox = entries.last!.box
+        let count = entries.count
+        var deltas: [(index: Int, dx: CGFloat, dy: CGFloat)] = []
+
+        switch axis {
+        case .horizontal:
+            let totalSpan = lastBox.maxX - firstBox.minX
+            let totalWidth = entries.reduce(CGFloat(0)) { $0 + $1.box.width }
+            let gap = (totalSpan - totalWidth) / CGFloat(count - 1)
+            var cursor = firstBox.maxX + gap
+            for i in 1..<(count - 1) {
+                let entry = entries[i]
+                let dx = cursor - entry.box.minX
+                if !entry.annotation.isLocked && abs(dx) > 0.01 {
+                    deltas.append((entry.index, dx, 0))
+                }
+                cursor += entry.box.width + gap
+            }
+        case .vertical:
+            let totalSpan = lastBox.maxY - firstBox.minY
+            let totalHeight = entries.reduce(CGFloat(0)) { $0 + $1.box.height }
+            let gap = (totalSpan - totalHeight) / CGFloat(count - 1)
+            var cursor = firstBox.maxY + gap
+            for i in 1..<(count - 1) {
+                let entry = entries[i]
+                let dy = cursor - entry.box.minY
+                if !entry.annotation.isLocked && abs(dy) > 0.01 {
+                    deltas.append((entry.index, 0, dy))
+                }
+                cursor += entry.box.height + gap
+            }
+        }
+
+        guard !deltas.isEmpty else { return }
+
+        pushUndoSnapshot()
+        for move in deltas {
+            document.annotations[move.index] = CanvasGeometry.translateAnnotation(
+                document.annotations[move.index],
+                dx: move.dx,
+                dy: move.dy
+            )
+        }
+        recomputeExtendedCanvas()
+        document.isDirty = true
+        subject.send()
+    }
+
     func randomizeHandDrawnSeed() {
         var newSeed = UInt64.random(in: 1...UInt64.max)
         if newSeed == currentStyle.handDrawnSeed {
@@ -462,6 +802,29 @@ final class CanvasSession: CanvasSessionControlling {
         updateAnnotation(selected)
     }
 
+    func setNextCounterValue(_ value: Int) {
+        let clamped = max(1, value)
+        guard clamped != document.nextCounterValue else { return }
+        pushUndoSnapshot()
+        document.nextCounterValue = clamped
+        subject.send()
+    }
+
+    nonisolated static func counterLabel(for value: Int, alphabetic: Bool) -> String {
+        let n = max(1, value)
+        guard alphabetic else { return "\(n)" }
+        var num = n
+        var chars: [Character] = []
+        while num > 0 {
+            num -= 1
+            if let scalar = UnicodeScalar(65 + (num % 26)) {
+                chars.append(Character(scalar))
+            }
+            num /= 26
+        }
+        return String(chars.reversed())
+    }
+
     func convertSelectedRulerToDoubleArrow() {
         guard let id = selectedAnnotationID,
               var selected = document.annotations.first(where: { $0.id == id }),
@@ -509,6 +872,68 @@ final class CanvasSession: CanvasSessionControlling {
         guard !targetIDs.isEmpty else { return false }
         copiedAnnotations = document.annotations.filter { targetIDs.contains($0.id) }
         return !copiedAnnotations.isEmpty
+    }
+
+    @discardableResult
+    func copySelectedAnnotationStyle() -> Bool {
+        guard let id = selectedAnnotationID,
+              let annotation = document.annotations.first(where: { $0.id == id }) else { return false }
+        copiedStyle = annotation.style
+        return true
+    }
+
+    @discardableResult
+    func pasteStyleToSelectedAnnotations() -> Bool {
+        guard let copiedStyle else { return false }
+        let targetIDs = activeSelectedIDs()
+        guard !targetIDs.isEmpty else { return false }
+        pushUndoSnapshot()
+        var changed = false
+        for index in document.annotations.indices where targetIDs.contains(document.annotations[index].id) {
+            guard !document.annotations[index].isLocked else { continue }
+            document.annotations[index].style = copiedStyle
+            changed = true
+        }
+        guard changed else { return false }
+        document.isDirty = true
+        subject.send()
+        return true
+    }
+
+    func toggleAnnotationHidden(id: UUID) {
+        guard let index = document.annotations.firstIndex(where: { $0.id == id }) else { return }
+        pushUndoSnapshot()
+        document.annotations[index].isHidden.toggle()
+        document.isDirty = true
+        subject.send()
+    }
+
+    func toggleAnnotationLocked(id: UUID) {
+        guard let index = document.annotations.firstIndex(where: { $0.id == id }) else { return }
+        pushUndoSnapshot()
+        document.annotations[index].isLocked.toggle()
+        document.isDirty = true
+        subject.send()
+    }
+
+    func moveAnnotation(fromIndex: Int, toIndex: Int) {
+        let ordered = document.annotations.sorted { $0.zIndex > $1.zIndex }
+        guard ordered.indices.contains(fromIndex), ordered.indices.contains(toIndex) else { return }
+        var ids = ordered.map(\.id)
+        let moved = ids.remove(at: fromIndex)
+        ids.insert(moved, at: toIndex)
+        pushUndoSnapshot()
+        for (position, id) in ids.enumerated() {
+            if let index = document.annotations.firstIndex(where: { $0.id == id }) {
+                document.annotations[index].zIndex = ids.count - position
+            }
+        }
+        document.isDirty = true
+        subject.send()
+    }
+
+    func selectAnnotation(id: UUID) {
+        selectedAnnotationID = id
     }
 
     @discardableResult
@@ -564,7 +989,17 @@ final class CanvasSession: CanvasSessionControlling {
         guard dx != 0 || dy != 0 else { return }
         let targetIDs = activeSelectedIDs()
         if !targetIDs.isEmpty {
-            pushUndoSnapshot()
+            let hasMovableTarget = document.annotations.contains { targetIDs.contains($0.id) && !$0.isLocked }
+            guard hasMovableTarget else { return }
+            let now = ProcessInfo.processInfo.systemUptime
+            let shouldCoalesce = !undoStack.isEmpty
+                && lastNudgeTargetIDs == targetIDs
+                && (lastNudgeTimestamp.map { (now - $0) <= nudgeCoalesceInterval } ?? false)
+            if !shouldCoalesce {
+                pushUndoSnapshot()
+            }
+            lastNudgeTimestamp = now
+            lastNudgeTargetIDs = targetIDs
             for i in document.annotations.indices where targetIDs.contains(document.annotations[i].id) {
                 if !document.annotations[i].isLocked {
                     document.annotations[i] = CanvasGeometry.translateAnnotation(document.annotations[i], dx: dx, dy: dy)
@@ -723,6 +1158,43 @@ final class CanvasSession: CanvasSessionControlling {
         subject.send()
     }
 
+    /// Manually expands the editable canvas outward by the requested logical point insets (clamped up to 6,000pt/dir).
+    func expandCanvas(top: CGFloat = 0, left: CGFloat = 0, bottom: CGFloat = 0, right: CGFloat = 0) {
+        let nextManual = ExtendedCanvasInsets(
+            top: manualExtendedCanvas.top + max(0, top),
+            left: manualExtendedCanvas.left + max(0, left),
+            bottom: manualExtendedCanvas.bottom + max(0, bottom),
+            right: manualExtendedCanvas.right + max(0, right)
+        )
+        guard nextManual != manualExtendedCanvas else { return }
+        pushUndoSnapshot()
+        manualExtendedCanvas = nextManual
+        recomputeExtendedCanvas()
+        document.isDirty = true
+        subject.send()
+    }
+
+    /// Detects and non-destructively trims uniform solid-color borders around all 4 edges without requiring Backdrop.
+    /// Returns `true` when uniform borders were detected and cropped.
+    @discardableResult
+    func trimUniformBorders() -> Bool {
+        guard let orientedBase = try? makeOrientedBaseImage(),
+              let detected = CanvasRenderer.detectUniformBorderRect(in: orientedBase, imageProcessing: tools.imageProcessing) else {
+            return false
+        }
+        let std = detected.standardized
+        let fullW = CGFloat(orientedBase.width)
+        let fullH = CGFloat(orientedBase.height)
+        guard std.width >= 2, std.height >= 2 else { return false }
+        let isNoOp = abs(std.minX) < 0.5
+            && abs(std.minY) < 0.5
+            && abs(std.width - fullW) < 0.5
+            && abs(std.height - fullH) < 0.5
+        guard !isNoOp else { return false }
+        applyCrop(std)
+        return true
+    }
+
     func applyResize(_ spec: CanvasResizeSpec) throws {
         let oldSize = document.pixelSize
         let visibleBase = try makeOrientedBaseImage()
@@ -785,6 +1257,7 @@ final class CanvasSession: CanvasSessionControlling {
         document.annotations = document.annotations.map {
             CanvasGeometry.rotateAnnotation($0, in: oldSize, clockwise: clockwise)
         }
+        manualExtendedCanvas = CanvasGeometry.rotateInsets(manualExtendedCanvas, clockwise: clockwise)
         document.extendedCanvas = CanvasGeometry.rotateInsets(document.extendedCanvas, clockwise: clockwise)
         if let sel = activeSelectionRect {
             activeSelectionRect = CanvasGeometry.rotateRect(sel, in: oldSize, clockwise: clockwise)
@@ -803,6 +1276,7 @@ final class CanvasSession: CanvasSessionControlling {
         document.baseImage = flattened
         document.cropRect = nil
         document.rotation = .deg0
+        manualExtendedCanvas = .zero
         document.extendedCanvas = .zero
         document.annotations.removeAll()
         document.backdrop.isEnabled = false
@@ -1061,6 +1535,44 @@ final class CanvasSession: CanvasSessionControlling {
         subject.send()
     }
 
+    /// Restores an editable `ScreenshotDocument` from a sidecar manifest and its base image into this session.
+    func loadFromSidecar(
+        _ sidecar: EditableDocumentSidecar,
+        baseImage: CGImage,
+        savedURL: URL? = nil
+    ) {
+        let restored = CanvasModule.restoreDocument(from: sidecar, baseImage: baseImage, savedURL: savedURL)
+        undoStack.removeAll()
+        redoStack.removeAll()
+        interactiveSnapshotPending = nil
+        selectedAnnotationIDs.removeAll()
+        selectedAnnotationID = nil
+        activeSelectionRect = nil
+        document = restored
+        manualExtendedCanvas = Self.extractManualExtendedInsets(from: restored)
+        recomputeExtendedCanvas()
+        subject.send()
+    }
+
+    /// Loads a sidecar manifest file (`document.jiest.json`) and its base image directly into this session.
+    func loadFromSidecarURL(_ manifestURL: URL, savedURL: URL? = nil) throws {
+        let restored = try CanvasModule.loadDocument(
+            fromSidecarURL: manifestURL,
+            savedURL: savedURL,
+            imageEncoding: tools.imageEncoding
+        )
+        undoStack.removeAll()
+        redoStack.removeAll()
+        interactiveSnapshotPending = nil
+        selectedAnnotationIDs.removeAll()
+        selectedAnnotationID = nil
+        activeSelectionRect = nil
+        document = restored
+        manualExtendedCanvas = Self.extractManualExtendedInsets(from: restored)
+        recomputeExtendedCanvas()
+        subject.send()
+    }
+
     // MARK: - Internal Helpers
 
     func makeOrientedBaseImage() throws -> CGImage {
@@ -1152,11 +1664,31 @@ final class CanvasSession: CanvasSessionControlling {
         }
     }
 
+    private static func extractManualExtendedInsets(from doc: ScreenshotDocument) -> ExtendedCanvasInsets {
+        let annInsets = CanvasRenderer.computeAnnotationOnlyInsets(
+            annotations: doc.annotations,
+            orientedPixelSize: doc.pixelSize,
+            scaleFactor: doc.scaleFactor
+        )
+        return ExtendedCanvasInsets(
+            top: doc.extendedCanvas.top > annInsets.top ? doc.extendedCanvas.top : 0,
+            left: doc.extendedCanvas.left > annInsets.left ? doc.extendedCanvas.left : 0,
+            bottom: doc.extendedCanvas.bottom > annInsets.bottom ? doc.extendedCanvas.bottom : 0,
+            right: doc.extendedCanvas.right > annInsets.right ? doc.extendedCanvas.right : 0
+        )
+    }
+
     private func recomputeExtendedCanvas() {
-        document.extendedCanvas = CanvasRenderer.computeAnnotationOnlyInsets(
+        let annotationInsets = CanvasRenderer.computeAnnotationOnlyInsets(
             annotations: document.annotations,
             orientedPixelSize: document.pixelSize,
             scaleFactor: document.scaleFactor
+        )
+        document.extendedCanvas = ExtendedCanvasInsets(
+            top: max(manualExtendedCanvas.top, annotationInsets.top),
+            left: max(manualExtendedCanvas.left, annotationInsets.left),
+            bottom: max(manualExtendedCanvas.bottom, annotationInsets.bottom),
+            right: max(manualExtendedCanvas.right, annotationInsets.right)
         )
     }
 
@@ -1391,5 +1923,87 @@ final class CanvasSession: CanvasSessionControlling {
         while bottom < h - 1 && !differs(px, bottom + 1) { bottom += 1 }
 
         return CGRect(x: left, y: top, width: right - left + 1, height: bottom - top + 1)
+    }
+}
+
+// MARK: - CanvasSessionControlling Wave 1 Extensions
+
+@MainActor
+public extension CanvasSessionControlling {
+    var selectedAnnotationIDSet: Set<UUID> {
+        if let session = self as? CanvasSession {
+            return session.selectedAnnotationIDs
+        }
+        return selectedAnnotationID.map { Set([$0]) } ?? []
+    }
+
+    func toggleAnnotationSelection(_ id: UUID) {
+        (self as? CanvasSession)?.toggleAnnotationSelection(id)
+    }
+
+    func setSelectedAnnotationIDs(_ ids: Set<UUID>, primary: UUID? = nil) {
+        (self as? CanvasSession)?.setSelectedAnnotationIDs(ids, primary: primary)
+    }
+
+    func bringSelectedToFront() {
+        (self as? CanvasSession)?.bringSelectedToFront()
+    }
+
+    func sendSelectedToBack() {
+        (self as? CanvasSession)?.sendSelectedToBack()
+    }
+
+    func bringSelectedForward() {
+        (self as? CanvasSession)?.bringSelectedForward()
+    }
+
+    func sendSelectedBackward() {
+        (self as? CanvasSession)?.sendSelectedBackward()
+    }
+
+    func alignSelectedAnnotations(_ alignment: AnnotationAlignment) {
+        (self as? CanvasSession)?.alignSelectedAnnotations(alignment)
+    }
+
+    func distributeSelectedAnnotations(_ axis: AnnotationDistributionAxis) {
+        (self as? CanvasSession)?.distributeSelectedAnnotations(axis)
+    }
+
+    func loadFromSidecar(_ sidecar: EditableDocumentSidecar, baseImage: CGImage, savedURL: URL? = nil) {
+        (self as? CanvasSession)?.loadFromSidecar(sidecar, baseImage: baseImage, savedURL: savedURL)
+    }
+
+    func loadFromSidecarURL(_ manifestURL: URL, savedURL: URL? = nil) throws {
+        guard let session = self as? CanvasSession else {
+            throw JiestError.notImplemented("loadFromSidecarURL")
+        }
+        try session.loadFromSidecarURL(manifestURL, savedURL: savedURL)
+    }
+
+    // MARK: - Wave 2 Extensions
+
+    var counterUseAlphabeticSequence: Bool {
+        get { (self as? CanvasSession)?.counterUseAlphabeticSequence ?? false }
+        set { (self as? CanvasSession)?.counterUseAlphabeticSequence = newValue }
+    }
+
+    var nextCounterLabel: String {
+        if let session = self as? CanvasSession {
+            return session.nextCounterLabel
+        }
+        return "\(document.nextCounterValue)"
+    }
+
+    func setNextCounterValue(_ value: Int) {
+        (self as? CanvasSession)?.setNextCounterValue(value)
+    }
+
+    func expandCanvas(top: CGFloat = 0, left: CGFloat = 0, bottom: CGFloat = 0, right: CGFloat = 0) {
+        (self as? CanvasSession)?.expandCanvas(top: top, left: left, bottom: bottom, right: right)
+    }
+
+    @discardableResult
+    func trimUniformBorders() -> Bool {
+        (self as? CanvasSession)?.trimUniformBorders() ?? false
     }
 }

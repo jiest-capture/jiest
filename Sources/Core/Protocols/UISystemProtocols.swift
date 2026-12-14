@@ -12,6 +12,7 @@ public protocol AppCoordinating: AnyObject {
     var uiServices: UIModuleServices { get }
     var systemServices: SystemModuleServices { get }
     var lastCaptureResult: CaptureResult? { get }
+    var isScreenRecording: Bool { get }
 
     func start(isUnitTestHost: Bool)
     func triggerCapture(_ mode: CaptureMode, overridePostActions: PostCaptureActions?)
@@ -24,9 +25,17 @@ public protocol AppCoordinating: AnyObject {
     func goToNextPic()
     func showPreferences(tab: PreferencesTab?)
     func showLibraryPopover()
+    func showLibraryPopover(initialQuery: String?)
     func showUploadsWindow()
     func pinImage(_ image: CGImage, scaleFactor: CGFloat, title: String?)
     func saveRenderedImage(_ image: CGImage, metadata: CaptureMetadata, customURL: URL?) throws -> URL
+    func saveDocument(
+        _ document: ScreenshotDocument,
+        renderedImage: CGImage,
+        customURL: URL?,
+        formatOverride: ImageExportFormat?,
+        destinationFolderURL: URL?
+    ) throws -> URL
     func saveRenderedImageAs(_ image: CGImage, metadata: CaptureMetadata)
     func copyRenderedImage(_ image: CGImage, scaleFactor: CGFloat) throws
     func copyRenderedImageAsBase64(_ image: CGImage, scaleFactor: CGFloat) throws
@@ -43,9 +52,99 @@ public protocol AppCoordinating: AnyObject {
     func removeCaptureStackItem(id: UUID) -> Bool
     func saveAllCaptureStackItems()
     func closeCaptureStack()
+    func startScreenRecording(format: RecordingFormat, fullscreen: Bool)
+    func startWindowScreenRecording(format: RecordingFormat)
+    func handleCaptureCompletion(
+        _ result: CaptureResult,
+        mode: CaptureMode?,
+        overridePostActions: PostCaptureActions?
+    )
+    func composeCollage(from urls: [URL], layout: CollageLayout)
+    func arrangeAllPinnedWindows()
+    func pushCaptureToStack(_ result: CaptureResult)
+    func stopScreenRecording()
+    func toggleScreenRecordingPause()
+    func prepareForTermination()
+    func disableAllClickThrough()
+    func rebuildLibraryOCRIndex(
+        incremental: Bool,
+        progress: (@MainActor (Int, Int) -> Void)?
+    ) async
 }
 
 public extension AppCoordinating {
+    var isScreenRecording: Bool { false }
+
+    func startScreenRecording(format: RecordingFormat, fullscreen: Bool) {
+        _ = (format, fullscreen)
+    }
+
+    func startWindowScreenRecording(format: RecordingFormat) {
+        _ = format
+    }
+
+    func handleCaptureCompletion(
+        _ result: CaptureResult,
+        mode: CaptureMode?,
+        overridePostActions: PostCaptureActions?
+    ) {
+        _ = (result, mode, overridePostActions)
+    }
+
+    func composeCollage(from urls: [URL], layout: CollageLayout) {
+        _ = (urls, layout)
+    }
+
+    func arrangeAllPinnedWindows() {}
+
+    func pushCaptureToStack(_ result: CaptureResult) {
+        _ = result
+    }
+
+    func stopScreenRecording() {}
+
+    func toggleScreenRecordingPause() {}
+
+    func prepareForTermination() {}
+
+    func disableAllClickThrough() {
+        uiServices.pinnedWindows.disableAllClickThrough()
+    }
+
+    func saveDocument(
+        _ document: ScreenshotDocument,
+        renderedImage: CGImage,
+        customURL: URL?,
+        formatOverride: ImageExportFormat?
+    ) throws -> URL {
+        try saveDocument(
+            document,
+            renderedImage: renderedImage,
+            customURL: customURL,
+            formatOverride: formatOverride,
+            destinationFolderURL: nil
+        )
+    }
+
+    func saveDocument(
+        _ document: ScreenshotDocument,
+        renderedImage: CGImage,
+        customURL: URL?,
+        formatOverride: ImageExportFormat?,
+        destinationFolderURL: URL?
+    ) throws -> URL {
+        _ = formatOverride
+        _ = destinationFolderURL
+        return try saveRenderedImage(renderedImage, metadata: document.metadata, customURL: customURL)
+    }
+
+    func rebuildLibraryOCRIndex(
+        incremental: Bool,
+        progress: (@MainActor (Int, Int) -> Void)?
+    ) async {
+        _ = (incremental, progress)
+    }
+
     func toggleCaptureStackTransaction() {
         uiServices.captureStack.toggleTransaction()
     }
@@ -70,6 +169,11 @@ public extension AppCoordinating {
     func closeCaptureStack() {
         uiServices.captureStack.closeFloatingWindowAndDestroyData()
     }
+
+    func showLibraryPopover(initialQuery: String?) {
+        _ = initialQuery
+        showLibraryPopover()
+    }
 }
 
 /// Status bar item, menu, and Library popover trigger implemented by `ui-sys-eng` in `Sources/UI/` (SPEC §10).
@@ -80,6 +184,14 @@ public protocol MenuBarManaging: AnyObject {
     func refreshMenu()
     func flashConfirmationIcon()
     func showLibraryPopover()
+    func showLibraryPopover(initialQuery: String?)
+}
+
+public extension MenuBarManaging {
+    func showLibraryPopover(initialQuery: String?) {
+        _ = initialQuery
+        showLibraryPopover()
+    }
 }
 
 /// Editor, Quick Preview Thumbnail, Preferences, Uploads, Library, Onboarding, and HUD notifications implemented by `ui-sys-eng` in `Sources/UI/` (SPEC §4, §9, §10, §13, §15).
@@ -118,6 +230,7 @@ public extension EditorWindowManaging {
 public protocol PinnedWindowManaging: AnyObject {
     var pinnedWindowIDs: [UUID] { get }
     var arePinnedWindowsVisible: Bool { get }
+    var activeClickThroughCount: Int { get }
 
     func configure(coordinator: any AppCoordinating)
     @discardableResult
@@ -137,6 +250,7 @@ public protocol PinnedWindowManaging: AnyObject {
 }
 
 public extension PinnedWindowManaging {
+    var activeClickThroughCount: Int { 0 }
     func setClickThrough(_ enabled: Bool, for id: UUID) { _ = (enabled, id) }
     func disableAllClickThrough() {}
     func setOpacity(_ opacity: CGFloat, for id: UUID) { _ = (opacity, id) }
@@ -276,6 +390,13 @@ public protocol S3UploadServicing: Sendable {
     func loadSecretAccessKey() async throws -> String?
     func listUploadRecords() async -> [UploadRecord]
     func deleteUploadRecord(id: UUID) async
+    func recordUpload(_ record: UploadRecord) async
+}
+
+public extension S3UploadServicing {
+    func recordUpload(_ record: UploadRecord) async {
+        _ = record
+    }
 }
 
 /// Editable in-session ring buffer for `Restore Previous Pic` / `Go to Next Pic` implemented by `ui-sys-eng` in `Sources/System/` (SPEC §10.3).
@@ -296,16 +417,37 @@ public protocol SessionHistoryServicing: AnyObject {
 /// Disk-backed screenshot Library browser service implemented by `ui-sys-eng` in `Sources/System/` (SPEC §10.2).
 public protocol CaptureLibraryServicing: Sendable {
     func listEntries(in folderURL: URL, searchQuery: String?, limit: Int?) async -> [CaptureHistoryEntry]
+    func searchEntries(in folderURL: URL, query: LibrarySearchQuery) async -> [CaptureHistoryEntry]
     func record(capture: CaptureResult, savedURL: URL?) async throws -> CaptureHistoryEntry
     func loadCapture(for entry: CaptureHistoryEntry) async throws -> CaptureResult
     func deleteEntry(_ entry: CaptureHistoryEntry, deleteFileFromDisk: Bool) async throws
     func indexOCR(for fileURL: URL, text: String, sourceApp: String?, bundleID: String?) async
     func toggleFavorite(for id: UUID) async -> Bool
     func saveEditableSidecar(for document: ScreenshotDocument, imageURL: URL) async throws
+    func saveEditableSidecar(for document: ScreenshotDocument, imageURL: URL, renderedImage: CGImage?) async throws
     func loadEditableDocument(for entry: CaptureHistoryEntry) async throws -> ScreenshotDocument
+    func rebuildOCRIndex(
+        in folderURL: URL,
+        primaryLanguage: String,
+        incremental: Bool,
+        progress: (@Sendable (Int, Int) -> Void)?
+    ) async -> Int
+    func indexStats() async -> LibraryIndexStats
+    func clearIndex() async
+    func cancelBackgroundIndexing() async
+    func reindexEntry(_ entry: CaptureHistoryEntry, primaryLanguage: String) async
+    func findSimilarEntries(for entry: CaptureHistoryEntry, in folderURL: URL, limit: Int) async -> [CaptureHistoryEntry]
+    func runOrphanGarbageCollection(in folderURL: URL) async -> Int
+    func migrateLegacyFavorites(_ paths: Set<String>) async
+    func fetchEntries(forPaths paths: [String]) async -> [CaptureHistoryEntry]
+    func clearSpotlightIndex() async
+    func recoverPendingIndexingJobs() async
 }
 
 public extension CaptureLibraryServicing {
+    func searchEntries(in folderURL: URL, query: LibrarySearchQuery) async -> [CaptureHistoryEntry] {
+        await listEntries(in: folderURL, searchQuery: query.rawText, limit: query.limit)
+    }
     func indexOCR(for fileURL: URL, text: String, sourceApp: String?, bundleID: String?) async {
         _ = (fileURL, text, sourceApp, bundleID)
     }
@@ -313,10 +455,46 @@ public extension CaptureLibraryServicing {
     func saveEditableSidecar(for document: ScreenshotDocument, imageURL: URL) async throws {
         _ = (document, imageURL)
     }
+    func saveEditableSidecar(for document: ScreenshotDocument, imageURL: URL, renderedImage: CGImage?) async throws {
+        _ = renderedImage
+        try await saveEditableSidecar(for: document, imageURL: imageURL)
+    }
     func loadEditableDocument(for entry: CaptureHistoryEntry) async throws -> ScreenshotDocument {
         let result = try await loadCapture(for: entry)
         return ScreenshotDocument(captureResult: result)
     }
+    func rebuildOCRIndex(
+        in folderURL: URL,
+        primaryLanguage: String,
+        incremental: Bool,
+        progress: (@Sendable (Int, Int) -> Void)?
+    ) async -> Int {
+        _ = (folderURL, primaryLanguage, incremental, progress)
+        return 0
+    }
+    func indexStats() async -> LibraryIndexStats { LibraryIndexStats() }
+    func clearIndex() async {}
+    func cancelBackgroundIndexing() async {}
+    func reindexEntry(_ entry: CaptureHistoryEntry, primaryLanguage: String) async {
+        _ = (entry, primaryLanguage)
+    }
+    func findSimilarEntries(for entry: CaptureHistoryEntry, in folderURL: URL, limit: Int) async -> [CaptureHistoryEntry] {
+        _ = (entry, folderURL, limit)
+        return []
+    }
+    func runOrphanGarbageCollection(in folderURL: URL) async -> Int {
+        _ = folderURL
+        return 0
+    }
+    func migrateLegacyFavorites(_ paths: Set<String>) async {
+        _ = paths
+    }
+    func fetchEntries(forPaths paths: [String]) async -> [CaptureHistoryEntry] {
+        _ = paths
+        return []
+    }
+    func clearSpotlightIndex() async {}
+    func recoverPendingIndexingJobs() async {}
 }
 
 /// `jiest://` URL scheme parser and router implemented by `ui-sys-eng` in `Sources/System/` (SPEC §12.2).
@@ -438,6 +616,9 @@ public struct SystemModuleServices {
     public let library: any CaptureLibraryServicing
     public let urlRouter: any URLCommandRouting
     public let launchAtLogin: any LaunchAtLoginManaging
+    public let cloudUploadRouter: CloudUploadRouter
+    public let automationRuleEngine: AutomationRuleEngine
+    public let localIPC: LocalIPCServer
 
     public init(
         hotkeys: any GlobalHotkeyManaging,
@@ -446,7 +627,10 @@ public struct SystemModuleServices {
         sessionHistory: any SessionHistoryServicing,
         library: any CaptureLibraryServicing,
         urlRouter: any URLCommandRouting,
-        launchAtLogin: any LaunchAtLoginManaging
+        launchAtLogin: any LaunchAtLoginManaging,
+        cloudUploadRouter: CloudUploadRouter? = nil,
+        automationRuleEngine: AutomationRuleEngine = AutomationRuleEngine(),
+        localIPC: LocalIPCServer = LocalIPCServer()
     ) {
         self.hotkeys = hotkeys
         self.exportClipboard = exportClipboard
@@ -455,5 +639,8 @@ public struct SystemModuleServices {
         self.library = library
         self.urlRouter = urlRouter
         self.launchAtLogin = launchAtLogin
+        self.cloudUploadRouter = cloudUploadRouter ?? CloudUploadRouter(s3Service: s3Upload)
+        self.automationRuleEngine = automationRuleEngine
+        self.localIPC = localIPC
     }
 }

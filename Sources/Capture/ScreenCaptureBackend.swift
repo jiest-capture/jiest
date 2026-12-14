@@ -49,6 +49,121 @@ internal protocol ScreenCaptureBackend: AnyObject {
 
     @discardableResult
     func postScrollWheelEvent(at quartzPoint: CGPoint, deltaPixelsY: Int32) -> Bool
+
+    @discardableResult
+    func postScrollWheelEvent(at quartzPoint: CGPoint, deltaPixelsX: Int32, deltaPixelsY: Int32) -> Bool
+}
+
+/// Resolved target geometry, DPI scale, and fullscreen classification for single-window captures.
+internal struct ResolvedWindowCaptureGeometry: Sendable, Equatable {
+    let contentRect: CGRect
+    let pixelWidth: Int
+    let pixelHeight: Int
+    let scale: CGFloat
+    let isFullscreen: Bool
+    let ignoreShadows: Bool
+}
+
+/// Pure, testable geometry & scale resolver for `ScreenCaptureKitBridge.captureWindow`.
+internal enum WindowCaptureGeometryResolver {
+    static func resolveOwningDisplay(
+        windowFrame: CGRect,
+        displays: [DisplayInfo]
+    ) -> DisplayInfo? {
+        guard !displays.isEmpty else { return nil }
+
+        var bestOverlapDisplay: DisplayInfo?
+        var bestOverlapArea: CGFloat = 0
+
+        for display in displays {
+            let intersection = display.frame.intersection(windowFrame)
+            guard !intersection.isNull else { continue }
+            let area = intersection.width * intersection.height
+            if area > bestOverlapArea {
+                bestOverlapArea = area
+                bestOverlapDisplay = display
+            }
+        }
+
+        if let bestOverlapDisplay {
+            return bestOverlapDisplay
+        }
+
+        return displays.min { lhs, rhs in
+            let lDist = hypot(windowFrame.midX - lhs.frame.midX, windowFrame.midY - lhs.frame.midY)
+            let rDist = hypot(windowFrame.midX - rhs.frame.midX, windowFrame.midY - rhs.frame.midY)
+            return lDist < rDist
+        }
+    }
+
+    static func isFullscreenWindow(
+        windowFrame: CGRect,
+        owningDisplayFrame: CGRect?
+    ) -> Bool {
+        guard let displayFrame = owningDisplayFrame else { return false }
+        let intersection = windowFrame.intersection(displayFrame)
+        guard !intersection.isNull else { return false }
+        let matchesFullWidth = abs(intersection.width - displayFrame.width) <= 4.0
+        guard matchesFullWidth else { return false }
+        if abs(intersection.height - displayFrame.height) <= 4.0 {
+            return true
+        }
+        // Support macOS notched displays / always-visible fullscreen menu bar where the fullscreen
+        // window sits flush against the bottom edge with a 32–120pt top inset.
+        let topInset = intersection.minY - displayFrame.minY
+        let flushBottom = abs(intersection.maxY - displayFrame.maxY) <= 4.0
+        return topInset >= 0 && topInset <= 120.0 && flushBottom && intersection.height >= displayFrame.height * 0.85
+    }
+
+    static func resolve(
+        windowFrame: CGRect,
+        filterContentRect: CGRect,
+        filterPointPixelScale: CGFloat,
+        owningDisplayFrame: CGRect?,
+        owningDisplayScale: CGFloat?,
+        trimShadow: Bool
+    ) -> ResolvedWindowCaptureGeometry {
+        let isFullscreen = isFullscreenWindow(
+            windowFrame: windowFrame,
+            owningDisplayFrame: owningDisplayFrame
+        )
+
+        let scale: CGFloat
+        if let owningDisplayScale, owningDisplayScale > 0 {
+            scale = owningDisplayScale
+        } else if filterPointPixelScale > 0 {
+            scale = filterPointPixelScale
+        } else {
+            scale = 1.0
+        }
+
+        let contentRect: CGRect
+        if isFullscreen, let displayFrame = owningDisplayFrame {
+            contentRect = windowFrame.intersection(displayFrame)
+        } else if trimShadow {
+            contentRect = windowFrame
+        } else if filterContentRect.width > 0,
+                  filterContentRect.height > 0,
+                  filterContentRect.width <= windowFrame.width + 240.0,
+                  filterContentRect.height <= windowFrame.height + 240.0 {
+            contentRect = filterContentRect
+        } else {
+            contentRect = windowFrame
+        }
+
+        let pixelWidth = max(1, Int((contentRect.width * scale).rounded()))
+        let pixelHeight = max(1, Int((contentRect.height * scale).rounded()))
+        let ignoreShadows = isFullscreen || trimShadow
+
+        return ResolvedWindowCaptureGeometry(
+            contentRect: contentRect,
+            pixelWidth: pixelWidth,
+            pixelHeight: pixelHeight,
+            scale: scale,
+            isFullscreen: isFullscreen,
+            ignoreShadows: ignoreShadows
+        )
+    }
 }
 
 /// Nonisolated bridge isolating ScreenCaptureKit Objective-C reference types from `@MainActor`
@@ -69,6 +184,8 @@ private enum ScreenCaptureKitBridge {
         let scaleFactor: CGFloat
         let windowInfo: WindowInfo
         let displayID: CGDirectDisplayID?
+        let owningDisplayPixelSize: CGSize?
+        let isFullscreen: Bool
     }
 
     static func fetchDisplays(scaleLookup: [CGDirectDisplayID: CGFloat]) async throws -> [DisplayInfo] {
@@ -261,31 +378,53 @@ private enum ScreenCaptureKitBridge {
             throw JiestError.noWindowAvailable
         }
 
-        let owningDisplay = content.displays.max { lhs, rhs in
-            let lInter = lhs.frame.intersection(scWindow.frame)
-            let rInter = rhs.frame.intersection(scWindow.frame)
-            let lArea = lInter.isNull ? 0 : lInter.width * lInter.height
-            let rArea = rInter.isNull ? 0 : rInter.width * rInter.height
-            return lArea < rArea
+        let mainDisplayID = CGMainDisplayID()
+        let displayInfos: [DisplayInfo] = content.displays.map { display in
+            DisplayInfo(
+                displayID: display.displayID,
+                frame: display.frame,
+                backingScaleFactor: max(1.0, scaleLookup[display.displayID] ?? 1.0),
+                isMain: display.displayID == mainDisplayID
+            )
+        }
+        let resolvedDisplay = WindowCaptureGeometryResolver.resolveOwningDisplay(
+            windowFrame: scWindow.frame,
+            displays: displayInfos
+        )
+        let owningDisplay = resolvedDisplay.flatMap { resolved in
+            content.displays.first(where: { $0.displayID == resolved.displayID })
         }
 
-        let filter = SCContentFilter(desktopIndependentWindow: scWindow)
-        let fallbackScale = owningDisplay.flatMap { scaleLookup[$0.displayID] } ?? 2.0
-        let effectiveScale = max(1.0, max(CGFloat(filter.pointPixelScale), fallbackScale))
+        let preliminaryFullscreen = WindowCaptureGeometryResolver.isFullscreenWindow(
+            windowFrame: scWindow.frame,
+            owningDisplayFrame: owningDisplay?.frame
+        )
+        let filter: SCContentFilter
+        if preliminaryFullscreen, let owningDisplay {
+            filter = SCContentFilter(display: owningDisplay, including: [scWindow])
+        } else {
+            filter = SCContentFilter(desktopIndependentWindow: scWindow)
+        }
 
-        let contentRect = (filter.contentRect.width > 0 && filter.contentRect.height > 0)
-            ? filter.contentRect
-            : scWindow.frame
+        let geometry = WindowCaptureGeometryResolver.resolve(
+            windowFrame: scWindow.frame,
+            filterContentRect: filter.contentRect,
+            filterPointPixelScale: CGFloat(filter.pointPixelScale),
+            owningDisplayFrame: owningDisplay?.frame,
+            owningDisplayScale: owningDisplay.flatMap { scaleLookup[$0.displayID] },
+            trimShadow: style == .trimShadow
+        )
+        let effectiveScale = geometry.scale
 
         let config = SCStreamConfiguration()
-        config.width = max(1, Int((contentRect.width * effectiveScale).rounded()))
-        config.height = max(1, Int((contentRect.height * effectiveScale).rounded()))
+        config.width = geometry.pixelWidth
+        config.height = geometry.pixelHeight
         config.showsCursor = includeCursor
         config.captureResolution = .best
         config.scalesToFit = false
-        config.shouldBeOpaque = false
+        config.shouldBeOpaque = geometry.isFullscreen
         config.backgroundColor = Self.transparentBackgroundColor
-        config.ignoreShadowsSingleWindow = (style == .trimShadow)
+        config.ignoreShadowsSingleWindow = geometry.ignoreShadows
 
         let windowImage = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: config)
 
@@ -333,12 +472,21 @@ private enum ScreenCaptureKitBridge {
             isOnScreen: scWindow.isOnScreen
         )
 
+        let owningDisplayPixelSize = owningDisplay.map { display in
+            CGSize(
+                width: (display.frame.width * geometry.scale).rounded(),
+                height: (display.frame.height * geometry.scale).rounded()
+            )
+        }
+
         return WindowCaptureOutput(
             windowImage: windowImage,
             wallpaperImage: wallpaperImage,
-            scaleFactor: effectiveScale,
+            scaleFactor: geometry.scale,
             windowInfo: info,
-            displayID: owningDisplay?.displayID
+            displayID: owningDisplay?.displayID,
+            owningDisplayPixelSize: owningDisplayPixelSize,
+            isFullscreen: geometry.isFullscreen
         )
     }
 }
@@ -347,6 +495,34 @@ private enum ScreenCaptureKitBridge {
 @MainActor
 internal final class LiveScreenCaptureBackend: ScreenCaptureBackend {
     private let selfPID: pid_t = ProcessInfo.processInfo.processIdentifier
+    private var lastExternalFrontmostPID: pid_t?
+    nonisolated(unsafe) private var activationObserver: NSObjectProtocol?
+
+    init() {
+        if let app = NSWorkspace.shared.frontmostApplication,
+           app.processIdentifier != selfPID {
+            lastExternalFrontmostPID = app.processIdentifier
+        }
+
+        activationObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didActivateApplicationNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] notification in
+            let pid = (notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication)?
+                .processIdentifier
+            MainActor.assumeIsolated {
+                guard let self, let pid, pid != self.selfPID else { return }
+                self.lastExternalFrontmostPID = pid
+            }
+        }
+    }
+
+    deinit {
+        if let activationObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(activationObserver)
+        }
+    }
 
     func checkPermissions() -> PermissionStatus {
         PermissionStatus(
@@ -377,11 +553,19 @@ internal final class LiveScreenCaptureBackend: ScreenCaptureBackend {
     }
 
     func frontmostApplicationPID() -> pid_t? {
-        guard let app = NSWorkspace.shared.frontmostApplication,
-              app.processIdentifier != selfPID else {
+        guard let app = NSWorkspace.shared.frontmostApplication else {
             return nil
         }
-        return app.processIdentifier
+        if app.processIdentifier != selfPID {
+            lastExternalFrontmostPID = app.processIdentifier
+            return app.processIdentifier
+        }
+        if let pid = lastExternalFrontmostPID,
+           NSRunningApplication(processIdentifier: pid)?.isTerminated == false {
+            return pid
+        }
+        lastExternalFrontmostPID = nil
+        return nil
     }
 
     func availableDisplays() async throws -> [DisplayInfo] {
@@ -595,8 +779,13 @@ internal final class LiveScreenCaptureBackend: ScreenCaptureBackend {
                 wallpaperImage = loadDesktopWallpaperFallback(for: displayID)
             }
 
+            let sanitizedWindowImage = WindowBackgroundCompositor.sanitizeOversizedTransparentCanvas(
+                output.windowImage,
+                owningDisplayPixelSize: output.owningDisplayPixelSize,
+                isFullscreen: output.isFullscreen
+            )
             guard let composited = WindowBackgroundCompositor.composite(
-                windowImage: output.windowImage,
+                windowImage: sanitizedWindowImage,
                 style: style,
                 scaleFactor: output.scaleFactor,
                 wallpaperImage: wallpaperImage,
@@ -633,6 +822,24 @@ internal final class LiveScreenCaptureBackend: ScreenCaptureBackend {
             wheelCount: 1,
             wheel1: deltaPixelsY,
             wheel2: 0,
+            wheel3: 0
+        ) else {
+            return false
+        }
+        scrollEvent.location = quartzPoint
+        scrollEvent.post(tap: .cghidEventTap)
+        return true
+    }
+
+    @discardableResult
+    func postScrollWheelEvent(at quartzPoint: CGPoint, deltaPixelsX: Int32, deltaPixelsY: Int32) -> Bool {
+        guard AXIsProcessTrusted() else { return false }
+        guard let scrollEvent = CGEvent(
+            scrollWheelEvent2Source: nil,
+            units: .pixel,
+            wheelCount: 2,
+            wheel1: deltaPixelsY,
+            wheel2: deltaPixelsX,
             wheel3: 0
         ) else {
             return false

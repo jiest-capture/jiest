@@ -10,6 +10,7 @@ public enum CaptureMode: Sendable, Codable, Hashable {
     case anyWindow
     case scrollingDown
     case scrollingUp
+    case scrollingRight
     case delayed(seconds: Int, target: DelayedCaptureTarget)
     case appendCapture
     case ocrArea
@@ -27,6 +28,7 @@ public enum CaptureMode: Sendable, Codable, Hashable {
         case .anyWindow: return L10n.tr("capture_mode.any_window")
         case .scrollingDown: return L10n.tr("capture_mode.scrolling_down")
         case .scrollingUp: return L10n.tr("capture_mode.scrolling_up")
+        case .scrollingRight: return L10n.tr("capture_mode.scrolling_right")
         case .delayed(let seconds, _): return L10n.tr("capture_mode.delayed", seconds)
         case .appendCapture: return L10n.tr("capture_mode.append")
         case .ocrArea: return L10n.tr("capture_mode.ocr_area")
@@ -44,6 +46,7 @@ public enum CaptureMode: Sendable, Codable, Hashable {
         case .repeatArea: return "repeat"
         case .activeWindow, .anyWindow: return "window"
         case .scrollingDown, .scrollingUp: return "scrolling"
+        case .scrollingRight: return "scrolling-horizontal"
         case .delayed: return "delayed"
         case .appendCapture: return "append"
         case .ocrArea: return "ocr"
@@ -65,6 +68,45 @@ public enum DelayedCaptureTarget: String, Sendable, Codable, CaseIterable, Hasha
 public enum ScrollDirection: String, Sendable, Codable, CaseIterable, Hashable {
     case down
     case up
+    case right
+}
+
+/// Selection geometry modes available during interactive area capture.
+public enum AreaSelectionShape: String, Sendable, Codable, CaseIterable, Hashable {
+    case rectangle
+    case roundedRectangle
+    case freehandLasso
+}
+
+/// Lightweight quick-annotation tools available directly inside the area capture overlay.
+public enum AreaQuickAnnotationTool: String, Sendable, Codable, CaseIterable, Hashable {
+    case rectangle
+    case arrow
+    case mosaic
+    case text
+}
+
+/// Single quick-annotation stroke drawn over an active area selection before committing capture.
+public struct AreaOverlayAnnotationStroke: Sendable, Codable, Equatable {
+    public var tool: AreaQuickAnnotationTool
+    public var start: CGPoint
+    public var end: CGPoint
+    public var colorHex: String
+    public var text: String?
+
+    public init(
+        tool: AreaQuickAnnotationTool,
+        start: CGPoint,
+        end: CGPoint,
+        colorHex: String = "#FF3B30",
+        text: String? = nil
+    ) {
+        self.tool = tool
+        self.start = start
+        self.end = end
+        self.colorHex = colorHex
+        self.text = text
+    }
 }
 
 /// Area capture mode (SPEC §2.2 & §13 Tab 1).
@@ -377,17 +419,21 @@ public struct CaptureResult: Sendable, Identifiable {
     public let image: CGImage
     public let scaleFactor: CGFloat
     public let metadata: CaptureMetadata
+    /// Editable annotations layered on top of `image` (e.g. area quick-markup or auto-redaction regions).
+    public let initialAnnotations: [Annotation]
 
     public init(
         id: UUID = UUID(),
         image: CGImage,
         scaleFactor: CGFloat = 2.0,
-        metadata: CaptureMetadata = CaptureMetadata()
+        metadata: CaptureMetadata = CaptureMetadata(),
+        initialAnnotations: [Annotation] = []
     ) {
         self.id = id
         self.image = image
         self.scaleFactor = max(scaleFactor, 1.0)
         self.metadata = metadata
+        self.initialAnnotations = initialAnnotations
     }
 
     public var pixelSize: CGSize {

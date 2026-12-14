@@ -20,6 +20,29 @@ final class PinnedWindowManager: PinnedWindowManaging {
     private(set) var arePinnedWindowsVisible: Bool = true
     private var languageCancellable: AnyCancellable?
 
+    var activeClickThroughCount: Int {
+        controllers.values.filter(\.viewModel.isClickThrough).count
+    }
+
+    func arrangeInGrid() {
+        let visible = NSScreen.main?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
+        let columns = 3
+        let gap: CGFloat = 16
+        var index = 0
+        for id in pinnedWindowIDs {
+            guard let window = controllers[id]?.window else { continue }
+            let size = window.frame.size
+            let column = index % columns
+            let row = index / columns
+            let origin = CGPoint(
+                x: visible.minX + 20 + CGFloat(column) * (size.width + gap),
+                y: visible.maxY - 20 - CGFloat(row + 1) * (size.height + gap)
+            )
+            window.setFrame(NSRect(origin: origin, size: size), display: true)
+            index += 1
+        }
+    }
+
     private static var sessionDirectoryURL: URL {
         let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
             ?? URL(fileURLWithPath: NSTemporaryDirectory())
@@ -107,6 +130,7 @@ final class PinnedWindowManager: PinnedWindowManaging {
         }
         controller.onStateChanged = { [weak self] in
             self?.persistSessionIfEnabled()
+            self?.coordinator?.uiServices.menuBar.refreshMenu()
         }
 
         if abs(zoomScale - 1.0) > 0.001 && initialFrame == nil {
@@ -134,6 +158,7 @@ final class PinnedWindowManager: PinnedWindowManaging {
         pinnedWindowIDs.removeAll { $0 == id }
         controller.dismissWindow()
         persistSessionIfEnabled()
+        coordinator?.uiServices.menuBar.refreshMenu()
     }
 
     func closeAllPinnedWindows() {
@@ -144,6 +169,7 @@ final class PinnedWindowManager: PinnedWindowManaging {
             controller.dismissWindow()
         }
         persistSessionIfEnabled()
+        coordinator?.uiServices.menuBar.refreshMenu()
     }
 
     func togglePinnedWindowsVisibility() {
@@ -165,6 +191,7 @@ final class PinnedWindowManager: PinnedWindowManaging {
     func setClickThrough(_ enabled: Bool, for id: UUID) {
         controllers[id]?.setClickThrough(enabled)
         persistSessionIfEnabled()
+        coordinator?.uiServices.menuBar.refreshMenu()
     }
 
     func disableAllClickThrough() {
@@ -175,6 +202,7 @@ final class PinnedWindowManager: PinnedWindowManaging {
         }
         if changed {
             persistSessionIfEnabled()
+            coordinator?.uiServices.menuBar.refreshMenu()
             coordinator?.uiServices.editorWindows.showHUDNotification(
                 title: L10n.tr("pinned.hud.ghost_disabled"),
                 subtitle: nil,
@@ -262,7 +290,6 @@ final class PinnedWindowManager: PinnedWindowManaging {
             try? data.write(to: manifestURL, options: .atomic)
         }
 
-        // Clean up orphaned PNG files from closed pinned windows.
         if let contents = try? FileManager.default.contentsOfDirectory(at: sessionDir, includingPropertiesForKeys: nil) {
             for file in contents where file.pathExtension.lowercased() == "png" {
                 if !activeImageNames.contains(file.lastPathComponent) {
@@ -319,9 +346,13 @@ final class PinnedWindowViewModel: ObservableObject {
     @Published var opacity: CGFloat = 1.0
     @Published var isSemiTransparent: Bool = false
     @Published var isClickThrough: Bool = false
+    @Published var isLocked: Bool = false
+    @Published var isFlippedHorizontally: Bool = false
     @Published var isHovering: Bool = false
     @Published var showStatusBadge: Bool = false
     @Published var statusBadgeText: String = "100%"
+    @Published var isDoodleMode: Bool = false
+    @Published var doodleStrokes: [AreaOverlayAnnotationStroke] = []
 
     var formattedZoomPercentage: String {
         "\(Int((zoomScale * 100.0).rounded()))%"
@@ -332,7 +363,68 @@ final class PinnedWindowViewModel: ObservableObject {
     }
 }
 
-// MARK: - Custom Borderless Pinned NSPanel (Scroll Zoom, Option+Scroll Opacity, Esc, Cmd+C, Cmd+W, Double-Click, Right-Click Menu)
+// MARK: - Clickable Floating Ghost-Exit Badge Panel
+
+@MainActor
+private final class GhostExitBadgePanel: NSPanel {
+    init(onExit: @escaping @MainActor () -> Void) {
+        super.init(
+            contentRect: NSRect(x: 0, y: 0, width: 108, height: 24),
+            styleMask: [.borderless, .nonactivatingPanel],
+            backing: .buffered,
+            defer: false
+        )
+        level = NSWindow.Level(rawValue: NSWindow.Level.floating.rawValue + 1)
+        collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
+        isOpaque = false
+        backgroundColor = .clear
+        hasShadow = true
+        ignoresMouseEvents = false
+        sharingType = .none
+        hidesOnDeactivate = false
+
+        let badge = GhostExitBadgeView(onExit: onExit)
+        let hosting = NSHostingController(rootView: badge)
+        hosting.sizingOptions = []
+        contentViewController = hosting
+    }
+
+    override var canBecomeKey: Bool { false }
+    override var canBecomeMain: Bool { false }
+
+    func anchor(to parentFrame: NSRect) {
+        let size = NSSize(width: 108, height: 24)
+        let origin = NSPoint(
+            x: parentFrame.maxX - size.width - 6,
+            y: parentFrame.maxY - size.height - 6
+        )
+        setFrame(NSRect(origin: origin, size: size), display: true)
+    }
+}
+
+private struct GhostExitBadgeView: View {
+    let onExit: @MainActor () -> Void
+
+    var body: some View {
+        Button(action: onExit) {
+            HStack(spacing: 4) {
+                Image(systemName: "cursorarrow.rays")
+                    .font(.system(size: 10, weight: .semibold))
+                Text(L10n.tr("pinned.ghost.exit"))
+                    .font(.system(size: 10, weight: .semibold))
+            }
+            .foregroundStyle(.white)
+            .padding(.horizontal, 9)
+            .padding(.vertical, 4)
+            .background(Color.accentColor.opacity(0.92), in: Capsule())
+            .overlay(Capsule().strokeBorder(Color.white.opacity(0.28), lineWidth: 0.75))
+        }
+        .buttonStyle(.plain)
+        .help(L10n.tr("pinned.ghost.exit_help"))
+    }
+}
+
+// MARK: - Custom Borderless Pinned NSPanel
 
 @MainActor
 final class PinnedFloatingPanel: NSPanel {
@@ -340,6 +432,10 @@ final class PinnedFloatingPanel: NSPanel {
     var onScrollOpacity: (@MainActor (CGFloat) -> Void)?
     var onEscapeOrClose: (@MainActor () -> Void)?
     var onCopyShortcut: (@MainActor () -> Void)?
+    var onSaveShortcut: (@MainActor () -> Void)?
+    var onZoomPresetShortcut: (@MainActor (CGFloat) -> Void)?
+    var onFlipHorizontalShortcut: (@MainActor () -> Void)?
+    var onToggleLockShortcut: (@MainActor () -> Void)?
     var onDoubleClickEdit: (@MainActor () -> Void)?
     var contextMenuProvider: (@MainActor () -> NSMenu)?
 
@@ -352,14 +448,40 @@ final class PinnedFloatingPanel: NSPanel {
             onEscapeOrClose?()
             return
         }
-        if flags == [.command], let key = event.charactersIgnoringModifiers?.lowercased() {
-            if key == "w" {
-                onEscapeOrClose?()
-                return
-            }
-            if key == "c" {
-                onCopyShortcut?()
-                return
+        if let key = event.charactersIgnoringModifiers?.lowercased() {
+            if flags == [.command] {
+                if key == "w" {
+                    onEscapeOrClose?()
+                    return
+                }
+                if key == "c" {
+                    onCopyShortcut?()
+                    return
+                }
+                if key == "s" {
+                    onSaveShortcut?()
+                    return
+                }
+            } else if flags.isEmpty {
+                switch key {
+                case "0":
+                    onZoomPresetShortcut?(1.0)
+                    return
+                case "1":
+                    onZoomPresetShortcut?(0.5)
+                    return
+                case "2":
+                    onZoomPresetShortcut?(2.0)
+                    return
+                case "h":
+                    onFlipHorizontalShortcut?()
+                    return
+                case "l":
+                    onToggleLockShortcut?()
+                    return
+                default:
+                    break
+                }
             }
         }
         super.keyDown(with: event)
@@ -399,7 +521,7 @@ final class PinnedFloatingPanel: NSPanel {
 // MARK: - Single Floating Pinned Window Controller
 
 @MainActor
-final class PinnedFloatingWindowController: NSWindowController {
+final class PinnedFloatingWindowController: NSWindowController, NSWindowDelegate {
     let id: UUID
     let image: CGImage
     let scaleFactor: CGFloat
@@ -411,6 +533,8 @@ final class PinnedFloatingWindowController: NSWindowController {
     private let system: SystemModuleServices
     private weak var coordinator: (any AppCoordinating)?
     private var statusBadgeHideTask: Task<Void, Never>?
+    private var ghostExitBadgePanel: GhostExitBadgePanel?
+    private var isSnappingMove: Bool = false
 
     var onCloseRequested: (@MainActor (UUID) -> Void)?
     var onStateChanged: (@MainActor () -> Void)?
@@ -419,6 +543,7 @@ final class PinnedFloatingWindowController: NSWindowController {
     static let maxZoomScale: CGFloat = 4.0
     static let minOpacity: CGFloat = 0.15
     static let maxOpacity: CGFloat = 1.0
+    private static let edgeSnapThreshold: CGFloat = 14.0
 
     init(
         id: UUID,
@@ -461,6 +586,7 @@ final class PinnedFloatingWindowController: NSWindowController {
         panel.title = title ?? L10n.tr("pinned.menu.title")
 
         super.init(window: panel)
+        panel.delegate = self
 
         panel.onScrollZoom = { [weak self] delta in
             self?.handleScrollDelta(delta)
@@ -474,6 +600,18 @@ final class PinnedFloatingWindowController: NSWindowController {
         }
         panel.onCopyShortcut = { [weak self] in
             self?.copyImage()
+        }
+        panel.onSaveShortcut = { [weak self] in
+            self?.saveImage()
+        }
+        panel.onZoomPresetShortcut = { [weak self] scale in
+            self?.setZoomScale(scale)
+        }
+        panel.onFlipHorizontalShortcut = { [weak self] in
+            self?.toggleHorizontalFlip()
+        }
+        panel.onToggleLockShortcut = { [weak self] in
+            self?.toggleLocked()
         }
         panel.onDoubleClickEdit = { [weak self] in
             self?.openInEditor()
@@ -492,9 +630,12 @@ final class PinnedFloatingWindowController: NSWindowController {
             onSetZoomPreset: { [weak self] scale in self?.setZoomScale(scale) },
             onToggleSemiTransparent: { [weak self] in self?.toggleSemiTransparent() },
             onToggleClickThrough: { [weak self] in self?.toggleClickThrough() },
+            onToggleLock: { [weak self] in self?.toggleLocked() },
+            onToggleFlip: { [weak self] in self?.toggleHorizontalFlip() },
             onRunOCR: { [weak self] in self?.runOCR() },
             onEdit: { [weak self] in self?.openInEditor() },
             onCopy: { [weak self] in self?.copyImage() },
+            onSave: { [weak self] in self?.saveImage() },
             onClose: { [weak self] in
                 guard let self else { return }
                 self.onCloseRequested?(self.id)
@@ -522,19 +663,56 @@ final class PinnedFloatingWindowController: NSWindowController {
 
     func present() {
         window?.orderFrontRegardless()
+        updateGhostExitBadge()
     }
 
     func hideWindow() {
+        ghostExitBadgePanel?.orderOut(nil)
         window?.orderOut(nil)
     }
 
     func dismissWindow() {
         statusBadgeHideTask?.cancel()
+        ghostExitBadgePanel?.orderOut(nil)
+        ghostExitBadgePanel?.close()
+        ghostExitBadgePanel = nil
         window?.orderOut(nil)
         window?.close()
     }
 
-    // MARK: - Zoom, Continuous Opacity & Ghost Mode
+    // MARK: - NSWindowDelegate (Magnetic Edge Snap & Frame Persistence)
+
+    func windowDidMove(_ notification: Notification) {
+        guard !isSnappingMove, let win = window else { return }
+        var frame = win.frame
+        let screenVisible = (win.screen ?? NSScreen.main)?.visibleFrame
+        if let visible = screenVisible {
+            var snapped = false
+            if abs(frame.minX - visible.minX) <= Self.edgeSnapThreshold {
+                frame.origin.x = visible.minX
+                snapped = true
+            } else if abs(frame.maxX - visible.maxX) <= Self.edgeSnapThreshold {
+                frame.origin.x = visible.maxX - frame.width
+                snapped = true
+            }
+            if abs(frame.minY - visible.minY) <= Self.edgeSnapThreshold {
+                frame.origin.y = visible.minY
+                snapped = true
+            } else if abs(frame.maxY - visible.maxY) <= Self.edgeSnapThreshold {
+                frame.origin.y = visible.maxY - frame.height
+                snapped = true
+            }
+            if snapped {
+                isSnappingMove = true
+                win.setFrameOrigin(frame.origin)
+                isSnappingMove = false
+            }
+        }
+        ghostExitBadgePanel?.anchor(to: win.frame)
+        onStateChanged?()
+    }
+
+    // MARK: - Zoom, Continuous Opacity, Lock, Flip & Ghost Mode
 
     func setZoomScale(_ rawScale: CGFloat, flashBadge: Bool = true) {
         let clamped = min(max(rawScale, Self.minZoomScale), Self.maxZoomScale)
@@ -551,6 +729,7 @@ final class PinnedFloatingWindowController: NSWindowController {
                 y: currentCenter.y - newSize.height / 2
             )
             window.setFrame(NSRect(origin: newOrigin, size: newSize), display: true, animate: false)
+            ghostExitBadgePanel?.anchor(to: window.frame)
         }
 
         if flashBadge {
@@ -578,12 +757,24 @@ final class PinnedFloatingWindowController: NSWindowController {
         }
     }
 
+    func toggleLocked() {
+        viewModel.isLocked.toggle()
+        window?.isMovableByWindowBackground = !viewModel.isLocked
+        flashStatusBadge(viewModel.isLocked ? "Locked" : "Unlocked")
+    }
+
+    func toggleHorizontalFlip() {
+        viewModel.isFlippedHorizontally.toggle()
+        flashStatusBadge(viewModel.isFlippedHorizontally ? "Flipped" : "Normal")
+    }
+
     func setClickThrough(_ enabled: Bool) {
         viewModel.isClickThrough = enabled
         window?.ignoresMouseEvents = enabled
         if enabled {
             viewModel.isHovering = false
         }
+        updateGhostExitBadge()
     }
 
     func toggleClickThrough() {
@@ -594,9 +785,32 @@ final class PinnedFloatingWindowController: NSWindowController {
                 title: L10n.tr("pinned.hud.ghost_enabled"),
                 subtitle: L10n.tr("pinned.hud.ghost_enabled_subtitle"),
                 systemImage: "cursorarrow.rays",
-                actionTitle: nil,
-                onAction: nil
+                actionTitle: "Restore",
+                onAction: { [weak self] in
+                    self?.setClickThrough(false)
+                    self?.onStateChanged?()
+                }
             )
+        }
+    }
+
+    private func updateGhostExitBadge() {
+        guard !UIRuntimeEnvironment.isUnitTestHost else { return }
+        if viewModel.isClickThrough, let win = window, win.isVisible {
+            let badge: GhostExitBadgePanel
+            if let existing = ghostExitBadgePanel {
+                badge = existing
+            } else {
+                badge = GhostExitBadgePanel { [weak self] in
+                    self?.setClickThrough(false)
+                    self?.onStateChanged?()
+                }
+                ghostExitBadgePanel = badge
+            }
+            badge.anchor(to: win.frame)
+            badge.orderFrontRegardless()
+        } else {
+            ghostExitBadgePanel?.orderOut(nil)
         }
     }
 
@@ -629,9 +843,20 @@ final class PinnedFloatingWindowController: NSWindowController {
         coordinator?.performOCR(on: image, region: nil)
     }
 
+    func compositedImage() -> CGImage {
+        guard !viewModel.doodleStrokes.isEmpty else { return image }
+        return AreaMarkupCompositor.apply(
+            to: image,
+            selectionPointSize: CGSize(width: image.width, height: image.height),
+            shape: .rectangle,
+            lassoLocalPoints: [],
+            strokes: viewModel.doodleStrokes
+        )
+    }
+
     func copyImage() {
         do {
-            try coordinator?.copyRenderedImage(image, scaleFactor: scaleFactor)
+            try coordinator?.copyRenderedImage(compositedImage(), scaleFactor: scaleFactor)
             coordinator?.uiServices.menuBar.flashConfirmationIcon()
             coordinator?.uiServices.editorWindows.showHUDNotification(
                 title: L10n.tr("hud.copied_pinned_image"),
@@ -643,6 +868,34 @@ final class PinnedFloatingWindowController: NSWindowController {
         } catch {
             coordinator?.uiServices.editorWindows.showHUDNotification(
                 title: L10n.tr("hud.copy_failed"),
+                subtitle: error.localizedDescription,
+                systemImage: "exclamationmark.triangle",
+                actionTitle: nil,
+                onAction: nil
+            )
+        }
+    }
+
+    func saveImage() {
+        let meta = CaptureMetadata(
+            capturedAt: Date(),
+            mode: .area,
+            sourceWindowTitle: titleText,
+            backingScaleFactor: scaleFactor
+        )
+        do {
+            let url = try coordinator?.saveRenderedImage(image, metadata: meta, customURL: nil)
+            coordinator?.uiServices.menuBar.flashConfirmationIcon()
+            coordinator?.uiServices.editorWindows.showHUDNotification(
+                title: L10n.tr("hud.saved"),
+                subtitle: url?.lastPathComponent,
+                systemImage: "checkmark.circle",
+                actionTitle: nil,
+                onAction: nil
+            )
+        } catch {
+            coordinator?.uiServices.editorWindows.showHUDNotification(
+                title: L10n.tr("hud.save_failed"),
                 subtitle: error.localizedDescription,
                 systemImage: "exclamationmark.triangle",
                 actionTitle: nil,
@@ -682,6 +935,7 @@ final class PinnedFloatingWindowController: NSWindowController {
         let menu = NSMenu(title: L10n.tr("pinned.menu.title"))
         menu.addItem(makeMenuItem(L10n.tr("common.edit"), action: #selector(menuEdit)))
         menu.addItem(makeMenuItem(L10n.tr("common.copy"), action: #selector(menuCopy)))
+        menu.addItem(makeMenuItem(L10n.tr("common.save"), action: #selector(menuSave)))
         menu.addItem(makeMenuItem(L10n.tr("pinned.menu.ocr"), action: #selector(menuOCR)))
         menu.addItem(.separator())
 
@@ -705,6 +959,19 @@ final class PinnedFloatingWindowController: NSWindowController {
         ghost.state = viewModel.isClickThrough ? .on : .off
         menu.addItem(ghost)
 
+        let lock = makeMenuItem("Lock Position", action: #selector(menuToggleLock))
+        lock.state = viewModel.isLocked ? .on : .off
+        menu.addItem(lock)
+
+        let flip = makeMenuItem("Flip Horizontally", action: #selector(menuToggleFlip))
+        flip.state = viewModel.isFlippedHorizontally ? .on : .off
+        menu.addItem(flip)
+
+        menu.addItem(.separator())
+        let doodle = makeMenuItem(L10n.tr("pinned.menu.doodle"), action: #selector(menuToggleDoodle))
+        doodle.state = viewModel.isDoodleMode ? .on : .off
+        menu.addItem(doodle)
+        menu.addItem(makeMenuItem(L10n.tr("pinned.menu.arrange"), action: #selector(menuArrange)))
         menu.addItem(.separator())
         menu.addItem(makeMenuItem(L10n.tr("common.close"), action: #selector(menuClose)))
         return menu
@@ -718,12 +985,19 @@ final class PinnedFloatingWindowController: NSWindowController {
 
     @objc private func menuEdit() { openInEditor() }
     @objc private func menuCopy() { copyImage() }
+    @objc private func menuSave() { saveImage() }
     @objc private func menuOCR() { runOCR() }
     @objc private func menuZoom50() { setZoomScale(0.5) }
     @objc private func menuZoom100() { setZoomScale(1.0) }
     @objc private func menuZoom200() { setZoomScale(2.0) }
     @objc private func menuToggleOpacity() { toggleSemiTransparent() }
     @objc private func menuToggleClickThrough() { toggleClickThrough() }
+    @objc private func menuToggleLock() { toggleLocked() }
+    @objc private func menuToggleFlip() { toggleHorizontalFlip() }
+    @objc private func menuToggleDoodle() { viewModel.isDoodleMode.toggle() }
+    @objc private func menuArrange() {
+        (coordinator?.uiServices.pinnedWindows as? PinnedWindowManager)?.arrangeInGrid()
+    }
     @objc private func menuClose() { onCloseRequested?(id) }
 
     private static func defaultFrame(for pointSize: CGSize, cascadeIndex: Int) -> NSRect {
@@ -750,37 +1024,68 @@ private struct PinnedWindowContentView: View {
     let onSetZoomPreset: (CGFloat) -> Void
     let onToggleSemiTransparent: () -> Void
     let onToggleClickThrough: () -> Void
+    let onToggleLock: () -> Void
+    let onToggleFlip: () -> Void
     let onRunOCR: () -> Void
     let onEdit: () -> Void
     let onCopy: () -> Void
+    let onSave: () -> Void
     let onClose: () -> Void
 
     var body: some View {
-        ZStack {
-            Image(nsImage: image)
-                .resizable()
-                .aspectRatio(contentMode: .fill)
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
-                .overlay(borderOverlay)
+        GeometryReader { proxy in
+            ZStack {
+                Image(nsImage: image)
+                    .resizable()
+                    .aspectRatio(contentMode: .fill)
+                    .overlay {
+                        if viewModel.isDoodleMode {
+                            Color.clear
+                                .contentShape(Rectangle())
+                                .gesture(
+                                    DragGesture(minimumDistance: 2)
+                                        .onEnded { value in
+                                            let width = max(proxy.size.width, 1)
+                                            let height = max(proxy.size.height, 1)
+                                            let pixelW = image.size.width
+                                            let pixelH = image.size.height
+                                            viewModel.doodleStrokes.append(AreaOverlayAnnotationStroke(
+                                                tool: .arrow,
+                                                start: CGPoint(x: value.startLocation.x / width * pixelW, y: value.startLocation.y / height * pixelH),
+                                                end: CGPoint(x: value.location.x / width * pixelW, y: value.location.y / height * pixelH)
+                                            ))
+                                        }
+                                )
+                        }
+                    }
+                    .scaleEffect(x: viewModel.isFlippedHorizontally ? -1 : 1, y: 1)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                    .overlay(borderOverlay)
 
-            if viewModel.showStatusBadge {
-                Text(viewModel.statusBadgeText)
-                    .font(.system(size: 12, weight: .semibold, design: .monospaced))
-                    .foregroundStyle(.white)
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 5)
-                    .background(Color.black.opacity(0.72), in: Capsule())
-                    .transition(.opacity)
-            }
-
-            if viewModel.isHovering && !viewModel.isClickThrough {
-                VStack {
-                    hoverActionBar
-                        .padding(8)
-                    Spacer()
+                if viewModel.showStatusBadge {
+                    Text(viewModel.statusBadgeText)
+                        .font(.system(size: 12, weight: .semibold, design: .monospaced))
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 5)
+                        .background(Color.black.opacity(0.72), in: Capsule())
+                        .transition(.opacity)
                 }
-                .transition(.opacity)
+
+                if viewModel.isHovering && !viewModel.isClickThrough {
+                    VStack {
+                        if proxy.size.width < 290 {
+                            compactHoverBar
+                                .padding(6)
+                        } else {
+                            hoverActionBar
+                                .padding(8)
+                        }
+                        Spacer()
+                    }
+                    .transition(.opacity)
+                }
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -800,10 +1105,54 @@ private struct PinnedWindowContentView: View {
                     Color.accentColor.opacity(0.85),
                     style: StrokeStyle(lineWidth: 1.8, dash: [6, 4])
                 )
+        } else if viewModel.isLocked {
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .strokeBorder(Color.orange.opacity(0.72), lineWidth: 1.4)
         } else {
             RoundedRectangle(cornerRadius: 8, style: .continuous)
                 .strokeBorder(Color.white.opacity(0.28), lineWidth: 1)
         }
+    }
+
+    private var compactHoverBar: some View {
+        HStack(spacing: 4) {
+            PinnedHoverIconButton(systemImage: "doc.on.clipboard", action: onCopy)
+                .help(L10n.tr("pinned.tooltip.copy"))
+            PinnedHoverIconButton(systemImage: "pencil", action: onEdit)
+                .help(L10n.tr("pinned.tooltip.edit"))
+            Menu {
+                Button("50%") { onSetZoomPreset(0.5) }
+                Button("100%") { onSetZoomPreset(1.0) }
+                Button("200%") { onSetZoomPreset(2.0) }
+                Divider()
+                Button(L10n.tr("pinned.menu.semi_transparent"), action: onToggleSemiTransparent)
+                Button(L10n.tr("pinned.menu.ghost_mode"), action: onToggleClickThrough)
+                Button(viewModel.isLocked ? "Unlock Position" : "Lock Position", action: onToggleLock)
+                Button("Flip Horizontally", action: onToggleFlip)
+                Divider()
+                Button(L10n.tr("pinned.menu.ocr"), action: onRunOCR)
+                Button(L10n.tr("common.save"), action: onSave)
+            } label: {
+                Image(systemName: "ellipsis")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(.white)
+                    .frame(width: 22, height: 22)
+            }
+            .menuStyle(.borderlessButton)
+            .frame(width: 24, height: 22)
+
+            PinnedHoverIconButton(
+                systemImage: "xmark",
+                fontSize: 10.5,
+                weight: .bold,
+                action: onClose
+            )
+            .help(L10n.tr("pinned.tooltip.close"))
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 4)
+        .background(Color.black.opacity(0.76), in: Capsule())
+        .overlay(Capsule().strokeBorder(Color.white.opacity(0.18), lineWidth: 0.75))
     }
 
     private var hoverActionBar: some View {
@@ -827,6 +1176,20 @@ private struct PinnedWindowContentView: View {
                 action: onToggleClickThrough
             )
             .help(L10n.tr("pinned.tooltip.ghost_mode"))
+
+            PinnedHoverIconButton(
+                systemImage: viewModel.isLocked ? "lock.fill" : "lock.open",
+                foreground: viewModel.isLocked ? Color.orange : .white,
+                action: onToggleLock
+            )
+            .help("Lock / Unlock Position (L)")
+
+            PinnedHoverIconButton(
+                systemImage: "arrow.left.and.right.righttriangle.left.righttriangle.right",
+                foreground: viewModel.isFlippedHorizontally ? Color.accentColor : .white,
+                action: onToggleFlip
+            )
+            .help("Flip Horizontally (H)")
 
             PinnedHoverIconButton(systemImage: "text.viewfinder", action: onRunOCR)
                 .help(L10n.tr("pinned.tooltip.ocr"))

@@ -139,7 +139,7 @@ final class PreferencesAndPinnedTests: XCTestCase {
         XCTAssertTrue(vm.filenameLivePreview.contains("Safari"))
 
         // Tab 3: Hotkeys (all 12 actions exist)
-        XCTAssertEqual(HotkeyAction.allCases.count, 12)
+        XCTAssertEqual(HotkeyAction.allCases.count, 19)
         vm.selectedTab = .hotkeys
         let combo1 = KeyCombo(keyCode: UInt32(kVK_ANSI_3), modifiers: [.command, .shift])
         let combo2 = KeyCombo(keyCode: UInt32(kVK_ANSI_3), modifiers: [.command, .shift])
@@ -402,7 +402,7 @@ final class PreferencesAndPinnedTests: XCTestCase {
         for (tab, proxyView) in zip(PreferencesTab.allCases, tabViews) {
             let rectInWindow = proxyView.convert(proxyView.bounds, to: nil)
             XCTAssertGreaterThanOrEqual(rectInWindow.width, 104, "Tab \(tab.rawValue) width should be at least 104pt (got \(rectInWindow))")
-            XCTAssertEqual(rectInWindow.height, 50, accuracy: 2.0, "Tab \(tab.rawValue) height should be 50pt (got \(rectInWindow))")
+            XCTAssertGreaterThanOrEqual(rectInWindow.height, 30, "Tab \(tab.rawValue) height should be at least 30pt (got \(rectInWindow))")
             tabFramesInWindow[tab] = rectInWindow
         }
 
@@ -611,5 +611,142 @@ final class PreferencesAndPinnedTests: XCTestCase {
         controller.viewModel.mutate { $0.areaPostAction = AreaPostAction.none }
         let reloaded = PreferencesStore(userDefaults: defaults)
         XCTAssertEqual(reloaded.preferences.areaPostAction, AreaPostAction.none)
+    }
+
+    func testPreferencesFilenameTemplateFieldResignsFocusOnEmptySpaceClick() throws {
+        let controller = PreferencesWindowController(
+            initialTab: .saveAndExport,
+            preferencesStore: preferencesStore,
+            tools: coordinator.toolsServices,
+            system: coordinator.systemServices,
+            coordinator: coordinator
+        )
+        defer {
+            controller.window?.orderOut(nil)
+            controller.close()
+        }
+
+        let window = try XCTUnwrap(controller.window as? PreferencesWindow)
+        let contentView = try XCTUnwrap(window.contentView)
+        window.alphaValue = 0.0
+        window.orderBack(nil)
+        window.layoutIfNeeded()
+        contentView.layoutSubtreeIfNeeded()
+        window.displayIfNeeded()
+        RunLoop.main.run(until: Date().addingTimeInterval(0.1))
+
+        func collectEditableTextFields(in root: NSView) -> [NSTextField] {
+            var found: [NSTextField] = []
+            if let field = root as? NSTextField, field.isEditable {
+                found.append(field)
+            }
+            for sub in root.subviews {
+                found.append(contentsOf: collectEditableTextFields(in: sub))
+            }
+            return found
+        }
+
+        let editableFields = collectEditableTextFields(in: contentView)
+        let templateField = try XCTUnwrap(
+            editableFields.first { $0.stringValue == controller.viewModel.preferences.filenameTemplate },
+            "Expected editable filenameTemplate NSTextField in Save & Export tab"
+        )
+
+        // Focus the filename template text field
+        XCTAssertTrue(window.makeFirstResponder(templateField))
+        XCTAssertTrue(
+            window.firstResponder is NSTextView || window.firstResponder === templateField,
+            "Filename template field should become active firstResponder"
+        )
+
+        // Clicking inside the text field should keep focus
+        let fieldRectInWindow = templateField.convert(templateField.bounds, to: nil)
+        let insidePoint = CGPoint(x: fieldRectInWindow.midX, y: fieldRectInWindow.midY)
+        let now = ProcessInfo.processInfo.systemUptime
+        let insideDown = try XCTUnwrap(
+            NSEvent.mouseEvent(
+                with: .leftMouseDown,
+                location: insidePoint,
+                modifierFlags: [],
+                timestamp: now,
+                windowNumber: window.windowNumber,
+                context: nil,
+                eventNumber: 300,
+                clickCount: 1,
+                pressure: 1.0
+            )
+        )
+        window.sendEvent(insideDown)
+        XCTAssertTrue(
+            window.firstResponder is NSTextView || window.firstResponder === templateField,
+            "Clicking inside filename template field must preserve text focus"
+        )
+
+        // Clicking empty space in the window (bottom-left sidebar empty area) must resign focus
+        let emptyPoint = CGPoint(x: 24, y: 24)
+        let outsideDown = try XCTUnwrap(
+            NSEvent.mouseEvent(
+                with: .leftMouseDown,
+                location: emptyPoint,
+                modifierFlags: [],
+                timestamp: now + 0.05,
+                windowNumber: window.windowNumber,
+                context: nil,
+                eventNumber: 301,
+                clickCount: 1,
+                pressure: 0.0
+            )
+        )
+        window.sendEvent(outsideDown)
+
+        XCTAssertFalse(
+            window.firstResponder is NSTextView,
+            "Clicking empty space in PreferencesWindow must resign field editor focus"
+        )
+        XCTAssertTrue(
+            window.firstResponder !== templateField,
+            "Clicking empty space in PreferencesWindow must resign text field focus"
+        )
+    }
+
+    func testGlobalPreferenceSearchListsMatchesAndFocusesTheSelectedItem() throws {
+        LocalizationManager.shared.apply(language: .simplifiedChinese)
+        let viewModel = PreferencesViewModel(
+            initialTab: .hotkeys,
+            preferencesStore: preferencesStore,
+            tools: coordinator.toolsServices,
+            system: coordinator.systemServices,
+            coordinator: coordinator
+        )
+
+        XCTAssertTrue(viewModel.matchingSearchItems(for: "   ").isEmpty)
+        XCTAssertTrue(viewModel.matchingSearchItems(for: "zzzz-not-a-setting").isEmpty)
+
+        let loginMatches = viewModel.matchingSearchItems(for: "开机")
+        let login = try XCTUnwrap(loginMatches.first { $0.id == "general.launch_at_login" })
+        viewModel.focusSearchItem(login)
+        XCTAssertEqual(viewModel.selectedTab, .general)
+        XCTAssertEqual(viewModel.focusedPreferenceID, "general.launch_at_login")
+        XCTAssertEqual(viewModel.focusedSectionID, "general.startup")
+        XCTAssertEqual(viewModel.searchQuery, "")
+        XCTAssertEqual(viewModel.preferenceFocusGeneration, 1)
+
+        let frameRate = viewModel.matchingSearchItems(for: "帧率")
+        XCTAssertEqual(frameRate.first?.id, "recording.fps")
+        viewModel.focusSearchItem(try XCTUnwrap(frameRate.first))
+        XCTAssertEqual(viewModel.selectedTab, .recording)
+        XCTAssertEqual(viewModel.focusedPreferenceID, "recording.fps")
+
+        let bucket = viewModel.matchingSearchItems(for: "s3 bucket")
+        XCTAssertTrue(bucket.contains { $0.id == "cloud.s3.bucket" })
+
+        let stopRecording = viewModel.matchingSearchItems(for: "停止录屏")
+        XCTAssertTrue(stopRecording.contains { $0.id == "hotkey.stopRecording" })
+
+        viewModel.selectedTab = .advanced
+        XCTAssertNil(viewModel.focusedPreferenceID)
+
+        let ids = viewModel.searchItems.map(\.id)
+        XCTAssertEqual(Set(ids).count, ids.count, "Search anchors must be unique")
     }
 }

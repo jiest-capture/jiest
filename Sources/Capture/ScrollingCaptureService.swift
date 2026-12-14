@@ -18,6 +18,11 @@ internal final class ScrollingCaptureService: ScrollingCaptureServicing {
 
     private var finishRequested: Bool = false
     private var cancelRequested: Bool = false
+    private var restartRequested: Bool = false
+    private var switchToManualRequested: Bool = false
+    private var toggleModeRequested: Bool = false
+    private var undoLastFrameRequested: Bool = false
+    private var isPaused: Bool = false
     private var activeSelectionOverlay: AreaCaptureOverlayCoordinator?
     private var activeHUD: ScrollingCaptureHUDOverlay?
 
@@ -52,10 +57,7 @@ internal final class ScrollingCaptureService: ScrollingCaptureServicing {
             throw JiestError.screenRecordingPermissionDenied
         }
 
-        if !options.manualScrollingMode && !permissions.accessibilityGranted {
-            onStateChange(.failed(JiestError.accessibilityPermissionDenied.localizedDescription))
-            throw JiestError.accessibilityPermissionDenied
-        }
+        let fellBackToManualNoAccessibility = !options.manualScrollingMode && !permissions.accessibilityGranted
 
         // Step 1: Resolve scrollable target region (interactive selection if `rect == nil`).
         let targetRect: CGRect
@@ -88,14 +90,15 @@ internal final class ScrollingCaptureService: ScrollingCaptureServicing {
                 initialMouseQuartz: backend.currentMouseLocationQuartz(),
                 unit: prefs.measurementUnit,
                 colorFormat: prefs.defaultColorFormat,
-                allowWindowSwitch: false
+                allowWindowSwitch: false,
+                showQuickActionBar: false
             )
             activeSelectionOverlay = selector
             let outcome = await selector.run()
             activeSelectionOverlay = nil
 
             switch outcome {
-            case .rect(let selectedRect):
+            case .rect(let selectedRect), .quickAction(let selectedRect, _):
                 let standardized = selectedRect.standardized
                 guard standardized.width >= 8, standardized.height >= 8 else {
                     onStateChange(.failed(JiestError.invalidCaptureRect.localizedDescription))
@@ -115,7 +118,13 @@ internal final class ScrollingCaptureService: ScrollingCaptureServicing {
         isCapturing = true
         finishRequested = false
         cancelRequested = false
+        restartRequested = false
+        switchToManualRequested = false
+        toggleModeRequested = false
+        undoLastFrameRequested = false
+        isPaused = false
 
+        var isManualMode = options.manualScrollingMode || fellBackToManualNoAccessibility
         var excludedWindowIDs: Set<CGWindowID> = []
         var hudOverlay: ScrollingCaptureHUDOverlay?
 
@@ -132,19 +141,39 @@ internal final class ScrollingCaptureService: ScrollingCaptureServicing {
                 displayFrameQuartz: displayFrame,
                 primaryDisplayHeight: backend.primaryDisplayHeight(),
                 direction: direction,
-                isManual: options.manualScrollingMode,
+                isManual: isManualMode,
                 maxHeight: options.scrollingMaxHeight,
                 onStopOrDone: { [weak self] in
                     self?.finishScrollingCapture()
                 },
                 onCancel: { [weak self] in
                     self?.cancelScrollingCapture()
+                },
+                onRestart: { [weak self] in
+                    self?.requestRestartScrollingCapture()
+                },
+                onToggleMode: { [weak self] in
+                    self?.requestToggleScrollingMode()
+                },
+                onTogglePause: { [weak self] in
+                    self?.requestTogglePauseScrolling()
+                },
+                onUndoLastFrame: { [weak self] in
+                    self?.requestUndoLastFrame()
                 }
             )
             activeHUD = hud
             hudOverlay = hud
             hud.show()
-            excludedWindowIDs.insert(hud.windowID)
+            if fellBackToManualNoAccessibility {
+                hud.showStatusBanner(
+                    message: L10n.tr("capture_hud.scrolling.fallback_manual_accessibility"),
+                    isWarning: true
+                )
+            }
+            for wid in hud.excludedWindowIDs {
+                excludedWindowIDs.insert(wid)
+            }
         }
 
         defer {
@@ -163,23 +192,29 @@ internal final class ScrollingCaptureService: ScrollingCaptureServicing {
             additionalExcludedWindowIDs: excludedWindowIDs
         )
 
+        let horizontal = direction == .right
+        func orient(_ image: CGImage) -> CGImage {
+            guard horizontal else { return image }
+            return CaptureImageTransform.rotated90Clockwise(image) ?? image
+        }
         var stitcher = ScrollingImageStitcher(
-            direction: direction,
+            direction: horizontal ? .down : direction,
             maxHeight: options.scrollingMaxHeight
         )
-        let initOutcome = stitcher.append(frame: initialCapture.image)
-        hudOverlay?.update(
-            widthPixels: stitcher.width,
+        let initOutcome = stitcher.append(frame: orient(initialCapture.image))
+        updateHUD(
+            hudOverlay,
+            stitcher: stitcher,
             heightPixels: stitcher.currentHeight,
-            frameCount: stitcher.frameCount,
-            maxHeight: options.scrollingMaxHeight
+            maxHeight: options.scrollingMaxHeight,
+            includePreview: true
         )
         onStateChange(
             .capturing(
                 frameCount: stitcher.frameCount,
                 stitchedPixelHeight: stitcher.currentHeight,
                 maxHeight: options.scrollingMaxHeight,
-                isManual: options.manualScrollingMode
+                isManual: isManualMode
             )
         )
 
@@ -197,9 +232,121 @@ internal final class ScrollingCaptureService: ScrollingCaptureServicing {
 
         var stepCounter = 0
         while !finishRequested && !cancelRequested && !Task.isCancelled {
-            if options.manualScrollingMode {
+            if switchToManualRequested {
+                switchToManualRequested = false
+                if !isManualMode {
+                    isManualMode = true
+                    hudOverlay?.setManualMode(true)
+                    onStateChange(
+                        .capturing(
+                            frameCount: stitcher.frameCount,
+                            stitchedPixelHeight: stitcher.currentHeight,
+                            maxHeight: options.scrollingMaxHeight,
+                            isManual: true
+                        )
+                    )
+                }
+            }
+
+            if toggleModeRequested {
+                toggleModeRequested = false
+                if isManualMode {
+                    if backend.checkPermissions().accessibilityGranted {
+                        isManualMode = false
+                        consecutiveUnchanged = 0
+                        consecutiveNoOverlap = 0
+                        hudOverlay?.setManualMode(false)
+                        hudOverlay?.clearStatusBanner()
+                    } else {
+                        hudOverlay?.showStatusBanner(
+                            message: L10n.tr("capture_hud.scrolling.fallback_manual_accessibility"),
+                            isWarning: true
+                        )
+                    }
+                } else {
+                    isManualMode = true
+                    hudOverlay?.setManualMode(true)
+                }
+                onStateChange(
+                    .capturing(
+                        frameCount: stitcher.frameCount,
+                        stitchedPixelHeight: stitcher.currentHeight,
+                        maxHeight: options.scrollingMaxHeight,
+                        isManual: isManualMode
+                    )
+                )
+            }
+
+            if undoLastFrameRequested {
+                undoLastFrameRequested = false
+                if stitcher.undoLastAcceptedFrame() {
+                    consecutiveUnchanged = 0
+                    consecutiveNoOverlap = 0
+                    hudOverlay?.clearStatusBanner()
+                    updateHUD(
+                        hudOverlay,
+                        stitcher: stitcher,
+                        heightPixels: stitcher.currentHeight,
+                        maxHeight: options.scrollingMaxHeight,
+                        includePreview: true
+                    )
+                    onStateChange(
+                        .capturing(
+                            frameCount: stitcher.frameCount,
+                            stitchedPixelHeight: stitcher.currentHeight,
+                            maxHeight: options.scrollingMaxHeight,
+                            isManual: isManualMode
+                        )
+                    )
+                }
+            }
+
+            if isPaused {
+                try await sleepResponsive(seconds: 0.08)
+                continue
+            }
+
+            if restartRequested {
+                restartRequested = false
+                consecutiveUnchanged = 0
+                consecutiveNoOverlap = 0
+                stepCounter = 0
+                let freshCapture = try await backend.captureScreenRect(
+                    targetRect,
+                    includeCursor: false,
+                    excludeSelfWindows: options.excludeSelfWindows,
+                    additionalExcludedWindowIDs: excludedWindowIDs
+                )
+                stitcher = ScrollingImageStitcher(
+                    direction: horizontal ? .down : direction,
+                    maxHeight: options.scrollingMaxHeight
+                )
+                let restartOutcome = stitcher.append(frame: orient(freshCapture.image))
+                updateHUD(
+                    hudOverlay,
+                    stitcher: stitcher,
+                    heightPixels: stitcher.currentHeight,
+                    maxHeight: options.scrollingMaxHeight,
+                    includePreview: true
+                )
+                onStateChange(
+                    .capturing(
+                        frameCount: stitcher.frameCount,
+                        stitchedPixelHeight: stitcher.currentHeight,
+                        maxHeight: options.scrollingMaxHeight,
+                        isManual: isManualMode
+                    )
+                )
+                if case .reachedMaxHeight = restartOutcome {
+                    finishRequested = true
+                }
+                continue
+            }
+
+            if isManualMode {
                 try await sleepResponsive(seconds: manualPollIntervalSeconds)
                 if finishRequested || cancelRequested || Task.isCancelled { break }
+                if restartRequested { continue }
 
                 let nextCapture = try await backend.captureScreenRect(
                     targetRect,
@@ -207,14 +354,17 @@ internal final class ScrollingCaptureService: ScrollingCaptureServicing {
                     excludeSelfWindows: options.excludeSelfWindows,
                     additionalExcludedWindowIDs: excludedWindowIDs
                 )
-                let outcome = stitcher.append(frame: nextCapture.image)
+                let outcome = stitcher.append(frame: orient(nextCapture.image))
                 switch outcome {
                 case .stitched(_, let totalHeight):
-                    hudOverlay?.update(
-                        widthPixels: stitcher.width,
+                    consecutiveNoOverlap = 0
+                    hudOverlay?.clearStatusBanner()
+                    updateHUD(
+                        hudOverlay,
+                        stitcher: stitcher,
                         heightPixels: totalHeight,
-                        frameCount: stitcher.frameCount,
-                        maxHeight: options.scrollingMaxHeight
+                        maxHeight: options.scrollingMaxHeight,
+                        includePreview: true
                     )
                     onStateChange(
                         .capturing(
@@ -225,11 +375,13 @@ internal final class ScrollingCaptureService: ScrollingCaptureServicing {
                         )
                     )
                 case .reachedMaxHeight(let totalHeight):
-                    hudOverlay?.update(
-                        widthPixels: stitcher.width,
+                    hudOverlay?.clearStatusBanner()
+                    updateHUD(
+                        hudOverlay,
+                        stitcher: stitcher,
                         heightPixels: totalHeight,
-                        frameCount: stitcher.frameCount,
-                        maxHeight: options.scrollingMaxHeight
+                        maxHeight: options.scrollingMaxHeight,
+                        includePreview: true
                     )
                     onStateChange(
                         .capturing(
@@ -240,7 +392,13 @@ internal final class ScrollingCaptureService: ScrollingCaptureServicing {
                         )
                     )
                     finishRequested = true
-                case .unchanged, .noOverlapFound, .initialized:
+                case .noOverlapFound:
+                    consecutiveNoOverlap += 1
+                    hudOverlay?.showStatusBanner(
+                        message: L10n.tr("capture_hud.scrolling.no_overlap_warning"),
+                        isWarning: true
+                    )
+                case .unchanged, .initialized:
                     break
                 }
             } else {
@@ -259,15 +417,25 @@ internal final class ScrollingCaptureService: ScrollingCaptureServicing {
                 )
                 let firstHalf = stepDelta / 2
                 let secondHalf = stepDelta - firstHalf
-                _ = backend.postScrollWheelEvent(at: scrollCenter, deltaPixelsY: firstHalf)
+                if direction == .right {
+                    _ = backend.postScrollWheelEvent(at: scrollCenter, deltaPixelsX: firstHalf, deltaPixelsY: 0)
+                } else {
+                    _ = backend.postScrollWheelEvent(at: scrollCenter, deltaPixelsY: firstHalf)
+                }
                 if autoInterval >= 0.05 {
                     try await sleepResponsive(seconds: min(0.03, autoInterval * 0.2))
                 }
                 if finishRequested || cancelRequested || Task.isCancelled { break }
-                _ = backend.postScrollWheelEvent(at: scrollCenter, deltaPixelsY: secondHalf)
+                if restartRequested || switchToManualRequested || toggleModeRequested || undoLastFrameRequested || isPaused { continue }
+                if direction == .right {
+                    _ = backend.postScrollWheelEvent(at: scrollCenter, deltaPixelsX: secondHalf, deltaPixelsY: 0)
+                } else {
+                    _ = backend.postScrollWheelEvent(at: scrollCenter, deltaPixelsY: secondHalf)
+                }
 
                 try await sleepResponsive(seconds: autoInterval)
                 if finishRequested || cancelRequested || Task.isCancelled { break }
+                if restartRequested || switchToManualRequested || toggleModeRequested || undoLastFrameRequested || isPaused { continue }
 
                 let nextCapture = try await backend.captureScreenRect(
                     targetRect,
@@ -276,16 +444,18 @@ internal final class ScrollingCaptureService: ScrollingCaptureServicing {
                     additionalExcludedWindowIDs: excludedWindowIDs
                 )
 
-                let outcome = stitcher.append(frame: nextCapture.image)
+                let outcome = stitcher.append(frame: orient(nextCapture.image))
                 switch outcome {
                 case .stitched(_, let totalHeight):
                     consecutiveUnchanged = 0
                     consecutiveNoOverlap = 0
-                    hudOverlay?.update(
-                        widthPixels: stitcher.width,
+                    hudOverlay?.clearStatusBanner()
+                    updateHUD(
+                        hudOverlay,
+                        stitcher: stitcher,
                         heightPixels: totalHeight,
-                        frameCount: stitcher.frameCount,
-                        maxHeight: options.scrollingMaxHeight
+                        maxHeight: options.scrollingMaxHeight,
+                        includePreview: true
                     )
                     onStateChange(
                         .capturing(
@@ -305,16 +475,26 @@ internal final class ScrollingCaptureService: ScrollingCaptureServicing {
 
                 case .noOverlapFound:
                     consecutiveNoOverlap += 1
+                    hudOverlay?.showStatusBanner(
+                        message: L10n.tr("capture_hud.scrolling.no_overlap_warning"),
+                        isWarning: true
+                    )
                     if consecutiveNoOverlap >= 3 {
-                        finishRequested = true
+                        if presentInteractiveUI {
+                            isPaused = true
+                            hudOverlay?.setPaused(true)
+                        } else {
+                            finishRequested = true
+                        }
                     }
 
                 case .reachedMaxHeight(let totalHeight):
-                    hudOverlay?.update(
-                        widthPixels: stitcher.width,
+                    updateHUD(
+                        hudOverlay,
+                        stitcher: stitcher,
                         heightPixels: totalHeight,
-                        frameCount: stitcher.frameCount,
-                        maxHeight: options.scrollingMaxHeight
+                        maxHeight: options.scrollingMaxHeight,
+                        includePreview: true
                     )
                     onStateChange(
                         .capturing(
@@ -339,16 +519,20 @@ internal final class ScrollingCaptureService: ScrollingCaptureServicing {
 
         // Step 4: Assemble final stitched image.
         onStateChange(.stitching)
-        guard let stitchedImage = stitcher.buildStitchedImage() else {
+        guard var stitchedImage = stitcher.buildStitchedImage() else {
             let err = JiestError.scrollingCaptureFailed(L10n.tr("error.scrolling_stitch_failed"))
             onStateChange(.failed(err.localizedDescription))
             throw err
         }
 
+        if horizontal, let restored = CaptureImageTransform.rotated90CounterClockwise(stitchedImage) {
+            stitchedImage = restored
+        }
+
         onStateChange(.completed)
         let metadata = CaptureMetadata(
             capturedAt: Date(),
-            mode: direction == .down ? .scrollingDown : .scrollingUp,
+            mode: direction == .down ? .scrollingDown : (direction == .right ? .scrollingRight : .scrollingUp),
             displayID: initialCapture.displayID,
             captureRect: targetRect,
             backingScaleFactor: initialCapture.scaleFactor,
@@ -365,6 +549,27 @@ internal final class ScrollingCaptureService: ScrollingCaptureServicing {
         finishRequested = true
     }
 
+    func requestRestartScrollingCapture() {
+        restartRequested = true
+    }
+
+    func requestSwitchToManualScrolling() {
+        switchToManualRequested = true
+    }
+
+    func requestToggleScrollingMode() {
+        toggleModeRequested = true
+    }
+
+    func requestTogglePauseScrolling() {
+        isPaused.toggle()
+        activeHUD?.setPaused(isPaused)
+    }
+
+    func requestUndoLastFrame() {
+        undoLastFrameRequested = true
+    }
+
     func cancelScrollingCapture() {
         cancelRequested = true
         activeSelectionOverlay?.cancel()
@@ -372,6 +577,58 @@ internal final class ScrollingCaptureService: ScrollingCaptureServicing {
     }
 
     // MARK: - Helpers
+
+    private func updateHUD(
+        _ hudOverlay: ScrollingCaptureHUDOverlay?,
+        stitcher: ScrollingImageStitcher,
+        heightPixels: Int,
+        maxHeight: Int,
+        includePreview: Bool
+    ) {
+        guard let hudOverlay else { return }
+        let preview: CGImage?
+        if includePreview, let stitched = stitcher.buildStitchedImage() {
+            preview = Self.makePreviewImage(from: stitched, maxDimension: 260)
+        } else {
+            preview = nil
+        }
+        hudOverlay.update(
+            widthPixels: stitcher.width,
+            heightPixels: heightPixels,
+            frameCount: stitcher.frameCount,
+            maxHeight: maxHeight,
+            previewImage: preview
+        )
+    }
+
+    private static func makePreviewImage(from image: CGImage, maxDimension: Int = 260) -> CGImage? {
+        let srcWidth = image.width
+        let srcHeight = image.height
+        guard srcWidth > 0, srcHeight > 0, maxDimension > 0 else { return nil }
+        let longestEdge = max(srcWidth, srcHeight)
+        if longestEdge <= maxDimension {
+            return image
+        }
+        let scale = Double(maxDimension) / Double(longestEdge)
+        let targetWidth = max(1, Int((Double(srcWidth) * scale).rounded()))
+        let targetHeight = max(1, Int((Double(srcHeight) * scale).rounded()))
+        let colorSpace = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
+        let bitmapInfo = CGBitmapInfo.byteOrder32Big.rawValue | CGImageAlphaInfo.premultipliedLast.rawValue
+        guard let context = CGContext(
+            data: nil,
+            width: targetWidth,
+            height: targetHeight,
+            bitsPerComponent: 8,
+            bytesPerRow: 0,
+            space: colorSpace,
+            bitmapInfo: bitmapInfo
+        ) else {
+            return nil
+        }
+        context.interpolationQuality = .low
+        context.draw(image, in: CGRect(x: 0, y: 0, width: targetWidth, height: targetHeight))
+        return context.makeImage()
+    }
 
     /// Computes vertical pixel delta for `CGEvent(scrollWheelEvent2Source:units:.pixel)`.
     /// Uses a conservative initial step before sticky bar thickness is known and then adapts to the
@@ -402,7 +659,7 @@ internal final class ScrollingCaptureService: ScrollingCaptureServicing {
         let chunkMillis = min(35, totalMillis)
         var elapsed = 0
         while elapsed < totalMillis {
-            if finishRequested || cancelRequested || Task.isCancelled {
+            if finishRequested || cancelRequested || restartRequested || switchToManualRequested || toggleModeRequested || undoLastFrameRequested || Task.isCancelled {
                 return
             }
             let step = min(chunkMillis, totalMillis - elapsed)

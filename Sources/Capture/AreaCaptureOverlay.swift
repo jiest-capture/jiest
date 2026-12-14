@@ -3,10 +3,33 @@ import Carbon.HIToolbox
 import CoreGraphics
 import Foundation
 
+/// Quick action triggered from the floating toolbar in area selection confirmation mode.
+public enum AreaQuickAction: String, Sendable, CaseIterable, Hashable {
+    case copy
+    case save
+    case pin
+    case ocr
+    case edit
+    case cancel
+
+    public var localizedTitle: String {
+        switch self {
+        case .copy: return L10n.tr("common.copy")
+        case .save: return L10n.tr("common.save")
+        case .pin: return L10n.tr("capture_hud.area.action_pin")
+        case .ocr: return L10n.tr("capture_hud.area.action_ocr")
+        case .edit: return L10n.tr("common.edit")
+        case .cancel: return L10n.tr("common.cancel")
+        }
+    }
+}
+
 /// Outcome emitted by `AreaCaptureOverlayCoordinator`.
 internal enum AreaOverlaySelectionOutcome: Sendable {
     /// User completed a rectangular area selection in Quartz global coordinates.
     case rect(CGRect)
+    /// User selected a quick action from the confirmation toolbar for the selected rectangle.
+    case quickAction(CGRect, AreaQuickAction)
     /// User pressed `Space` to switch to Window Picker mode and clicked a window.
     case window(WindowInfo)
     /// User cancelled (`Esc` or Right-click).
@@ -31,10 +54,23 @@ internal final class AreaCaptureOverlayCoordinator {
         let view: AreaCaptureOverlayView
     }
 
+    internal enum SelectionAdjustHandle: CaseIterable, Equatable, Sendable {
+        case topLeft, top, topRight, right, bottomRight, bottom, bottomLeft, left
+    }
+
+    private enum SelectionDragAction: Equatable {
+        case none
+        case move(anchorQuartz: CGPoint, initialRect: CGRect)
+        case resize(handle: SelectionAdjustHandle, initialRect: CGRect)
+    }
+
     private let mode: AreaCaptureMode
     private let allowWindowSwitch: Bool
     private let colorFormat: ColorCopyFormat
-    private let primaryDisplayHeight: CGFloat
+    let primaryDisplayHeight: CGFloat
+    private let confirmBeforeFinish: Bool
+    let showQuickActionBar: Bool
+    private let onQuickAction: (@MainActor (CGRect, AreaQuickAction) -> Void)?
     private let availableWindows: [WindowInfo]
     private var layers: [DisplayLayer] = []
 
@@ -42,6 +78,13 @@ internal final class AreaCaptureOverlayCoordinator {
     private(set) var cursorQuartz: CGPoint
     private var lastRawMouseQuartz: CGPoint
     private(set) var dragStartQuartz: CGPoint?
+    private var deferredMoveStartQuartz: CGPoint?
+    private var deferredMoveInitialRect: CGRect?
+    private var selectionDragAction: SelectionDragAction = .none
+    private(set) var hoveredAdjustHandle: SelectionAdjustHandle?
+    private(set) var hoveredQuickAction: AreaQuickAction?
+    private(set) var isSpacePanning: Bool = false
+    private var lastSpacePanCursorQuartz: CGPoint?
     private(set) var isDragging: Bool = false
     private(set) var isLoupeEnabled: Bool = false
     private(set) var isZoom10xEnabled: Bool = false
@@ -54,14 +97,40 @@ internal final class AreaCaptureOverlayCoordinator {
     /// launch hotkey never causes a temporary `0.25×` cursor stall followed by a sudden snap.
     private(set) var requiresCommandReleaseBeforeSlowMode: Bool
     private(set) var isShiftPressed: Bool = false
+    private(set) var isOptionPressed: Bool = false
     private(set) var isWindowPickerMode: Bool = false
+    private(set) var isWholeWindowLocked: Bool = false
+    private(set) var isAdjustingSelection: Bool = false
+    private(set) var pendingConfirmedRect: CGRect?
+    var selectionShape: AreaSelectionShape = .rectangle
+    var activeMarkupTool: AreaQuickAnnotationTool?
+    var overlayStrokes: [AreaOverlayAnnotationStroke] = []
+    var lassoQuartzPoints: [CGPoint] = []
+    private var markupDraftStartQuartz: CGPoint?
+    private var markupDraftEndQuartz: CGPoint?
+    private var markupText: String = ""
+    private var markupTextOriginQuartz: CGPoint?
     private(set) var hoveredWindow: WindowInfo?
+    private var windowOverlapCycleIndex: Int = 0
+    private var lastWindowStackSignature: [CGWindowID] = []
+
+    var currentWindowOverlapCount: Int {
+        lastWindowStackSignature.count
+    }
+
+    var currentWindowOverlapDisplayIndex: Int {
+        guard !lastWindowStackSignature.isEmpty else { return 0 }
+        return (windowOverlapCycleIndex % lastWindowStackSignature.count) + 1
+    }
     private let elementDetector = AccessibilityElementDetector()
     private var detectedElementChain: [DetectedUIElement] = []
     private var selectedElementIndex: Int = 0
     var hoveredUIElement: DetectedUIElement? {
-        guard !detectedElementChain.isEmpty, selectedElementIndex < detectedElementChain.count else { return nil }
+        guard !isWholeWindowLocked, !detectedElementChain.isEmpty, selectedElementIndex < detectedElementChain.count else { return nil }
         return detectedElementChain[selectedElementIndex]
+    }
+    var isAccessibilityTrusted: Bool {
+        AccessibilityElementDetector.isAccessibilityTrusted
     }
     private(set) var unit: MeasurementUnit
 
@@ -88,11 +157,17 @@ internal final class AreaCaptureOverlayCoordinator {
         unit: MeasurementUnit,
         colorFormat: ColorCopyFormat,
         allowWindowSwitch: Bool = true,
+        confirmBeforeFinish: Bool = false,
         initialModifierFlags: NSEvent.ModifierFlags = NSEvent.modifierFlags,
-        escapeCarbonBackend: (any EscapeCarbonHotKeyBackend)? = nil
+        escapeCarbonBackend: (any EscapeCarbonHotKeyBackend)? = nil,
+        showQuickActionBar: Bool = true,
+        onQuickAction: (@MainActor (CGRect, AreaQuickAction) -> Void)? = nil
     ) {
         self.escapeKeyMonitor = EscapeKeyMonitor(carbonBackend: escapeCarbonBackend)
         self.mode = mode
+        self.confirmBeforeFinish = confirmBeforeFinish
+        self.showQuickActionBar = showQuickActionBar
+        self.onQuickAction = onQuickAction
         self.availableWindows = WindowCandidateFilter.filter(
             availableWindows,
             displays: displays,
@@ -169,6 +244,15 @@ internal final class AreaCaptureOverlayCoordinator {
                 )
             )
         }
+
+        elementDetector.onChainUpdated = { [weak self] chain in
+            guard let self, !self.isFinished, self.isWindowPickerMode, !self.isWholeWindowLocked else { return }
+            if chain.first?.screenFrame != self.detectedElementChain.first?.screenFrame {
+                self.detectedElementChain = chain
+                self.selectedElementIndex = 0
+                self.refreshAllViews()
+            }
+        }
     }
 
     /// Presents all overlay windows and suspends until the user selects a rect, selects a window, or cancels.
@@ -188,6 +272,9 @@ internal final class AreaCaptureOverlayCoordinator {
 
     /// Active selection rectangle in Quartz global coordinates (applying `Shift` 1:1 square lock if held).
     var activeSelectionQuartzRect: CGRect? {
+        if isAdjustingSelection, let pendingConfirmedRect {
+            return pendingConfirmedRect
+        }
         guard isDragging, let start = dragStartQuartz else { return nil }
         var end = cursorQuartz
         if isShiftPressed {
@@ -197,6 +284,16 @@ internal final class AreaCaptureOverlayCoordinator {
             end = CGPoint(
                 x: start.x + (dx >= 0 ? side : -side),
                 y: start.y + (dy >= 0 ? side : -side)
+            )
+        }
+        if isOptionPressed {
+            let halfW = abs(end.x - start.x)
+            let halfH = abs(end.y - start.y)
+            return CGRect(
+                x: start.x - halfW,
+                y: start.y - halfH,
+                width: halfW * 2,
+                height: halfH * 2
             )
         }
         return CGRect(
@@ -410,6 +507,17 @@ internal final class AreaCaptureOverlayCoordinator {
         switch event.type {
         case .mouseMoved, .leftMouseDragged:
             let rawQuartz = mouseLocationOverrideQuartz ?? currentHardwareMouseQuartz()
+            if event.type == .leftMouseDragged,
+               selectionDragAction == .none,
+               let deferredStart = deferredMoveStartQuartz,
+               let initialRect = deferredMoveInitialRect {
+                let distance = hypot(rawQuartz.x - deferredStart.x, rawQuartz.y - deferredStart.y)
+                if distance >= 2 {
+                    selectionDragAction = .move(anchorQuartz: deferredStart, initialRect: initialRect)
+                    deferredMoveStartQuartz = nil
+                    deferredMoveInitialRect = nil
+                }
+            }
             applyMouseMovement(rawQuartz: rawQuartz, modifierFlags: event.modifierFlags)
             return true
 
@@ -428,7 +536,7 @@ internal final class AreaCaptureOverlayCoordinator {
                         return true
                     }
                 }
-                hoveredWindow = hitTestWindow(at: cursorQuartz)
+                updateHoveredWindow(at: cursorQuartz)
                 if let win = hoveredWindow {
                     complete(with: .window(win))
                 } else {
@@ -436,16 +544,107 @@ internal final class AreaCaptureOverlayCoordinator {
                 }
                 return true
             }
+            if isAdjustingSelection, let confirmed = pendingConfirmedRect {
+                if showQuickActionBar, let action = hitTestQuickAction(at: cursorQuartz, for: confirmed) {
+                    triggerQuickAction(action, for: confirmed)
+                    return true
+                }
+                if showQuickActionBar, let markup = hitTestMarkupTool(at: cursorQuartz, for: confirmed) {
+                    activeMarkupTool = markup
+                    refreshAllViews()
+                    return true
+                }
+                if showQuickActionBar, hitTestMarkupUndo(at: cursorQuartz, for: confirmed) {
+                    if !overlayStrokes.isEmpty { overlayStrokes.removeLast() }
+                    refreshAllViews()
+                    return true
+                }
+                if let tool = activeMarkupTool, confirmed.insetBy(dx: -2, dy: -2).contains(cursorQuartz) {
+                    if tool == .text {
+                        markupTextOriginQuartz = cursorQuartz
+                        markupText = ""
+                        refreshAllViews()
+                        return true
+                    }
+                    markupDraftStartQuartz = cursorQuartz
+                    markupDraftEndQuartz = cursorQuartz
+                    refreshAllViews()
+                    return true
+                }
+                if let handle = hitTestAdjustHandle(at: cursorQuartz, rect: confirmed) {
+                    deferredMoveStartQuartz = nil
+                    deferredMoveInitialRect = nil
+                    selectionDragAction = .resize(handle: handle, initialRect: confirmed)
+                    hoveredAdjustHandle = handle
+                    refreshAllViews()
+                    return true
+                }
+                if confirmed.contains(cursorQuartz) {
+                    if event.clickCount >= 2 {
+                        deferredMoveStartQuartz = nil
+                        deferredMoveInitialRect = nil
+                        selectionDragAction = .none
+                        complete(with: .rect(confirmed))
+                        return true
+                    }
+                    // Preserve pendingConfirmedRect on clickCount == 1 so double-click confirms,
+                    // while dragging >= 2pt translates the existing selection.
+                    deferredMoveStartQuartz = cursorQuartz
+                    deferredMoveInitialRect = confirmed
+                    return true
+                }
+                isAdjustingSelection = false
+                pendingConfirmedRect = nil
+                deferredMoveStartQuartz = nil
+                deferredMoveInitialRect = nil
+                selectionDragAction = .none
+                hoveredAdjustHandle = nil
+                hoveredQuickAction = nil
+            }
+            deferredMoveStartQuartz = nil
+            deferredMoveInitialRect = nil
+            selectionDragAction = .none
+            isSpacePanning = false
+            lastSpacePanCursorQuartz = nil
             dragStartQuartz = cursorQuartz
             isDragging = true
+            if selectionShape == .freehandLasso {
+                lassoQuartzPoints = [cursorQuartz]
+            }
             refreshAllViews()
             return true
 
         case .leftMouseUp:
+            deferredMoveStartQuartz = nil
+            deferredMoveInitialRect = nil
+            isSpacePanning = false
+            lastSpacePanCursorQuartz = nil
             let rawQuartz = mouseLocationOverrideQuartz ?? currentHardwareMouseQuartz()
             _ = syncModifierFlags(event.modifierFlags, rawMouseOverrideQuartz: rawQuartz)
             updateCursorPosition(fromRawQuartz: rawQuartz)
             if isWindowPickerMode {
+                return true
+            }
+            if let start = markupDraftStartQuartz, let tool = activeMarkupTool, let rect = pendingConfirmedRect {
+                let end = markupDraftEndQuartz ?? cursorQuartz
+                let localStart = CGPoint(x: start.x - rect.minX, y: start.y - rect.minY)
+                let localEnd = CGPoint(x: end.x - rect.minX, y: end.y - rect.minY)
+                if hypot(localEnd.x - localStart.x, localEnd.y - localStart.y) >= 3 {
+                    overlayStrokes.append(AreaOverlayAnnotationStroke(
+                        tool: tool,
+                        start: localStart,
+                        end: localEnd
+                    ))
+                }
+                markupDraftStartQuartz = nil
+                markupDraftEndQuartz = nil
+                refreshAllViews()
+                return true
+            }
+            if selectionDragAction != .none {
+                selectionDragAction = .none
+                updateAdjustHoverState()
+                refreshAllViews()
                 return true
             }
             guard isDragging, let rect = activeSelectionQuartzRect else {
@@ -454,7 +653,19 @@ internal final class AreaCaptureOverlayCoordinator {
                 return true
             }
             if rect.width >= 2 && rect.height >= 2 {
-                complete(with: .rect(rect))
+                if confirmBeforeFinish {
+                    isDragging = false
+                    dragStartQuartz = nil
+                    pendingConfirmedRect = rect
+                    isAdjustingSelection = true
+                    if selectionShape == .freehandLasso, lassoQuartzPoints.count >= 3 {
+                        pendingConfirmedRect = Self.boundingRect(of: lassoQuartzPoints)
+                    }
+                    updateAdjustHoverState()
+                    refreshAllViews()
+                } else {
+                    complete(with: .rect(rect))
+                }
             } else {
                 // Tiny click without drag resets selection so user can try again (or Esc to cancel).
                 isDragging = false
@@ -469,6 +680,9 @@ internal final class AreaCaptureOverlayCoordinator {
 
         case .flagsChanged:
             _ = syncModifierFlags(event.modifierFlags, rawMouseOverrideQuartz: mouseLocationOverrideQuartz)
+            if isAdjustingSelection && selectionDragAction != .none {
+                applySelectionDragAction()
+            }
             refreshAllViews()
             return true
 
@@ -476,6 +690,13 @@ internal final class AreaCaptureOverlayCoordinator {
             return handleKeyDown(event)
 
         case .keyUp:
+            if Int(event.keyCode) == kVK_Space {
+                if isSpacePanning {
+                    isSpacePanning = false
+                    lastSpacePanCursorQuartz = nil
+                    return true
+                }
+            }
             if Int(event.keyCode) == kVK_ANSI_Z && mode == .advanced {
                 let heldDuration = zoomKeyDownTimestamp.map { event.timestamp - $0 } ?? 0
                 zoomKeyDownTimestamp = nil
@@ -503,16 +724,18 @@ internal final class AreaCaptureOverlayCoordinator {
         rawMouseOverrideQuartz: CGPoint?
     ) -> Bool {
         let prevShift = isShiftPressed
+        let prevOption = isOptionPressed
         let prevSlow = isSlowCursorActive
 
         isShiftPressed = flags.contains(.shift)
+        isOptionPressed = flags.contains(.option)
 
         if requiresCommandReleaseBeforeSlowMode {
             if !flags.contains(.command) {
                 requiresCommandReleaseBeforeSlowMode = false
             }
             isSlowCursorActive = false
-            return (prevShift != isShiftPressed) || (prevSlow != isSlowCursorActive)
+            return (prevShift != isShiftPressed) || (prevOption != isOptionPressed) || (prevSlow != isSlowCursorActive)
         }
 
         let newSlow = flags.contains(.command)
@@ -529,7 +752,7 @@ internal final class AreaCaptureOverlayCoordinator {
             }
         }
 
-        return (prevShift != isShiftPressed) || (prevSlow != isSlowCursorActive)
+        return (prevShift != isShiftPressed) || (prevOption != isOptionPressed) || (prevSlow != isSlowCursorActive)
     }
 
     @discardableResult
@@ -538,28 +761,120 @@ internal final class AreaCaptureOverlayCoordinator {
         return handleKeyDown(event)
     }
 
+    func lassoPointsLocal(to rect: CGRect) -> [CGPoint] {
+        lassoQuartzPoints.map { CGPoint(x: $0.x - rect.minX, y: $0.y - rect.minY) }
+    }
+
     private func handleKeyDown(_ event: NSEvent) -> Bool {
         if EscapeKeyMonitor.isEscapeOrCancelEvent(event) {
+            if markupTextOriginQuartz != nil || activeMarkupTool != nil {
+                markupTextOriginQuartz = nil
+                markupText = ""
+                activeMarkupTool = nil
+                markupDraftStartQuartz = nil
+                markupDraftEndQuartz = nil
+                refreshAllViews()
+                return true
+            }
             complete(with: .cancelled)
             return true
         }
 
+        let keyCode = Int(event.keyCode)
+        if event.modifierFlags.contains(.command), keyCode == kVK_ANSI_Z, isAdjustingSelection {
+            if !overlayStrokes.isEmpty {
+                overlayStrokes.removeLast()
+                refreshAllViews()
+            }
+            return true
+        }
+
+        if let origin = markupTextOriginQuartz, isAdjustingSelection,
+           event.modifierFlags.intersection([.command, .control, .option]).isEmpty {
+            if keyCode == kVK_Return || keyCode == kVK_ANSI_KeypadEnter {
+                let content = markupText.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !content.isEmpty, let rect = pendingConfirmedRect {
+                    overlayStrokes.append(AreaOverlayAnnotationStroke(
+                        tool: .text,
+                        start: CGPoint(x: origin.x - rect.minX, y: origin.y - rect.minY),
+                        end: CGPoint(x: origin.x - rect.minX, y: origin.y - rect.minY),
+                        text: content
+                    ))
+                }
+                markupText = ""
+                markupTextOriginQuartz = nil
+                refreshAllViews()
+                return true
+            }
+            if keyCode == kVK_Delete || keyCode == kVK_ForwardDelete {
+                if !markupText.isEmpty { markupText.removeLast() }
+                refreshAllViews()
+                return true
+            }
+            if let chars = event.characters, !chars.isEmpty, keyCode != kVK_Escape {
+                markupText.append(chars)
+                refreshAllViews()
+                return true
+            }
+        }
+
         // Ignore residual or key-repeated shortcut strokes carrying Command, Control, or Option
         // (e.g. `Control + Command + A` launching Area Capture must never fire `A` 1px nudging).
-        let disallowedModifiers: NSEvent.ModifierFlags = [.command, .control, .option]
+        // In selection confirmation mode, allow Option for 4-edge fine resizing.
+        let disallowedModifiers: NSEvent.ModifierFlags = isAdjustingSelection
+            ? [.command, .control]
+            : [.command, .control, .option]
         if !event.modifierFlags.intersection(disallowedModifiers).isEmpty {
             return true
         }
 
-        let keyCode = Int(event.keyCode)
         switch keyCode {
         case kVK_Escape:
             complete(with: .cancelled)
             return true
 
+        case kVK_ANSI_F:
+            if isAdjustingSelection || isDragging {
+                switch selectionShape {
+                case .rectangle: selectionShape = .roundedRectangle
+                case .roundedRectangle: selectionShape = .freehandLasso
+                case .freehandLasso: selectionShape = .rectangle
+                }
+                refreshAllViews()
+                return true
+            }
+            return true
+
+        case kVK_ANSI_R where isAdjustingSelection,
+             kVK_ANSI_A where isAdjustingSelection,
+             kVK_ANSI_M where isAdjustingSelection,
+             kVK_ANSI_T where isAdjustingSelection:
+            switch keyCode {
+            case kVK_ANSI_R: activeMarkupTool = .rectangle
+            case kVK_ANSI_A: activeMarkupTool = .arrow
+            case kVK_ANSI_M: activeMarkupTool = .mosaic
+            case kVK_ANSI_T: activeMarkupTool = .text
+            default: break
+            }
+            refreshAllViews()
+            return true
+
         case kVK_Return, kVK_ANSI_KeypadEnter:
-            if isWindowPickerMode, let hoveredWindow {
-                complete(with: .window(hoveredWindow))
+            if isWindowPickerMode {
+                if let element = hoveredUIElement {
+                    let quartzFrame = CaptureCoordinateConverter.appKitToQuartz(
+                        rect: element.screenFrame,
+                        primaryDisplayHeight: primaryDisplayHeight
+                    )
+                    if quartzFrame.width >= 4 && quartzFrame.height >= 4 {
+                        complete(with: .rect(quartzFrame))
+                        return true
+                    }
+                }
+                if let hoveredWindow {
+                    complete(with: .window(hoveredWindow))
+                    return true
+                }
                 return true
             }
             if let rect = activeSelectionQuartzRect, rect.width >= 2, rect.height >= 2 {
@@ -592,45 +907,82 @@ internal final class AreaCaptureOverlayCoordinator {
             return true
 
         case kVK_Tab:
-            if isWindowPickerMode && !detectedElementChain.isEmpty {
-                selectedElementIndex = (selectedElementIndex + 1) % detectedElementChain.count
-                refreshAllViews()
+            if isWindowPickerMode {
+                if !isWholeWindowLocked && !detectedElementChain.isEmpty {
+                    let count = detectedElementChain.count
+                    if event.modifierFlags.contains(.shift) {
+                        selectedElementIndex = (selectedElementIndex - 1 + count) % count
+                    } else {
+                        selectedElementIndex = (selectedElementIndex + 1) % count
+                    }
+                    refreshAllViews()
+                    return true
+                }
+                cycleOverlappingWindows(reverse: event.modifierFlags.contains(.shift))
                 return true
             }
             return false
 
         case kVK_Space:
-            if !event.isARepeat && allowWindowSwitch {
-                isWindowPickerMode.toggle()
-                if isWindowPickerMode {
-                    isDragging = false
-                    dragStartQuartz = nil
-                    isZoom10xEnabled = false
-                    hoveredWindow = hitTestWindow(at: cursorQuartz)
-                    refreshHoveredUIElement(at: cursorQuartz)
-                } else {
-                    hoveredWindow = nil
-                    detectedElementChain = []
-                    selectedElementIndex = 0
+            if isDragging && !isAdjustingSelection && !isWindowPickerMode {
+                if !isSpacePanning {
+                    isSpacePanning = true
+                    lastSpacePanCursorQuartz = cursorQuartz
                 }
-                refreshAllViews()
+                return true
+            }
+            if !event.isARepeat {
+                if isAdjustingSelection, let rect = pendingConfirmedRect {
+                    complete(with: .rect(rect))
+                    return true
+                }
+                if allowWindowSwitch {
+                    isWindowPickerMode.toggle()
+                    if isWindowPickerMode {
+                        isDragging = false
+                        dragStartQuartz = nil
+                        isZoom10xEnabled = false
+                        updateHoveredWindow(at: cursorQuartz)
+                        refreshHoveredUIElement(at: cursorQuartz)
+                    } else {
+                        hoveredWindow = nil
+                        lastWindowStackSignature = []
+                        windowOverlapCycleIndex = 0
+                        isWholeWindowLocked = false
+                        detectedElementChain = []
+                        selectedElementIndex = 0
+                    }
+                    refreshAllViews()
+                }
             }
             return true
 
+        case kVK_ANSI_W:
+            if isWindowPickerMode && !event.isARepeat {
+                isWholeWindowLocked.toggle()
+                if !isWholeWindowLocked {
+                    refreshHoveredUIElement(at: cursorQuartz)
+                }
+                refreshAllViews()
+                return true
+            }
+            nudgeOrAdjust(dxPixels: 0, dyPixels: -nudgeStep(event: event), resizeEdges: event.modifierFlags.contains(.option))
+            return true
+
         case kVK_LeftArrow, kVK_ANSI_A:
-            nudgeCursor(dxPixels: -nudgeStep(event: event), dyPixels: 0)
+            nudgeOrAdjust(dxPixels: -nudgeStep(event: event), dyPixels: 0, resizeEdges: event.modifierFlags.contains(.option))
             return true
 
         case kVK_RightArrow, kVK_ANSI_D:
-            nudgeCursor(dxPixels: nudgeStep(event: event), dyPixels: 0)
+            nudgeOrAdjust(dxPixels: nudgeStep(event: event), dyPixels: 0, resizeEdges: event.modifierFlags.contains(.option))
             return true
 
-        case kVK_UpArrow, kVK_ANSI_W:
-            nudgeCursor(dxPixels: 0, dyPixels: -nudgeStep(event: event))
+        case kVK_UpArrow:
+            nudgeOrAdjust(dxPixels: 0, dyPixels: -nudgeStep(event: event), resizeEdges: event.modifierFlags.contains(.option))
             return true
 
         case kVK_DownArrow, kVK_ANSI_S:
-            nudgeCursor(dxPixels: 0, dyPixels: nudgeStep(event: event))
+            nudgeOrAdjust(dxPixels: 0, dyPixels: nudgeStep(event: event), resizeEdges: event.modifierFlags.contains(.option))
             return true
 
         default:
@@ -640,6 +992,31 @@ internal final class AreaCaptureOverlayCoordinator {
 
     private func nudgeStep(event: NSEvent) -> CGFloat {
         event.modifierFlags.contains(.shift) ? 10.0 : 1.0
+    }
+
+    private func nudgeOrAdjust(dxPixels: CGFloat, dyPixels: CGFloat, resizeEdges: Bool) {
+        if isAdjustingSelection, var rect = pendingConfirmedRect {
+            let scale = activeScaleFactor
+            let dxPoints = dxPixels / scale
+            let dyPoints = dyPixels / scale
+            if resizeEdges {
+                if dxPoints != 0 {
+                    let newWidth = max(2.0, rect.width + dxPoints)
+                    rect.size.width = newWidth
+                }
+                if dyPoints != 0 {
+                    let newHeight = max(2.0, rect.height + dyPoints)
+                    rect.size.height = newHeight
+                }
+            } else {
+                rect.origin.x += dxPoints
+                rect.origin.y += dyPoints
+            }
+            pendingConfirmedRect = clampRectToDisplays(rect)
+            refreshAllViews()
+            return
+        }
+        nudgeCursor(dxPixels: dxPixels, dyPixels: dyPixels)
     }
 
     private func nudgeCursor(dxPixels: CGFloat, dyPixels: CGFloat) {
@@ -652,7 +1029,7 @@ internal final class AreaCaptureOverlayCoordinator {
         lastRawMouseQuartz = cursorQuartz
         Self.warpMouseCursorImmediate(to: cursorQuartz)
         if isWindowPickerMode {
-            hoveredWindow = hitTestWindow(at: cursorQuartz)
+            updateHoveredWindow(at: cursorQuartz)
         }
         refreshAllViews()
     }
@@ -681,15 +1058,332 @@ internal final class AreaCaptureOverlayCoordinator {
     ) {
         let prevCursor = cursorQuartz
         let prevHovered = hoveredWindow?.windowID
+        let prevHandle = hoveredAdjustHandle
+        let prevQuick = hoveredQuickAction
         let flagsChanged = syncModifierFlags(modifierFlags, rawMouseOverrideQuartz: rawQuartz)
         updateCursorPosition(fromRawQuartz: rawQuartz)
+        if markupDraftStartQuartz != nil {
+            markupDraftEndQuartz = cursorQuartz
+        }
+        if isDragging, selectionShape == .freehandLasso, !isAdjustingSelection, !isSpacePanning {
+            lassoQuartzPoints.append(cursorQuartz)
+        }
+        if isDragging && isSpacePanning, let start = dragStartQuartz {
+            let anchor = lastSpacePanCursorQuartz ?? prevCursor
+            let dx = cursorQuartz.x - anchor.x
+            let dy = cursorQuartz.y - anchor.y
+            if dx != 0 || dy != 0 {
+                dragStartQuartz = clampToDisplays(CGPoint(x: start.x + dx, y: start.y + dy))
+            }
+            lastSpacePanCursorQuartz = cursorQuartz
+        } else if isAdjustingSelection {
+            applySelectionDragAction()
+            updateAdjustHoverState()
+        }
         if isWindowPickerMode {
-            hoveredWindow = hitTestWindow(at: cursorQuartz)
+            updateHoveredWindow(at: cursorQuartz)
             refreshHoveredUIElement(at: cursorQuartz)
         }
-        if flagsChanged || cursorQuartz != prevCursor || hoveredWindow?.windowID != prevHovered {
+        if flagsChanged
+            || cursorQuartz != prevCursor
+            || hoveredWindow?.windowID != prevHovered
+            || hoveredAdjustHandle != prevHandle
+            || hoveredQuickAction != prevQuick {
             refreshAllViews()
         }
+    }
+
+    private func applySelectionDragAction() {
+        switch selectionDragAction {
+        case .none:
+            return
+        case .move(let anchorQuartz, let initialRect):
+            let dx = cursorQuartz.x - anchorQuartz.x
+            let dy = cursorQuartz.y - anchorQuartz.y
+            let moved = CGRect(
+                x: initialRect.origin.x + dx,
+                y: initialRect.origin.y + dy,
+                width: initialRect.width,
+                height: initialRect.height
+            )
+            pendingConfirmedRect = clampRectToDisplays(moved)
+        case .resize(let handle, let initialRect):
+            var minX = initialRect.minX
+            var maxX = initialRect.maxX
+            var minY = initialRect.minY
+            var maxY = initialRect.maxY
+            if isOptionPressed {
+                let centerX = initialRect.midX
+                let centerY = initialRect.midY
+                switch handle {
+                case .topLeft, .topRight, .bottomRight, .bottomLeft:
+                    var halfW = max(1.0, abs(cursorQuartz.x - centerX))
+                    var halfH = max(1.0, abs(cursorQuartz.y - centerY))
+                    if isShiftPressed {
+                        let side = max(halfW, halfH)
+                        halfW = side
+                        halfH = side
+                    }
+                    minX = centerX - halfW
+                    maxX = centerX + halfW
+                    minY = centerY - halfH
+                    maxY = centerY + halfH
+                case .left, .right:
+                    let halfW = max(1.0, abs(cursorQuartz.x - centerX))
+                    minX = centerX - halfW
+                    maxX = centerX + halfW
+                case .top, .bottom:
+                    let halfH = max(1.0, abs(cursorQuartz.y - centerY))
+                    minY = centerY - halfH
+                    maxY = centerY + halfH
+                }
+            } else {
+                switch handle {
+                case .topLeft:
+                    minX = cursorQuartz.x
+                    minY = cursorQuartz.y
+                case .top:
+                    minY = cursorQuartz.y
+                case .topRight:
+                    maxX = cursorQuartz.x
+                    minY = cursorQuartz.y
+                case .right:
+                    maxX = cursorQuartz.x
+                case .bottomRight:
+                    maxX = cursorQuartz.x
+                    maxY = cursorQuartz.y
+                case .bottom:
+                    maxY = cursorQuartz.y
+                case .bottomLeft:
+                    minX = cursorQuartz.x
+                    maxY = cursorQuartz.y
+                case .left:
+                    minX = cursorQuartz.x
+                }
+            }
+            let normalized = CGRect(
+                x: min(minX, maxX),
+                y: min(minY, maxY),
+                width: max(2.0, abs(maxX - minX)),
+                height: max(2.0, abs(maxY - minY))
+            )
+            pendingConfirmedRect = clampRectToDisplays(normalized)
+        }
+    }
+
+    private func updateAdjustHoverState() {
+        guard isAdjustingSelection, let rect = pendingConfirmedRect else {
+            hoveredAdjustHandle = nil
+            hoveredQuickAction = nil
+            return
+        }
+        if selectionDragAction != .none {
+            hoveredQuickAction = nil
+            return
+        }
+        if showQuickActionBar, let action = hitTestQuickAction(at: cursorQuartz, for: rect) {
+            hoveredQuickAction = action
+            hoveredAdjustHandle = nil
+            return
+        }
+        hoveredQuickAction = nil
+        hoveredAdjustHandle = hitTestAdjustHandle(at: cursorQuartz, rect: rect)
+    }
+
+    private func triggerQuickAction(_ action: AreaQuickAction, for rect: CGRect) {
+        onQuickAction?(rect, action)
+        if action == .cancel {
+            complete(with: .cancelled)
+        } else {
+            complete(with: .quickAction(rect, action))
+        }
+    }
+
+    func handleCenterQuartz(for handle: SelectionAdjustHandle, in rect: CGRect) -> CGPoint {
+        switch handle {
+        case .topLeft: return CGPoint(x: rect.minX, y: rect.minY)
+        case .top: return CGPoint(x: rect.midX, y: rect.minY)
+        case .topRight: return CGPoint(x: rect.maxX, y: rect.minY)
+        case .right: return CGPoint(x: rect.maxX, y: rect.midY)
+        case .bottomRight: return CGPoint(x: rect.maxX, y: rect.maxY)
+        case .bottom: return CGPoint(x: rect.midX, y: rect.maxY)
+        case .bottomLeft: return CGPoint(x: rect.minX, y: rect.maxY)
+        case .left: return CGPoint(x: rect.minX, y: rect.midY)
+        }
+    }
+
+    private func hitTestAdjustHandle(at point: CGPoint, rect: CGRect) -> SelectionAdjustHandle? {
+        let hitRadius: CGFloat = 8.0
+        for handle in SelectionAdjustHandle.allCases {
+            let center = handleCenterQuartz(for: handle, in: rect)
+            if hypot(point.x - center.x, point.y - center.y) <= hitRadius {
+                return handle
+            }
+        }
+        // Also allow grabbing near any of the 4 edges.
+        let edgeBand: CGFloat = 5.0
+        if point.x >= rect.minX + hitRadius && point.x <= rect.maxX - hitRadius {
+            if abs(point.y - rect.minY) <= edgeBand { return .top }
+            if abs(point.y - rect.maxY) <= edgeBand { return .bottom }
+        }
+        if point.y >= rect.minY + hitRadius && point.y <= rect.maxY - hitRadius {
+            if abs(point.x - rect.minX) <= edgeBand { return .left }
+            if abs(point.x - rect.maxX) <= edgeBand { return .right }
+        }
+        return nil
+    }
+
+    struct QuickActionBarLayout {
+        let barRectLocal: CGRect
+        let items: [(action: AreaQuickAction, rectLocal: CGRect, title: String)]
+    }
+
+    func quickActionBarLayout(for rectQuartz: CGRect, on display: DisplayInfo) -> QuickActionBarLayout? {
+        let localSel = CGRect(
+            x: rectQuartz.minX - display.frame.minX,
+            y: rectQuartz.minY - display.frame.minY,
+            width: rectQuartz.width,
+            height: rectQuartz.height
+        )
+        let bounds = CGRect(origin: .zero, size: display.frame.size)
+        guard !localSel.intersection(bounds).isNull else { return nil }
+
+        let actions = AreaQuickAction.allCases
+        let font = NSFont.systemFont(ofSize: 11.5, weight: .medium)
+        let itemHeight: CGFloat = 24
+        let itemSpacing: CGFloat = 4
+        let barPadX: CGFloat = 6
+        let barPadY: CGFloat = 5
+        var widths: [CGFloat] = []
+        for action in actions {
+            let title = action.localizedTitle
+            let textW = (title as NSString).size(withAttributes: [.font: font]).width
+            widths.append(max(36, ceil(textW) + 14))
+        }
+        let totalItemsW = widths.reduce(0, +) + itemSpacing * CGFloat(max(0, actions.count - 1))
+        let barW = totalItemsW + barPadX * 2
+        let barH = itemHeight + barPadY * 2
+
+        var barX = localSel.maxX - barW
+        if barX < 10 {
+            barX = localSel.minX
+        }
+        barX = min(max(10, barX), max(10, bounds.width - barW - 10))
+
+        let margin: CGFloat = 10
+        let bottomSafeY = bounds.height - 56
+        var barY = localSel.maxY + margin
+        if barY + barH > bottomSafeY {
+            if localSel.minY - margin - barH >= 10 {
+                barY = localSel.minY - margin - barH
+            } else {
+                barY = min(bottomSafeY - barH, max(10, localSel.maxY - barH - 8))
+            }
+        }
+
+        let barRect = CGRect(x: barX, y: barY, width: barW, height: barH)
+        var items: [(action: AreaQuickAction, rectLocal: CGRect, title: String)] = []
+        var cursorX = barRect.minX + barPadX
+        for (idx, action) in actions.enumerated() {
+            let w = widths[idx]
+            let itemRect = CGRect(x: cursorX, y: barRect.minY + barPadY, width: w, height: itemHeight)
+            items.append((action: action, rectLocal: itemRect, title: action.localizedTitle))
+            cursorX += w + itemSpacing
+        }
+        return QuickActionBarLayout(barRectLocal: barRect, items: items)
+    }
+
+    private func hitTestQuickAction(at pointQuartz: CGPoint, for rectQuartz: CGRect) -> AreaQuickAction? {
+        guard let layer = layers.first(where: { $0.display.frame.contains(pointQuartz) })
+                ?? layers.first(where: { !$0.display.frame.intersection(rectQuartz).isNull }),
+              let layout = quickActionBarLayout(for: rectQuartz, on: layer.display) else {
+            return nil
+        }
+        let localPt = CGPoint(
+            x: pointQuartz.x - layer.display.frame.minX,
+            y: pointQuartz.y - layer.display.frame.minY
+        )
+        for item in layout.items where item.rectLocal.contains(localPt) {
+            return item.action
+        }
+        return nil
+    }
+
+    private func markupBarLayout(for rectQuartz: CGRect, on display: DisplayInfo) -> (bar: CGRect, tools: [(AreaQuickAnnotationTool, CGRect)], undo: CGRect)? {
+        guard let actionLayout = quickActionBarLayout(for: rectQuartz, on: display) else { return nil }
+        let tools = AreaQuickAnnotationTool.allCases
+        let item: CGFloat = 28
+        let spacing: CGFloat = 4
+        let width = item * CGFloat(tools.count + 1) + spacing * CGFloat(tools.count) + 12
+        let height: CGFloat = 36
+        var origin = CGPoint(x: actionLayout.barRectLocal.minX, y: actionLayout.barRectLocal.minY - height - 6)
+        if origin.y < 8 {
+            origin.y = actionLayout.barRectLocal.maxY + 6
+        }
+        let bar = CGRect(x: origin.x, y: origin.y, width: width, height: height)
+        var buttons: [(AreaQuickAnnotationTool, CGRect)] = []
+        var x = bar.minX + 6
+        for tool in tools {
+            buttons.append((tool, CGRect(x: x, y: bar.minY + 4, width: item, height: item)))
+            x += item + spacing
+        }
+        let undo = CGRect(x: x, y: bar.minY + 4, width: item, height: item)
+        return (bar, buttons, undo)
+    }
+
+    func markupBarLayoutForDrawing(
+        for rectQuartz: CGRect,
+        on display: DisplayInfo
+    ) -> (bar: CGRect, tools: [(AreaQuickAnnotationTool, CGRect)], undo: CGRect)? {
+        markupBarLayout(for: rectQuartz, on: display)
+    }
+
+    var markupDraftStartForDrawing: CGPoint? { markupDraftStartQuartz }
+    var markupDraftEndForDrawing: CGPoint? { markupDraftEndQuartz }
+    var markupTextOriginForDrawing: CGPoint? { markupTextOriginQuartz }
+    var markupTextForDrawing: String { markupText }
+
+    private func hitTestMarkupTool(at pointQuartz: CGPoint, for rectQuartz: CGRect) -> AreaQuickAnnotationTool? {
+        guard let layer = layers.first(where: { $0.display.frame.contains(pointQuartz) }),
+              let layout = markupBarLayout(for: rectQuartz, on: layer.display) else { return nil }
+        let local = CGPoint(x: pointQuartz.x - layer.display.frame.minX, y: pointQuartz.y - layer.display.frame.minY)
+        return layout.tools.first { $0.1.contains(local) }?.0
+    }
+
+    private func hitTestMarkupUndo(at pointQuartz: CGPoint, for rectQuartz: CGRect) -> Bool {
+        guard let layer = layers.first(where: { $0.display.frame.contains(pointQuartz) }),
+              let layout = markupBarLayout(for: rectQuartz, on: layer.display) else { return false }
+        let local = CGPoint(x: pointQuartz.x - layer.display.frame.minX, y: pointQuartz.y - layer.display.frame.minY)
+        return layout.undo.contains(local)
+    }
+
+    private static func boundingRect(of points: [CGPoint]) -> CGRect {
+        guard let first = points.first else { return .zero }
+        var minX = first.x
+        var maxX = first.x
+        var minY = first.y
+        var maxY = first.y
+        for point in points.dropFirst() {
+            minX = min(minX, point.x)
+            maxX = max(maxX, point.x)
+            minY = min(minY, point.y)
+            maxY = max(maxY, point.y)
+        }
+        return CGRect(x: minX, y: minY, width: max(2, maxX - minX), height: max(2, maxY - minY))
+    }
+
+    private func clampRectToDisplays(_ rect: CGRect) -> CGRect {
+        guard !layers.isEmpty else { return rect }
+        var union = layers[0].display.frame
+        for layer in layers.dropFirst() {
+            union = union.union(layer.display.frame)
+        }
+        var r = rect.standardized
+        r.size.width = min(max(2.0, r.size.width), max(2.0, union.width))
+        r.size.height = min(max(2.0, r.size.height), max(2.0, union.height))
+        r.origin.x = min(max(union.minX, r.origin.x), union.maxX - r.size.width)
+        r.origin.y = min(max(union.minY, r.origin.y), union.maxY - r.size.height)
+        return r
     }
 
     private func refreshHoveredUIElement(at quartzPoint: CGPoint) {
@@ -747,7 +1441,7 @@ internal final class AreaCaptureOverlayCoordinator {
             activeLayer.window.makeFirstResponder(activeLayer.view)
         }
         if isWindowPickerMode {
-            hoveredWindow = hitTestWindow(at: cursorQuartz)
+            updateHoveredWindow(at: cursorQuartz)
         }
         refreshAllViews()
     }
@@ -758,8 +1452,33 @@ internal final class AreaCaptureOverlayCoordinator {
         applyMouseMovement(rawQuartz: rawQuartz, modifierFlags: modifierFlags)
     }
 
-    private func hitTestWindow(at quartzPoint: CGPoint) -> WindowInfo? {
-        WindowCandidateFilter.hitTest(at: quartzPoint, in: availableWindows)
+    private func updateHoveredWindow(at quartzPoint: CGPoint) {
+        let stack = WindowCandidateFilter.windowsContaining(quartzPoint, in: availableWindows)
+        let signature = stack.map(\.windowID)
+        if signature != lastWindowStackSignature {
+            lastWindowStackSignature = signature
+            windowOverlapCycleIndex = 0
+        }
+        hoveredWindow = stack.isEmpty ? nil : stack[windowOverlapCycleIndex % stack.count]
+    }
+
+    /// Cycles selection among overlapping windows under the current cursor (`Tab` / `Shift+Tab`).
+    func cycleOverlappingWindows(reverse: Bool = false) {
+        let stack = WindowCandidateFilter.windowsContaining(cursorQuartz, in: availableWindows)
+        lastWindowStackSignature = stack.map(\.windowID)
+        guard stack.count > 1 else {
+            windowOverlapCycleIndex = 0
+            hoveredWindow = stack.first
+            refreshAllViews()
+            return
+        }
+        if reverse {
+            windowOverlapCycleIndex = (windowOverlapCycleIndex - 1 + stack.count) % stack.count
+        } else {
+            windowOverlapCycleIndex = (windowOverlapCycleIndex + 1) % stack.count
+        }
+        hoveredWindow = stack[windowOverlapCycleIndex]
+        refreshAllViews()
     }
 }
 
@@ -950,8 +1669,21 @@ internal final class AreaCaptureOverlayView: NSView {
                 context.setStrokeColor(NSColor.white.withAlphaComponent(0.95).cgColor)
                 context.setLineWidth(1.0)
                 context.stroke(clippedSel.insetBy(dx: 0.5, dy: 0.5))
+
+                if coord.isAdjustingSelection && zoomTransform == nil {
+                    drawAdjustHandles(for: localSel, coord: coord, in: context)
+                }
             }
             context.restoreGState()
+
+            if coord.isAdjustingSelection && coord.showQuickActionBar && zoomTransform == nil {
+                drawQuickActionBar(for: globalSel, coord: coord, in: context)
+                drawMarkupBar(for: globalSel, coord: coord, in: context)
+                drawOverlayStrokes(in: globalSel, coord: coord, context: context)
+            }
+            if coord.selectionShape == .freehandLasso, coord.lassoQuartzPoints.count >= 2, zoomTransform == nil {
+                drawLasso(coord.lassoQuartzPoints, in: context)
+            }
 
             // Floating dimension readout badge
             if cursorOnThisDisplay {
@@ -1155,10 +1887,9 @@ internal final class AreaCaptureOverlayView: NSView {
         context.fill(bounds)
 
         if let element = coord.hoveredUIElement {
-            let primaryH = NSScreen.screens.first?.frame.height ?? display.frame.height
             let elementQuartz = CaptureCoordinateConverter.appKitToQuartz(
                 rect: element.screenFrame,
-                primaryDisplayHeight: primaryH
+                primaryDisplayHeight: coord.primaryDisplayHeight
             )
             let localRect = CGRect(
                 x: elementQuartz.minX - display.frame.minX,
@@ -1209,7 +1940,10 @@ internal final class AreaCaptureOverlayView: NSView {
 
                 let titlePart = hovered.title.isEmpty ? hovered.ownerName : "\(hovered.ownerName) — \(hovered.title)"
                 let dims = "\(Int(hovered.frame.width.rounded())) × \(Int(hovered.frame.height.rounded()))"
-                let label = "\(titlePart)  (\(dims))"
+                let overlapSuffix = coord.currentWindowOverlapCount > 1
+                    ? "  [\(coord.currentWindowOverlapDisplayIndex)/\(coord.currentWindowOverlapCount) · Tab]"
+                    : ""
+                let label = "\(titlePart)  (\(dims))\(overlapSuffix)"
                 _ = OverlayDrawingHelpers.drawPillBadge(
                     text: label,
                     at: CGPoint(x: localRect.minX + 12, y: localRect.minY + 12),
@@ -1222,11 +1956,22 @@ internal final class AreaCaptureOverlayView: NSView {
         context.restoreGState()
 
         if cursorOnThisDisplay {
-            let hint = L10n.tr("capture_hud.area.window_hint")
+            let baseHint = L10n.tr("capture_hud.area.window_hint")
+            let extra: String
+            if !coord.isAccessibilityTrusted {
+                extra = "  ·  \(L10n.tr("capture_hud.area.window_hint_no_accessibility"))"
+            } else if coord.isWholeWindowLocked {
+                extra = "  ·  \(L10n.tr("capture_hud.area.window_hint_whole_locked"))"
+            } else {
+                extra = "  ·  \(L10n.tr("capture_hud.area.window_hint_element_switch"))"
+            }
+            let hint = baseHint + extra
             let pillWidth = OverlayDrawingHelpers.measurePillBadgeSize(text: hint, fontSize: 11.5).width
+            let cursorLocalY = coord.cursorQuartz.y - display.frame.minY
+            let hintY = (cursorLocalY > bounds.height - 84) ? 18 : (bounds.height - 46)
             _ = OverlayDrawingHelpers.drawPillBadge(
                 text: hint,
-                at: CGPoint(x: max(16, (bounds.width - pillWidth) / 2), y: bounds.height - 46),
+                at: CGPoint(x: max(16, (bounds.width - pillWidth) / 2), y: hintY),
                 in: context,
                 fontSize: 11.5,
                 clampBounds: bounds
@@ -1234,17 +1979,220 @@ internal final class AreaCaptureOverlayView: NSView {
         }
     }
 
+    private func drawAdjustHandles(
+        for localSel: CGRect,
+        coord: AreaCaptureOverlayCoordinator,
+        in context: CGContext
+    ) {
+        let handleSize: CGFloat = 8.0
+        let half = handleSize / 2.0
+        let centers: [(AreaCaptureOverlayCoordinator.SelectionAdjustHandle, CGPoint)] = [
+            (.topLeft, CGPoint(x: localSel.minX, y: localSel.minY)),
+            (.top, CGPoint(x: localSel.midX, y: localSel.minY)),
+            (.topRight, CGPoint(x: localSel.maxX, y: localSel.minY)),
+            (.right, CGPoint(x: localSel.maxX, y: localSel.midY)),
+            (.bottomRight, CGPoint(x: localSel.maxX, y: localSel.maxY)),
+            (.bottom, CGPoint(x: localSel.midX, y: localSel.maxY)),
+            (.bottomLeft, CGPoint(x: localSel.minX, y: localSel.maxY)),
+            (.left, CGPoint(x: localSel.minX, y: localSel.midY))
+        ]
+        for (handle, pt) in centers {
+            let r = CGRect(x: pt.x - half, y: pt.y - half, width: handleSize, height: handleSize)
+            let path = CGPath(roundedRect: r, cornerWidth: 2.0, cornerHeight: 2.0, transform: nil)
+            let isHovered = (coord.hoveredAdjustHandle == handle)
+            context.setFillColor((isHovered ? NSColor.systemBlue : NSColor.white).cgColor)
+            context.addPath(path)
+            context.fillPath()
+            context.setStrokeColor(NSColor.black.withAlphaComponent(0.75).cgColor)
+            context.setLineWidth(1.0)
+            context.addPath(path)
+            context.strokePath()
+        }
+    }
+
+    private func drawQuickActionBar(
+        for globalSel: CGRect,
+        coord: AreaCaptureOverlayCoordinator,
+        in context: CGContext
+    ) {
+        guard let layout = coord.quickActionBarLayout(for: globalSel, on: display) else { return }
+        context.saveGState()
+        let barPath = CGPath(roundedRect: layout.barRectLocal, cornerWidth: 10, cornerHeight: 10, transform: nil)
+        context.setFillColor(NSColor(calibratedWhite: 0.1, alpha: 0.92).cgColor)
+        context.addPath(barPath)
+        context.fillPath()
+        context.setStrokeColor(NSColor.white.withAlphaComponent(0.22).cgColor)
+        context.setLineWidth(1.0)
+        context.addPath(barPath)
+        context.strokePath()
+
+        let font = NSFont.systemFont(ofSize: 11.5, weight: .medium)
+        for item in layout.items {
+            let isHovered = (coord.hoveredQuickAction == item.action)
+            let itemPath = CGPath(roundedRect: item.rectLocal, cornerWidth: 6, cornerHeight: 6, transform: nil)
+            if item.action == .edit {
+                context.setFillColor(
+                    (isHovered ? NSColor.systemBlue : NSColor.systemBlue.withAlphaComponent(0.82)).cgColor
+                )
+                context.addPath(itemPath)
+                context.fillPath()
+            } else if isHovered {
+                let bg = item.action == .cancel
+                    ? NSColor.systemRed.withAlphaComponent(0.78)
+                    : NSColor.white.withAlphaComponent(0.22)
+                context.setFillColor(bg.cgColor)
+                context.addPath(itemPath)
+                context.fillPath()
+            }
+
+            let attrs: [NSAttributedString.Key: Any] = [
+                .font: font,
+                .foregroundColor: NSColor.white
+            ]
+            let str = item.title as NSString
+            let textSize = str.size(withAttributes: attrs)
+            let textPoint = CGPoint(
+                x: item.rectLocal.midX - textSize.width / 2,
+                y: item.rectLocal.midY - textSize.height / 2
+            )
+            NSGraphicsContext.saveGraphicsState()
+            let nsCtx = NSGraphicsContext(cgContext: context, flipped: true)
+            NSGraphicsContext.current = nsCtx
+            str.draw(at: textPoint, withAttributes: attrs)
+            NSGraphicsContext.restoreGraphicsState()
+        }
+        context.restoreGState()
+    }
+
+    private func drawMarkupBar(
+        for globalSel: CGRect,
+        coord: AreaCaptureOverlayCoordinator,
+        in context: CGContext
+    ) {
+        guard let layout = coord.markupBarLayoutForDrawing(for: globalSel, on: display) else { return }
+        context.saveGState()
+        let barPath = CGPath(roundedRect: layout.bar, cornerWidth: 10, cornerHeight: 10, transform: nil)
+        context.setFillColor(NSColor(calibratedWhite: 0.12, alpha: 0.94).cgColor)
+        context.addPath(barPath)
+        context.fillPath()
+        let symbols: [AreaQuickAnnotationTool: String] = [
+            .rectangle: "□",
+            .arrow: "↗",
+            .mosaic: "▦",
+            .text: "T"
+        ]
+        let font = NSFont.systemFont(ofSize: 13, weight: .semibold)
+        for (tool, rect) in layout.tools {
+            if coord.activeMarkupTool == tool {
+                context.setFillColor(NSColor.systemBlue.withAlphaComponent(0.9).cgColor)
+                context.addPath(CGPath(roundedRect: rect, cornerWidth: 6, cornerHeight: 6, transform: nil))
+                context.fillPath()
+            }
+            let title = symbols[tool] ?? ""
+            drawCentered(title, in: rect, font: font, context: context)
+        }
+        drawCentered("↩", in: layout.undo, font: font, context: context)
+        context.restoreGState()
+    }
+
+    private func drawOverlayStrokes(
+        in globalSel: CGRect,
+        coord: AreaCaptureOverlayCoordinator,
+        context: CGContext
+    ) {
+        var strokes = coord.overlayStrokes
+        if let tool = coord.activeMarkupTool, let start = coord.markupDraftStartForDrawing, let end = coord.markupDraftEndForDrawing {
+            strokes.append(AreaOverlayAnnotationStroke(
+                tool: tool,
+                start: CGPoint(x: start.x - globalSel.minX, y: start.y - globalSel.minY),
+                end: CGPoint(x: end.x - globalSel.minX, y: end.y - globalSel.minY)
+            ))
+        }
+        if let origin = coord.markupTextOriginForDrawing, !coord.markupTextForDrawing.isEmpty {
+            strokes.append(AreaOverlayAnnotationStroke(
+                tool: .text,
+                start: CGPoint(x: origin.x - globalSel.minX, y: origin.y - globalSel.minY),
+                end: CGPoint(x: origin.x - globalSel.minX, y: origin.y - globalSel.minY),
+                text: coord.markupTextForDrawing
+            ))
+        }
+        guard !strokes.isEmpty else { return }
+        context.saveGState()
+        context.translateBy(x: globalSel.minX - display.frame.minX, y: globalSel.minY - display.frame.minY)
+        for stroke in strokes {
+            context.setStrokeColor(NSColor.systemRed.cgColor)
+            context.setFillColor(NSColor.systemRed.cgColor)
+            context.setLineWidth(2.5)
+            switch stroke.tool {
+            case .rectangle, .mosaic:
+                let rect = CGRect(
+                    x: min(stroke.start.x, stroke.end.x),
+                    y: min(stroke.start.y, stroke.end.y),
+                    width: abs(stroke.end.x - stroke.start.x),
+                    height: abs(stroke.end.y - stroke.start.y)
+                )
+                if stroke.tool == .mosaic {
+                    context.setFillColor(NSColor.systemRed.withAlphaComponent(0.25).cgColor)
+                    context.fill(rect)
+                }
+                context.stroke(rect)
+            case .arrow:
+                context.beginPath()
+                context.move(to: stroke.start)
+                context.addLine(to: stroke.end)
+                context.strokePath()
+            case .text:
+                let label = stroke.text ?? ""
+                drawCentered(label, in: CGRect(x: stroke.start.x, y: stroke.start.y - 10, width: 160, height: 22), font: NSFont.systemFont(ofSize: 14, weight: .bold), context: context, alignLeft: true)
+            }
+        }
+        context.restoreGState()
+    }
+
+    private func drawLasso(_ points: [CGPoint], in context: CGContext) {
+        guard let first = points.first else { return }
+        context.saveGState()
+        context.beginPath()
+        context.move(to: CGPoint(x: first.x - display.frame.minX, y: first.y - display.frame.minY))
+        for point in points.dropFirst() {
+            context.addLine(to: CGPoint(x: point.x - display.frame.minX, y: point.y - display.frame.minY))
+        }
+        context.setStrokeColor(NSColor.systemYellow.cgColor)
+        context.setLineWidth(2)
+        context.strokePath()
+        context.restoreGState()
+    }
+
+    private func drawCentered(_ text: String, in rect: CGRect, font: NSFont, context: CGContext, alignLeft: Bool = false) {
+        let attrs: [NSAttributedString.Key: Any] = [
+            .font: font,
+            .foregroundColor: NSColor.white
+        ]
+        let size = (text as NSString).size(withAttributes: attrs)
+        let point = alignLeft
+            ? CGPoint(x: rect.minX, y: rect.midY - size.height / 2)
+            : CGPoint(x: rect.midX - size.width / 2, y: rect.midY - size.height / 2)
+        NSGraphicsContext.saveGraphicsState()
+        NSGraphicsContext.current = NSGraphicsContext(cgContext: context, flipped: true)
+        (text as NSString).draw(at: point, withAttributes: attrs)
+        NSGraphicsContext.restoreGraphicsState()
+    }
+
     private func drawShortcutHintBar(coord: AreaCaptureOverlayCoordinator, in context: CGContext) {
         let hint: String
-        if coord.activeMode == .advanced {
+        if coord.isAdjustingSelection {
+            hint = L10n.tr("capture_hud.area.adjust_hint")
+        } else if coord.activeMode == .advanced {
             hint = L10n.tr("capture_hud.area.advanced_hint", coord.unit.shortLabel)
         } else {
             hint = L10n.tr("capture_hud.area.legacy_hint", coord.unit.shortLabel)
         }
         let pillWidth = OverlayDrawingHelpers.measurePillBadgeSize(text: hint, fontSize: 11).width
+        let cursorLocalY = coord.cursorQuartz.y - display.frame.minY
+        let hintY = (cursorLocalY > bounds.height - 84) ? 18 : (bounds.height - 44)
         let origin = CGPoint(
             x: max(12, (bounds.width - pillWidth) / 2),
-            y: bounds.height - 44
+            y: hintY
         )
         _ = OverlayDrawingHelpers.drawPillBadge(
             text: hint,

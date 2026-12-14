@@ -271,7 +271,9 @@ internal final class MockScreenCaptureBackend: ScreenCaptureBackend {
     var wallpaperImages: [CGDirectDisplayID: CGImage] = [:]
 
     /// Optional scripted sequence of images returned by `captureScreenRect` (used to drive scrolling capture tests).
-    var scriptedRectCaptures: [(image: CGImage, scaleFactor: CGFloat, displayID: CGDirectDisplayID?)] = []
+    var scriptedRectCaptures: [(image: CGImage, scaleFactor: CGFloat, displayID: CGDirectDisplayID?)] = [] {
+        didSet { scriptedIndex = 0 }
+    }
     private var scriptedIndex: Int = 0
 
     /// Recorded scroll wheel calls `(point, deltaPixelsY)`.
@@ -416,6 +418,11 @@ internal final class MockScreenCaptureBackend: ScreenCaptureBackend {
     @discardableResult
     func postScrollWheelEvent(at quartzPoint: CGPoint, deltaPixelsY: Int32) -> Bool {
         recordedScrollEvents.append((quartzPoint, deltaPixelsY))
+        return permissions.accessibilityGranted
+    }
+
+    func postScrollWheelEvent(at quartzPoint: CGPoint, deltaPixelsX: Int32, deltaPixelsY: Int32) -> Bool {
+        recordedScrollEvents.append((quartzPoint, deltaPixelsY == 0 ? deltaPixelsX : deltaPixelsY))
         return permissions.accessibilityGranted
     }
 }

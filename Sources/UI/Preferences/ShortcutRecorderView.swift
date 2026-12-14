@@ -12,6 +12,8 @@ final class ShortcutCaptureNSView: NSView {
         didSet {
             if isRecording {
                 window?.makeFirstResponder(self)
+            } else {
+                onModifiersChanged?([])
             }
             needsDisplay = true
         }
@@ -19,15 +21,26 @@ final class ShortcutCaptureNSView: NSView {
     var onRecordKeyCombo: (@MainActor (KeyCombo) -> Void)?
     var onClearShortcut: (@MainActor () -> Void)?
     var onStopRecording: (@MainActor () -> Void)?
+    var onModifiersChanged: (@MainActor (KeyModifiers) -> Void)?
 
     override var acceptsFirstResponder: Bool { true }
 
     override func resignFirstResponder() -> Bool {
         if isRecording {
             isRecording = false
+            onModifiersChanged?([])
             onStopRecording?()
         }
         return super.resignFirstResponder()
+    }
+
+    override func flagsChanged(with event: NSEvent) {
+        guard isRecording else {
+            super.flagsChanged(with: event)
+            return
+        }
+        let mods = ShortcutFormatting.keyModifiers(from: event.modifierFlags)
+        onModifiersChanged?(mods)
     }
 
     override func keyDown(with event: NSEvent) {
@@ -42,6 +55,7 @@ final class ShortcutCaptureNSView: NSView {
         // Escape without modifiers cancels recording
         if code == kVK_Escape && mods.isEmpty {
             isRecording = false
+            onModifiersChanged?([])
             onStopRecording?()
             return
         }
@@ -49,6 +63,7 @@ final class ShortcutCaptureNSView: NSView {
         // Backspace / Delete without modifiers clears the assigned shortcut
         if (code == kVK_Delete || code == kVK_ForwardDelete) && mods.isEmpty {
             isRecording = false
+            onModifiersChanged?([])
             onClearShortcut?()
             onStopRecording?()
             return
@@ -56,6 +71,7 @@ final class ShortcutCaptureNSView: NSView {
 
         if let combo = ShortcutFormatting.keyCombo(from: event) {
             isRecording = false
+            onModifiersChanged?([])
             onRecordKeyCombo?(combo)
             onStopRecording?()
         } else {
@@ -74,11 +90,13 @@ private struct ShortcutCaptureBridge: NSViewRepresentable {
     @Binding var isRecording: Bool
     let onRecord: @MainActor (KeyCombo) -> Void
     let onClear: @MainActor () -> Void
+    let onModifiersChanged: @MainActor (KeyModifiers) -> Void
 
     func makeNSView(context: Context) -> ShortcutCaptureNSView {
         let view = ShortcutCaptureNSView(frame: .zero)
         view.onRecordKeyCombo = onRecord
         view.onClearShortcut = onClear
+        view.onModifiersChanged = onModifiersChanged
         view.onStopRecording = {
             isRecording = false
         }
@@ -88,6 +106,7 @@ private struct ShortcutCaptureBridge: NSViewRepresentable {
     func updateNSView(_ nsView: ShortcutCaptureNSView, context: Context) {
         nsView.onRecordKeyCombo = onRecord
         nsView.onClearShortcut = onClear
+        nsView.onModifiersChanged = onModifiersChanged
         nsView.onStopRecording = {
             isRecording = false
         }
@@ -104,10 +123,23 @@ struct ShortcutRecorderPill: View {
     let conflictDescription: String?
     var hasConflict: Bool = false
     var isRegistered: Bool = false
+    var isRecordingExternal: Binding<Bool>? = nil
     let onSetCombo: (KeyCombo?) -> Void
 
-    @State private var isRecording: Bool = false
+    @State private var localIsRecording: Bool = false
+    @State private var liveModifiers: KeyModifiers = []
     @ObservedObject private var localization = LocalizationManager.shared
+
+    private var isRecording: Bool {
+        isRecordingExternal?.wrappedValue ?? localIsRecording
+    }
+
+    private var activeRecordingBinding: Binding<Bool> {
+        if let external = isRecordingExternal {
+            return external
+        }
+        return $localIsRecording
+    }
 
     private var effectiveHasConflict: Bool {
         hasConflict || conflictDescription != nil || pendingCombo != nil
@@ -116,10 +148,20 @@ struct ShortcutRecorderPill: View {
     var body: some View {
         HStack(spacing: 5) {
             if effectiveHasConflict {
-                Image(systemName: "exclamationmark.triangle.fill")
-                    .font(.system(size: 11))
-                    .foregroundStyle(.orange)
-                    .help(conflictDescription ?? L10n.tr("preferences.hotkeys.recorder.conflict_help"))
+                HStack(spacing: 3) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(.orange)
+                    if let conflictDescription, !conflictDescription.isEmpty {
+                        Text(conflictDescription)
+                            .font(.system(size: 10, weight: .medium))
+                            .foregroundStyle(.orange)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                            .frame(maxWidth: 130, alignment: .trailing)
+                    }
+                }
+                .help(conflictDescription ?? L10n.tr("preferences.hotkeys.recorder.conflict_help"))
             } else if combo != nil && isRegistered {
                 Image(systemName: "checkmark.circle.fill")
                     .font(.system(size: 10.5))
@@ -129,25 +171,37 @@ struct ShortcutRecorderPill: View {
 
             ZStack {
                 ShortcutCaptureBridge(
-                    isRecording: $isRecording,
+                    isRecording: activeRecordingBinding,
                     onRecord: { recorded in
+                        liveModifiers = []
                         onSetCombo(recorded)
                     },
                     onClear: {
+                        liveModifiers = []
                         onSetCombo(nil)
+                    },
+                    onModifiersChanged: { mods in
+                        liveModifiers = mods
                     }
                 )
                 .frame(width: 1, height: 1)
                 .opacity(0.01)
 
                 Button {
-                    isRecording.toggle()
+                    liveModifiers = []
+                    activeRecordingBinding.wrappedValue.toggle()
                 } label: {
                     HStack(spacing: 4) {
                         if isRecording {
-                            Text(L10n.tr("preferences.hotkeys.recorder.press_keys"))
-                                .font(.system(size: 11, weight: .medium))
-                                .foregroundStyle(Color.accentColor)
+                            if !liveModifiers.isEmpty {
+                                Text("\(liveModifiers.symbolString)…")
+                                    .font(.system(size: 11.5, weight: .semibold, design: .monospaced))
+                                    .foregroundStyle(Color.accentColor)
+                            } else {
+                                Text(L10n.tr("preferences.hotkeys.recorder.press_keys"))
+                                    .font(.system(size: 11, weight: .medium))
+                                    .foregroundStyle(Color.accentColor)
+                            }
                         } else if let pendingCombo {
                             Text(pendingCombo.displayString)
                                 .font(.system(size: 11.5, weight: .semibold, design: .monospaced))
@@ -179,7 +233,8 @@ struct ShortcutRecorderPill: View {
 
             if combo != nil {
                 Button {
-                    isRecording = false
+                    liveModifiers = []
+                    activeRecordingBinding.wrappedValue = false
                     onSetCombo(nil)
                 } label: {
                     Image(systemName: "xmark.circle.fill")

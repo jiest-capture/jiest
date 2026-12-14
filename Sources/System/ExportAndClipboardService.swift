@@ -230,26 +230,103 @@ public final class ExportAndClipboardService: ExportAndClipboardServicing {
 
     // MARK: - Clipboard Copy
 
+    /// Pixel count threshold above which uncompressed TIFF is skipped on pasteboard writes
+    /// to prevent UI stalls and slow paste into IM/browser apps.
+    public nonisolated static let tiffSkipPixelThreshold: Int = 8_000_000
+
+    public struct ClipboardPayload: Sendable {
+        public let pngData: Data
+        public let tiffData: Data?
+    }
+
     public func copyImageToClipboard(
         _ image: CGImage,
         scaleFactor: CGFloat,
         preferences: AppPreferences
     ) throws {
+        try copyImageToClipboard(
+            image,
+            scaleFactor: scaleFactor,
+            preferences: preferences,
+            forceDownscaleTo1x: nil
+        )
+    }
+
+    public func copyImageToClipboard(
+        _ image: CGImage,
+        scaleFactor: CGFloat,
+        preferences: AppPreferences,
+        forceDownscaleTo1x: Bool?
+    ) throws {
+        let payload = try Self.prepareClipboardPayload(
+            image: image,
+            scaleFactor: scaleFactor,
+            preferences: preferences,
+            forceDownscaleTo1x: forceDownscaleTo1x,
+            imageEncoding: imageEncoding,
+            tiffSkipPixelThreshold: Self.tiffSkipPixelThreshold
+        )
+        try writeClipboardPayloadToPasteboard(payload)
+    }
+
+    /// Encodes PNG/TIFF off the main thread and writes the resulting payload to `NSPasteboard` on `@MainActor`.
+    public func copyImageToClipboardAsync(
+        _ image: CGImage,
+        scaleFactor: CGFloat,
+        preferences: AppPreferences,
+        forceDownscaleTo1x: Bool? = nil
+    ) async throws {
+        let encoder = imageEncoding
+        let threshold = Self.tiffSkipPixelThreshold
+        let payload = try await Task.detached(priority: .userInitiated) {
+            try Self.prepareClipboardPayload(
+                image: image,
+                scaleFactor: scaleFactor,
+                preferences: preferences,
+                forceDownscaleTo1x: forceDownscaleTo1x,
+                imageEncoding: encoder,
+                tiffSkipPixelThreshold: threshold
+            )
+        }.value
+        try writeClipboardPayloadToPasteboard(payload)
+    }
+
+    private func writeClipboardPayloadToPasteboard(_ payload: ClipboardPayload) throws {
+        pasteboard.clearContents()
+        let item = NSPasteboardItem()
+        item.setData(payload.pngData, forType: .png)
+        if let tiffData = payload.tiffData {
+            item.setData(tiffData, forType: .tiff)
+        }
+        guard pasteboard.writeObjects([item]) else {
+            throw JiestError.fileWriteFailed(L10n.tr("error.pasteboard_write_failed"))
+        }
+    }
+
+    public nonisolated static func prepareClipboardPayload(
+        image: CGImage,
+        scaleFactor: CGFloat,
+        preferences: AppPreferences,
+        forceDownscaleTo1x: Bool?,
+        imageEncoding: any ImageEncodingServicing,
+        tiffSkipPixelThreshold: Int = ExportAndClipboardService.tiffSkipPixelThreshold
+    ) throws -> ClipboardPayload {
         let safeScale = max(scaleFactor, 1.0)
-        let effectiveScale: CGFloat = preferences.downscaleRetinaTo1x ? 1.0 : safeScale
+        let shouldDownscale = forceDownscaleTo1x ?? preferences.downscaleRetinaTo1x
+        let effectiveScale: CGFloat = shouldDownscale ? 1.0 : safeScale
 
         var encoded = try imageEncoding.encode(
             image,
             format: .png,
             quality: preferences.lossyQuality,
             scaleFactor: safeScale,
-            downscaleTo1x: preferences.downscaleRetinaTo1x
+            downscaleTo1x: shouldDownscale
         )
 
         var effectiveImage = (try? imageEncoding.decodeImage(from: encoded.data)) ?? image
 
         // Defensive 1x downscale fallback in case an injected/stub encoder does not downscale.
-        if preferences.downscaleRetinaTo1x, safeScale > 1.0 {
+        if shouldDownscale, safeScale > 1.0 {
             let expectedWidth = max(1, Int((CGFloat(image.width) / safeScale).rounded()))
             let expectedHeight = max(1, Int((CGFloat(image.height) / safeScale).rounded()))
             if effectiveImage.width == image.width, expectedWidth < image.width {
@@ -268,17 +345,16 @@ public final class ExportAndClipboardService: ExportAndClipboardServicing {
            let pngWithDPI = Self.encodeImageWithDPI(effectiveImage, utType: .png, dpi: targetDPI) {
             encoded = (pngWithDPI, .png)
         }
-        let tiffData = Self.encodeTIFFWithDPI(effectiveImage, scaleFactor: effectiveScale, dpi: targetDPI)
 
-        pasteboard.clearContents()
-        let item = NSPasteboardItem()
-        item.setData(encoded.data, forType: .png)
-        if let tiffData {
-            item.setData(tiffData, forType: .tiff)
+        let pixelCount = effectiveImage.width * effectiveImage.height
+        let tiffData: Data?
+        if pixelCount <= tiffSkipPixelThreshold {
+            tiffData = Self.encodeTIFFWithDPI(effectiveImage, scaleFactor: effectiveScale, dpi: targetDPI)
+        } else {
+            tiffData = nil
         }
-        guard pasteboard.writeObjects([item]) else {
-            throw JiestError.fileWriteFailed(L10n.tr("error.pasteboard_write_failed"))
-        }
+
+        return ClipboardPayload(pngData: encoded.data, tiffData: tiffData)
     }
 
     public func copyTextToClipboard(_ text: String) {
@@ -291,13 +367,47 @@ public final class ExportAndClipboardService: ExportAndClipboardServicing {
         scaleFactor: CGFloat,
         preferences: AppPreferences
     ) throws {
+        try copyBase64ToClipboard(
+            image,
+            scaleFactor: scaleFactor,
+            preferences: preferences,
+            forceDownscaleTo1x: nil
+        )
+    }
+
+    public func copyBase64ToClipboard(
+        _ image: CGImage,
+        scaleFactor: CGFloat,
+        preferences: AppPreferences,
+        forceDownscaleTo1x: Bool?
+    ) throws {
         let dataURI = try imageEncoding.encodeBase64DataURI(
             image,
             format: preferences.saveFormat,
             quality: preferences.lossyQuality,
             scaleFactor: max(scaleFactor, 1.0),
-            downscaleTo1x: preferences.downscaleRetinaTo1x
+            downscaleTo1x: forceDownscaleTo1x ?? preferences.downscaleRetinaTo1x
         )
+        copyTextToClipboard(dataURI)
+    }
+
+    public func copyBase64ToClipboardAsync(
+        _ image: CGImage,
+        scaleFactor: CGFloat,
+        preferences: AppPreferences,
+        forceDownscaleTo1x: Bool? = nil
+    ) async throws {
+        let encoder = imageEncoding
+        let shouldDownscale = forceDownscaleTo1x ?? preferences.downscaleRetinaTo1x
+        let dataURI = try await Task.detached(priority: .userInitiated) {
+            try encoder.encodeBase64DataURI(
+                image,
+                format: preferences.saveFormat,
+                quality: preferences.lossyQuality,
+                scaleFactor: max(scaleFactor, 1.0),
+                downscaleTo1x: shouldDownscale
+            )
+        }.value
         copyTextToClipboard(dataURI)
     }
 
@@ -367,7 +477,24 @@ public final class ExportAndClipboardService: ExportAndClipboardServicing {
         preferences: AppPreferences,
         customURL: URL?
     ) throws -> URL {
+        try saveImage(
+            image,
+            metadata: metadata,
+            preferences: preferences,
+            customURL: customURL,
+            forceDownscaleTo1x: nil
+        )
+    }
+
+    public func saveImage(
+        _ image: CGImage,
+        metadata: CaptureMetadata,
+        preferences: AppPreferences,
+        customURL: URL?,
+        forceDownscaleTo1x: Bool?
+    ) throws -> URL {
         let safeScale = max(metadata.backingScaleFactor, 1.0)
+        let shouldDownscale = forceDownscaleTo1x ?? preferences.downscaleRetinaTo1x
         let requestedFormat: ImageExportFormat
         if let ext = customURL?.pathExtension, !ext.isEmpty,
            let explicitFormat = ImageExportFormat.fromFileExtension(ext) {
@@ -381,12 +508,12 @@ public final class ExportAndClipboardService: ExportAndClipboardServicing {
             format: requestedFormat,
             quality: preferences.lossyQuality,
             scaleFactor: safeScale,
-            downscaleTo1x: preferences.downscaleRetinaTo1x
+            downscaleTo1x: shouldDownscale
         )
 
         // Ensure accurate exported pixel size for %w / %h template tokens.
         var exportedPixelSize = CGSize(width: image.width, height: image.height)
-        if preferences.downscaleRetinaTo1x, safeScale > 1.0 {
+        if shouldDownscale, safeScale > 1.0 {
             let targetW = max(1, Int((CGFloat(image.width) / safeScale).rounded()))
             let targetH = max(1, Int((CGFloat(image.height) / safeScale).rounded()))
             exportedPixelSize = CGSize(width: targetW, height: targetH)
@@ -677,7 +804,7 @@ public final class ExportAndClipboardService: ExportAndClipboardServicing {
         return CGSize(width: image.width, height: image.height)
     }
 
-    private static func downscaleImage(_ image: CGImage, toWidth width: Int, height: Int) -> CGImage? {
+    private nonisolated static func downscaleImage(_ image: CGImage, toWidth width: Int, height: Int) -> CGImage? {
         let colorSpace = image.colorSpace ?? CGColorSpaceCreateDeviceRGB()
         guard let ctx = CGContext(
             data: nil,
@@ -695,7 +822,7 @@ public final class ExportAndClipboardService: ExportAndClipboardServicing {
         return ctx.makeImage()
     }
 
-    private static func encodeImageWithDPI(_ image: CGImage, utType: UTType, dpi: CGFloat) -> Data? {
+    private nonisolated static func encodeImageWithDPI(_ image: CGImage, utType: UTType, dpi: CGFloat) -> Data? {
         let data = NSMutableData()
         guard let dest = CGImageDestinationCreateWithData(data, utType.identifier as CFString, 1, nil) else {
             return nil
@@ -709,7 +836,7 @@ public final class ExportAndClipboardService: ExportAndClipboardServicing {
         return data as Data
     }
 
-    private static func encodeTIFFWithDPI(_ image: CGImage, scaleFactor: CGFloat, dpi: CGFloat) -> Data? {
+    private nonisolated static func encodeTIFFWithDPI(_ image: CGImage, scaleFactor: CGFloat, dpi: CGFloat) -> Data? {
         let data = NSMutableData()
         if let dest = CGImageDestinationCreateWithData(data, UTType.tiff.identifier as CFString, 1, nil) {
             let tiffDict: [CFString: Any] = [
@@ -753,14 +880,14 @@ public final class ExportAndClipboardService: ExportAndClipboardServicing {
         return extractDPIScaleFactor(from: source)
     }
 
-    private static func extractDPIScaleFactor(fromData data: Data) -> CGFloat? {
+    private nonisolated static func extractDPIScaleFactor(fromData data: Data) -> CGFloat? {
         guard let source = CGImageSourceCreateWithData(data as CFData, nil) else {
             return nil
         }
         return extractDPIScaleFactor(from: source)
     }
 
-    private static func extractDPIScaleFactor(from source: CGImageSource) -> CGFloat? {
+    private nonisolated static func extractDPIScaleFactor(from source: CGImageSource) -> CGFloat? {
         guard let props = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any] else {
             return nil
         }
@@ -777,5 +904,100 @@ public final class ExportAndClipboardService: ExportAndClipboardServicing {
             return max(1.0, CGFloat((xRes / 72.0).rounded()))
         }
         return nil
+    }
+}
+
+
+// MARK: - Async & 1x-Override Convenience Extensions
+
+public extension ExportAndClipboardServicing {
+    func copyImageToClipboard(
+        _ image: CGImage,
+        scaleFactor: CGFloat,
+        preferences: AppPreferences,
+        forceDownscaleTo1x: Bool?
+    ) throws {
+        if let concrete = self as? ExportAndClipboardService {
+            try concrete.copyImageToClipboard(
+                image,
+                scaleFactor: scaleFactor,
+                preferences: preferences,
+                forceDownscaleTo1x: forceDownscaleTo1x
+            )
+            return
+        }
+        var adjusted = preferences
+        if let forceDownscaleTo1x {
+            adjusted.downscaleRetinaTo1x = forceDownscaleTo1x
+        }
+        try copyImageToClipboard(image, scaleFactor: scaleFactor, preferences: adjusted)
+    }
+
+    func copyImageToClipboardAsync(
+        _ image: CGImage,
+        scaleFactor: CGFloat,
+        preferences: AppPreferences,
+        forceDownscaleTo1x: Bool? = nil
+    ) async throws {
+        if let concrete = self as? ExportAndClipboardService {
+            try await concrete.copyImageToClipboardAsync(
+                image,
+                scaleFactor: scaleFactor,
+                preferences: preferences,
+                forceDownscaleTo1x: forceDownscaleTo1x
+            )
+            return
+        }
+        try copyImageToClipboard(
+            image,
+            scaleFactor: scaleFactor,
+            preferences: preferences,
+            forceDownscaleTo1x: forceDownscaleTo1x
+        )
+    }
+
+    func copyBase64ToClipboard(
+        _ image: CGImage,
+        scaleFactor: CGFloat,
+        preferences: AppPreferences,
+        forceDownscaleTo1x: Bool?
+    ) throws {
+        if let concrete = self as? ExportAndClipboardService {
+            try concrete.copyBase64ToClipboard(
+                image,
+                scaleFactor: scaleFactor,
+                preferences: preferences,
+                forceDownscaleTo1x: forceDownscaleTo1x
+            )
+            return
+        }
+        var adjusted = preferences
+        if let forceDownscaleTo1x {
+            adjusted.downscaleRetinaTo1x = forceDownscaleTo1x
+        }
+        try copyBase64ToClipboard(image, scaleFactor: scaleFactor, preferences: adjusted)
+    }
+
+    func copyBase64ToClipboardAsync(
+        _ image: CGImage,
+        scaleFactor: CGFloat,
+        preferences: AppPreferences,
+        forceDownscaleTo1x: Bool? = nil
+    ) async throws {
+        if let concrete = self as? ExportAndClipboardService {
+            try await concrete.copyBase64ToClipboardAsync(
+                image,
+                scaleFactor: scaleFactor,
+                preferences: preferences,
+                forceDownscaleTo1x: forceDownscaleTo1x
+            )
+            return
+        }
+        try copyBase64ToClipboard(
+            image,
+            scaleFactor: scaleFactor,
+            preferences: preferences,
+            forceDownscaleTo1x: forceDownscaleTo1x
+        )
     }
 }

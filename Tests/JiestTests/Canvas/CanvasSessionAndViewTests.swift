@@ -1196,6 +1196,100 @@ final class CanvasSessionAndViewTests: XCTestCase {
         XCTAssertTrue(canvasView.transientZoomBadgeText?.contains("%") == true)
     }
 
+    func testInitialFitShrinksOversizedWindowCaptureWithoutOverflow() {
+        let session = makeSession(width: 3000, height: 2000, scale: 2.0)
+        let scrollView = canvasServices.sessionProvider.makeCanvasView(for: session) as! CanvasContainerScrollView
+        let canvasView = scrollView.canvasView
+
+        let viewportRect = NSRect(x: 0, y: 0, width: 800, height: 600)
+        let window = NSWindow(
+            contentRect: viewportRect,
+            styleMask: [.titled, .resizable],
+            backing: .buffered,
+            defer: false
+        )
+        scrollView.frame = viewportRect
+        window.contentView = scrollView
+
+        XCTAssertEqual(session.zoomLevel, 1.0, accuracy: 1e-4)
+
+        scrollView.scheduleInitialFitIfOversized()
+        scrollView.layoutSubtreeIfNeeded()
+
+        let expectedFitZoom = canvasView.computeFitZoomLevel(allowUpscaling: false)
+        XCTAssertLessThan(session.zoomLevel, 1.0)
+        XCTAssertEqual(session.zoomLevel, expectedFitZoom, accuracy: 1e-3)
+        XCTAssertLessThanOrEqual(canvasView.frame.width, scrollView.contentView.bounds.width + 0.01)
+        XCTAssertLessThanOrEqual(canvasView.frame.height, scrollView.contentView.bounds.height + 0.01)
+        XCTAssertNil(canvasView.transientZoomBadgeText)
+    }
+
+    func testInitialFitKeepsSmallCaptureAtActualSize() {
+        let session = makeSession(width: 400, height: 300, scale: 2.0)
+        let scrollView = canvasServices.sessionProvider.makeCanvasView(for: session) as! CanvasContainerScrollView
+
+        let viewportRect = NSRect(x: 0, y: 0, width: 800, height: 600)
+        let window = NSWindow(
+            contentRect: viewportRect,
+            styleMask: [.titled, .resizable],
+            backing: .buffered,
+            defer: false
+        )
+        scrollView.frame = viewportRect
+        window.contentView = scrollView
+
+        scrollView.scheduleInitialFitIfOversized()
+        scrollView.layoutSubtreeIfNeeded()
+
+        XCTAssertEqual(session.zoomLevel, 1.0, accuracy: 1e-4)
+    }
+
+    func testManualZoomCancelsPendingInitialFit() {
+        let session = makeSession(width: 3000, height: 2000, scale: 2.0)
+        let scrollView = canvasServices.sessionProvider.makeCanvasView(for: session) as! CanvasContainerScrollView
+
+        session.zoomLevel = 1.5
+
+        scrollView.scheduleInitialFitIfOversized()
+        let viewportRect = NSRect(x: 0, y: 0, width: 800, height: 600)
+        let window = NSWindow(
+            contentRect: viewportRect,
+            styleMask: [.titled, .resizable],
+            backing: .buffered,
+            defer: false
+        )
+        scrollView.frame = viewportRect
+        window.contentView = scrollView
+        scrollView.layoutSubtreeIfNeeded()
+
+        XCTAssertEqual(session.zoomLevel, 1.5, accuracy: 1e-4)
+    }
+
+    func testInitialFitHandlesDefaultBackdropOverflow() {
+        let session = makeSession(width: 1440, height: 1040, scale: 2.0)
+        session.updateBackdrop(BackdropConfig(isEnabled: true, padding: 20, shadow: 20, inset: 20))
+
+        let scrollView = canvasServices.sessionProvider.makeCanvasView(for: session) as! CanvasContainerScrollView
+        let canvasView = scrollView.canvasView
+
+        let viewportRect = NSRect(x: 0, y: 0, width: 800, height: 600)
+        let window = NSWindow(
+            contentRect: viewportRect,
+            styleMask: [.titled, .resizable],
+            backing: .buffered,
+            defer: false
+        )
+        scrollView.frame = viewportRect
+        window.contentView = scrollView
+
+        scrollView.scheduleInitialFitIfOversized()
+        scrollView.layoutSubtreeIfNeeded()
+
+        XCTAssertLessThan(session.zoomLevel, 1.0)
+        XCTAssertLessThanOrEqual(canvasView.frame.width, scrollView.contentView.bounds.width + 0.01)
+        XCTAssertLessThanOrEqual(canvasView.frame.height, scrollView.contentView.bounds.height + 0.01)
+    }
+
     // MARK: - Helpers
 
     private func assertAnnotationsApproximatelyEqual(_ lhs: [Annotation], _ rhs: [Annotation], accuracy: CGFloat = 1e-3) {
@@ -1261,6 +1355,117 @@ final class CanvasSessionAndViewTests: XCTestCase {
         XCTAssertEqual(a.origin.y, b.origin.y, accuracy: accuracy)
         XCTAssertEqual(a.width, b.width, accuracy: accuracy)
         XCTAssertEqual(a.height, b.height, accuracy: accuracy)
+    }
+
+    func testExpandCanvasAndUndoPreservesManualInsets() {
+        let session = makeSession(width: 200, height: 120, scale: 2.0)
+        XCTAssertEqual(session.document.extendedCanvas, .zero)
+        session.expandCanvas(top: 20, left: 30, bottom: 40, right: 50)
+        XCTAssertEqual(session.document.extendedCanvas.top, 20, accuracy: 0.5)
+        XCTAssertEqual(session.document.extendedCanvas.left, 30, accuracy: 0.5)
+        XCTAssertEqual(session.document.extendedCanvas.bottom, 40, accuracy: 0.5)
+        XCTAssertEqual(session.document.extendedCanvas.right, 50, accuracy: 0.5)
+        XCTAssertTrue(session.canUndo)
+        session.undo()
+        XCTAssertEqual(session.document.extendedCanvas, .zero)
+    }
+
+    func testCounterAlphabeticSequenceAndStartValue() {
+        let session = makeSession()
+        XCTAssertEqual(session.nextCounterLabel, "1")
+        session.setNextCounterValue(5)
+        XCTAssertEqual(session.nextCounterLabel, "5")
+        session.counterUseAlphabeticSequence = true
+        XCTAssertEqual(session.nextCounterLabel, "E")
+        session.setNextCounterValue(27)
+        XCTAssertEqual(session.nextCounterLabel, "AA")
+    }
+
+    func testTrimUniformBordersAppliesNonDestructiveCrop() {
+        let ctx = CanvasGeometry.makeRGBAContext(width: 200, height: 120)!
+        ctx.setFillColor(BSColor.white.cgColor)
+        ctx.fill(CGRect(x: 0, y: 0, width: 200, height: 120))
+        ctx.setFillColor(BSColor.black.cgColor)
+        ctx.fill(CGRect(x: 40, y: 30, width: 100, height: 60))
+        let borderedImage = ctx.makeImage()!
+        let doc = ScreenshotDocument(baseImage: borderedImage, scaleFactor: 1.0)
+        let session = canvasServices.sessionProvider.makeSession(
+            for: doc,
+            defaultStyle: AnnotationStyle(),
+            measurementUnit: .pixels,
+            snapToObjects: true,
+            tools: tools
+        ) as! CanvasSession
+        let trimmed = session.trimUniformBorders()
+        XCTAssertTrue(trimmed)
+        XCTAssertNotNil(session.document.cropRect)
+        XCTAssertLessThan(session.document.cropRect?.width ?? 200, 180)
+        session.undo()
+        XCTAssertNil(session.document.cropRect)
+    }
+
+    func testCommitInteractiveMutationSkipsNoOpSnapshot() {
+        let session = makeSession()
+        let rect = Annotation(
+            kind: .rectangle(rect: CGRect(x: 10, y: 10, width: 40, height: 30)),
+            style: AnnotationStyle()
+        )
+        session.addAnnotation(rect)
+        session.beginInteractiveMutation()
+        session.commitInteractiveMutation()
+        session.undo()
+        XCTAssertTrue(session.document.annotations.isEmpty)
+    }
+
+    func testNudgeCoalescesRapidUndoSteps() {
+        let session = makeSession()
+        let rect = Annotation(
+            kind: .rectangle(rect: CGRect(x: 20, y: 20, width: 40, height: 30)),
+            style: AnnotationStyle()
+        )
+        session.addAnnotation(rect)
+        session.selectedAnnotationID = rect.id
+        session.nudgeSelectionOrAnnotation(dx: 2, dy: 0)
+        session.nudgeSelectionOrAnnotation(dx: 2, dy: 0)
+        session.nudgeSelectionOrAnnotation(dx: 2, dy: 0)
+        session.undo()
+        if case .rectangle(let r) = session.document.annotations.first?.kind {
+            XCTAssertEqual(r.origin.x, 20, accuracy: 0.5)
+        } else {
+            XCTFail("Expected rectangle annotation")
+        }
+    }
+
+    func testMinimapPreservesAspectRatioAndStaysPinnedToTopRightOfViewport() throws {
+        let tallLayout = CanvasMinimapOverlayView.computeLayout(imagePixelSize: CGSize(width: 600, height: 2400))
+        XCTAssertEqual(tallLayout.imageRect.width / tallLayout.imageRect.height, 600.0 / 2400.0, accuracy: 0.001)
+        XCTAssertLessThanOrEqual(tallLayout.cardSize.width, BSTheme.minimapMaxWidth)
+        XCTAssertLessThanOrEqual(tallLayout.cardSize.height, BSTheme.minimapMaxHeight)
+
+        let wideLayout = CanvasMinimapOverlayView.computeLayout(imagePixelSize: CGSize(width: 3200, height: 2000))
+        XCTAssertEqual(wideLayout.imageRect.width / wideLayout.imageRect.height, 3200.0 / 2000.0, accuracy: 0.001)
+        XCTAssertLessThanOrEqual(wideLayout.cardSize.width, BSTheme.minimapMaxWidth)
+        XCTAssertLessThanOrEqual(wideLayout.cardSize.height, BSTheme.minimapMaxHeight)
+
+        let session = makeSession(width: 600, height: 2400, scale: 2.0)
+        let scrollView = try XCTUnwrap(canvasServices.sessionProvider.makeCanvasView(for: session) as? CanvasContainerScrollView)
+        scrollView.frame = CGRect(x: 0, y: 0, width: 1000, height: 600)
+        scrollView.layoutSubtreeIfNeeded()
+
+        let minimap = scrollView.minimapOverlayView
+        XCTAssertTrue(minimap.superview === scrollView, "Minimap must be pinned directly inside the scroll viewport, not the document canvas")
+        XCTAssertFalse(minimap.isHidden)
+
+        let inset = CanvasMinimapOverlayView.viewportInset
+        XCTAssertEqual(minimap.frame.maxX, scrollView.bounds.width - inset, accuracy: 1.0)
+        XCTAssertEqual(minimap.frame.minY, inset, accuracy: 1.0)
+        XCTAssertEqual(minimap.renderedImageRect.width / minimap.renderedImageRect.height, 600.0 / 2400.0, accuracy: 0.001)
+
+        let frameBeforeScroll = minimap.frame
+        scrollView.contentView.setBoundsOrigin(CGPoint(x: 0, y: 400))
+        scrollView.reflectScrolledClipView(scrollView.contentView)
+        scrollView.layoutSubtreeIfNeeded()
+        XCTAssertEqual(minimap.frame, frameBeforeScroll, "Minimap must stay fixed at top-right of viewport after scrolling")
     }
 }
 

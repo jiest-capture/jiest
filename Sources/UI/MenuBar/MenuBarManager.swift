@@ -83,6 +83,24 @@ final class MenuBarManager: NSObject, MenuBarManaging, NSMenuDelegate {
 
     func refreshMenu() {
         currentMenu = buildMenu()
+        updateRecordingStatusIcon()
+    }
+
+    private func updateRecordingStatusIcon() {
+        guard let button = statusItem?.button else { return }
+        if coordinator?.isScreenRecording == true {
+            let config = NSImage.SymbolConfiguration(pointSize: 14, weight: .semibold)
+                .applying(.init(paletteColors: [.systemRed]))
+            let img = NSImage(systemSymbolName: "record.circle.fill", accessibilityDescription: "Recording")?
+                .withSymbolConfiguration(config)
+            img?.isTemplate = false
+            button.image = img
+        } else {
+            button.image = Self.makeTemplateStatusIcon(
+                named: "camera.viewfinder",
+                description: L10n.tr("app.name")
+            )
+        }
     }
 
     func flashConfirmationIcon() {
@@ -92,21 +110,34 @@ final class MenuBarManager: NSObject, MenuBarManaging, NSMenuDelegate {
         confirmationFlashTask = Task { @MainActor [weak self] in
             try? await Task.sleep(for: .milliseconds(900))
             guard !Task.isCancelled else { return }
-            self?.statusItem?.button?.image = Self.makeTemplateStatusIcon(
-                named: "camera.viewfinder",
-                description: L10n.tr("app.name")
-            )
+            self?.updateRecordingStatusIcon()
         }
     }
 
     func showLibraryPopover() {
+        showLibraryPopover(initialQuery: nil)
+    }
+
+    func showLibraryPopover(initialQuery: String?) {
         let vm = ensureLibraryViewModel()
-        vm.reload()
+        let trimmedQuery = initialQuery?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let hasInitialQuery = trimmedQuery.map { !$0.isEmpty } ?? false
+
+        if let trimmedQuery, !trimmedQuery.isEmpty {
+            vm.applyInitialSearchQuery(trimmedQuery)
+        } else {
+            vm.reload()
+        }
 
         guard !UIRuntimeEnvironment.isUnitTestHost else { return }
 
         if let existing = popover, existing.isShown {
-            existing.performClose(nil)
+            if hasInitialQuery {
+                NSApp.activate(ignoringOtherApps: true)
+                existing.contentViewController?.view.window?.makeKeyAndOrderFront(nil)
+            } else {
+                existing.performClose(nil)
+            }
             return
         }
 
@@ -115,7 +146,6 @@ final class MenuBarManager: NSObject, MenuBarManaging, NSMenuDelegate {
             NSApp.activate(ignoringOtherApps: true)
             pop.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
         } else {
-            // If menu bar icon is hidden, bring editor to front so user isn't stranded
             coordinator?.bringEditorToFront()
         }
     }
@@ -128,6 +158,28 @@ final class MenuBarManager: NSObject, MenuBarManaging, NSMenuDelegate {
 
         let hotkeys = preferencesStore.preferences.hotkeys
         let defaultDelay = preferencesStore.preferences.defaultDelaySeconds
+
+        if coordinator?.isScreenRecording == true {
+            let stopRec = makeItem(
+                title: L10n.tr("menubar.stop_screen_recording"),
+                symbol: "stop.circle.fill",
+                action: #selector(stopRecording),
+                hotkey: hotkeys[.toggleRecording]
+            )
+            menu.addItem(stopRec)
+            menu.addItem(.separator())
+        }
+
+        let ghostCount = coordinator?.uiServices.pinnedWindows.activeClickThroughCount ?? 0
+        if ghostCount > 0 {
+            menu.addItem(makeItem(
+                title: L10n.tr("menubar.exit_all_click_through_count", ghostCount),
+                symbol: "hand.point.up.left.fill",
+                action: #selector(disableAllClickThrough),
+                hotkey: hotkeys[.disableAllClickThrough]
+            ))
+            menu.addItem(.separator())
+        }
 
         menu.addItem(makeItem(
             title: L10n.tr("menubar.capture_fullscreen"),
@@ -171,6 +223,47 @@ final class MenuBarManager: NSObject, MenuBarManaging, NSMenuDelegate {
             action: #selector(captureScrollingUp),
             hotkey: hotkeys[.captureScrollingUp]
         ))
+        menu.addItem(makeItem(
+            title: L10n.tr("menubar.horizontal_scrolling_capture"),
+            symbol: "arrow.right.doc",
+            action: #selector(captureScrollingRight),
+            hotkey: nil
+        ))
+
+        // Screen Recording submenu
+        let recordItem = makeItem(
+            title: L10n.tr("menubar.screen_recording"),
+            symbol: "record.circle",
+            action: #selector(recordAreaMP4),
+            hotkey: coordinator?.isScreenRecording == true ? nil : hotkeys[.toggleRecording]
+        )
+        let recordSubmenu = NSMenu(title: L10n.tr("menubar.screen_recording"))
+        recordSubmenu.addItem(makeItem(
+            title: L10n.tr("menubar.record_area_mp4"),
+            symbol: "rectangle.dashed.badge.record",
+            action: #selector(recordAreaMP4),
+            hotkey: nil
+        ))
+        recordSubmenu.addItem(makeItem(
+            title: L10n.tr("menubar.record_fullscreen_mp4"),
+            symbol: "display",
+            action: #selector(recordFullscreenMP4),
+            hotkey: nil
+        ))
+        recordSubmenu.addItem(makeItem(
+            title: L10n.tr("menubar.record_area_gif"),
+            symbol: "photo.on.rectangle",
+            action: #selector(recordAreaGIF),
+            hotkey: nil
+        ))
+        recordSubmenu.addItem(makeItem(
+            title: L10n.tr("menubar.record_window"),
+            symbol: "macwindow",
+            action: #selector(recordWindowMP4),
+            hotkey: nil
+        ))
+        recordItem.submenu = recordSubmenu
+        menu.addItem(recordItem)
 
         // Delayed Capture item with 3s / 5s / 10s presets submenu
         let delayedItem = makeItem(
@@ -274,7 +367,7 @@ final class MenuBarManager: NSObject, MenuBarManaging, NSMenuDelegate {
             title: L10n.tr("menubar.recent_library"),
             symbol: "photo.on.rectangle.angled",
             action: #selector(showLibrary),
-            hotkey: nil
+            hotkey: hotkeys[.openLibrary]
         ))
         menu.addItem(makeItem(
             title: L10n.tr("menubar.uploads"),
@@ -403,6 +496,14 @@ final class MenuBarManager: NSObject, MenuBarManaging, NSMenuDelegate {
     @objc private func captureAnyWindow() { coordinator?.triggerCapture(.anyWindow, overridePostActions: nil) }
     @objc private func captureScrollingDown() { coordinator?.triggerCapture(.scrollingDown, overridePostActions: nil) }
     @objc private func captureScrollingUp() { coordinator?.triggerCapture(.scrollingUp, overridePostActions: nil) }
+    @objc private func captureScrollingRight() { coordinator?.triggerCapture(.scrollingRight, overridePostActions: nil) }
+    @objc private func recordWindowMP4() { coordinator?.startWindowScreenRecording(format: .mp4) }
+
+    @objc private func recordAreaMP4() { coordinator?.startScreenRecording(format: .mp4, fullscreen: false) }
+    @objc private func recordFullscreenMP4() { coordinator?.startScreenRecording(format: .mp4, fullscreen: true) }
+    @objc private func recordAreaGIF() { coordinator?.startScreenRecording(format: .gif, fullscreen: false) }
+    @objc private func stopRecording() { coordinator?.stopScreenRecording() }
+    @objc private func disableAllClickThrough() { coordinator?.disableAllClickThrough() }
 
     @objc private func captureDelayedDefault() {
         let secs = preferencesStore.preferences.defaultDelaySeconds

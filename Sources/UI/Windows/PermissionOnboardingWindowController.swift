@@ -12,6 +12,7 @@ final class PermissionOnboardingViewModel: ObservableObject {
 
     private let preferencesStore: PreferencesStore
     private weak var coordinator: (any AppCoordinating)?
+    private var pollingTask: Task<Void, Never>?
 
     init(
         missingScreenRecording: Bool,
@@ -25,13 +26,41 @@ final class PermissionOnboardingViewModel: ObservableObject {
         self.coordinator = coordinator
     }
 
-    func refreshStatus() {
-        guard let capture = coordinator?.captureServices.screenCapture else { return }
-        Task { @MainActor [weak self] in
-            let status = await capture.checkPermissions()
-            self?.screenRecordingGranted = status.screenRecordingGranted
-            self?.accessibilityGranted = status.accessibilityGranted
+    var allGranted: Bool {
+        screenRecordingGranted && accessibilityGranted
+    }
+
+    func startPolling() {
+        stopPolling()
+        guard !UIRuntimeEnvironment.isUnitTestHost, !allGranted else { return }
+        pollingTask = Task { @MainActor [weak self] in
+            while let self, !Task.isCancelled {
+                try? await Task.sleep(for: .milliseconds(1500))
+                guard !Task.isCancelled else { return }
+                await self.refreshStatusAsync()
+                if self.allGranted {
+                    return
+                }
+            }
         }
+    }
+
+    func stopPolling() {
+        pollingTask?.cancel()
+        pollingTask = nil
+    }
+
+    func refreshStatus() {
+        Task { @MainActor [weak self] in
+            await self?.refreshStatusAsync()
+        }
+    }
+
+    private func refreshStatusAsync() async {
+        guard let capture = coordinator?.captureServices.screenCapture else { return }
+        let status = await capture.checkPermissions()
+        screenRecordingGranted = status.screenRecordingGranted
+        accessibilityGranted = status.accessibilityGranted
     }
 
     func requestScreenRecording() {
@@ -63,6 +92,18 @@ final class PermissionOnboardingViewModel: ObservableObject {
         NSWorkspace.shared.open(url)
     }
 
+    func relaunchApp() {
+        guard !UIRuntimeEnvironment.isUnitTestHost else { return }
+        let bundleURL = Bundle.main.bundleURL
+        let config = NSWorkspace.OpenConfiguration()
+        config.createsNewApplicationInstance = true
+        NSWorkspace.shared.openApplication(at: bundleURL, configuration: config) { _, _ in
+            Task { @MainActor in
+                NSApp.terminate(nil)
+            }
+        }
+    }
+
     func enableManualScrollingFallback() {
         preferencesStore.update { $0.manualScrollingMode = true }
     }
@@ -71,8 +112,8 @@ final class PermissionOnboardingViewModel: ObservableObject {
 // MARK: - Permission Onboarding Window Controller
 
 @MainActor
-final class PermissionOnboardingWindowController: NSWindowController {
-    static let defaultContentSize = NSSize(width: 480, height: 420)
+final class PermissionOnboardingWindowController: NSWindowController, NSWindowDelegate {
+    static let defaultContentSize = NSSize(width: 480, height: 436)
 
     let viewModel: PermissionOnboardingViewModel
     private var languageCancellable: AnyCancellable?
@@ -102,6 +143,8 @@ final class PermissionOnboardingWindowController: NSWindowController {
         window.isReleasedWhenClosed = false
 
         super.init(window: window)
+        window.delegate = self
+
         let hosting = NSHostingController(
             rootView: PermissionOnboardingView(viewModel: vm) { [weak self] in
                 self?.close()
@@ -137,9 +180,15 @@ final class PermissionOnboardingWindowController: NSWindowController {
 
     func present() {
         updateLocalizedWindowTitle()
+        viewModel.refreshStatus()
+        viewModel.startPolling()
         guard !UIRuntimeEnvironment.isUnitTestHost else { return }
         NSApp.activate(ignoringOtherApps: true)
         window?.makeKeyAndOrderFront(nil)
+    }
+
+    func windowWillClose(_ notification: Notification) {
+        viewModel.stopPolling()
     }
 }
 
@@ -170,16 +219,20 @@ private struct PermissionOnboardingView: View {
                 title: L10n.tr("permissions.screen_recording.title"),
                 description: L10n.tr("permissions.screen_recording.description"),
                 isGranted: viewModel.screenRecordingGranted,
+                showRelaunch: true,
                 onRequest: { viewModel.requestScreenRecording() },
-                onOpenSettings: { viewModel.openScreenRecordingSettings() }
+                onOpenSettings: { viewModel.openScreenRecordingSettings() },
+                onRelaunch: { viewModel.relaunchApp() }
             )
 
             permissionCard(
                 title: L10n.tr("permissions.accessibility.title"),
                 description: L10n.tr("permissions.accessibility.description"),
                 isGranted: viewModel.accessibilityGranted,
+                showRelaunch: false,
                 onRequest: { viewModel.requestAccessibility() },
-                onOpenSettings: { viewModel.openAccessibilitySettings() }
+                onOpenSettings: { viewModel.openAccessibilitySettings() },
+                onRelaunch: nil
             )
 
             if !viewModel.accessibilityGranted {
@@ -224,8 +277,10 @@ private struct PermissionOnboardingView: View {
         title: String,
         description: String,
         isGranted: Bool,
+        showRelaunch: Bool,
         onRequest: @escaping () -> Void,
-        onOpenSettings: @escaping () -> Void
+        onOpenSettings: @escaping () -> Void,
+        onRelaunch: (() -> Void)?
     ) -> some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack {
@@ -261,6 +316,12 @@ private struct PermissionOnboardingView: View {
                         .controlSize(.small)
                         .buttonStyle(.bordered)
                         .fixedSize()
+                    if showRelaunch, let onRelaunch {
+                        Button(L10n.tr("permissions.action.relaunch"), action: onRelaunch)
+                            .controlSize(.small)
+                            .buttonStyle(.bordered)
+                            .fixedSize()
+                    }
                 }
             }
         }

@@ -311,9 +311,7 @@ internal final class PixelRulerOverlayCoordinator {
             layer.window.close()
         }
         layers.removeAll()
-        if measurement == nil {
-            CaptureRuntimeEnvironment.restorePreviousAppIfAppropriate(prevApp)
-        }
+        CaptureRuntimeEnvironment.restorePreviousAppIfAppropriate(prevApp)
 
         let cont = continuation
         continuation = nil
@@ -410,8 +408,14 @@ private final class PixelRulerOverlayView: NSView {
             context.restoreGState()
         }
 
+        let showHorizontal = (coord.axis == .horizontal || coord.axis == .both)
+        let showVertical = (coord.axis == .vertical || coord.axis == .both)
+        let isSmallTarget = (rightPt - leftPt) < 40 || (bottomPt - topPt) < 40
+
+        var drawnHorizontalRect: CGRect?
+
         // Horizontal ruler line + T-caps + distance label
-        if coord.axis == .horizontal || coord.axis == .both {
+        if showHorizontal {
             drawRulerLine(
                 from: CGPoint(x: leftPt, y: cursorYPt),
                 to: CGPoint(x: rightPt, y: cursorYPt),
@@ -424,8 +428,18 @@ private final class PixelRulerOverlayView: NSView {
                 ? detected.horizontalSpanPixels
                 : Int((CGFloat(detected.horizontalSpanPixels) / scale).rounded())
             let label = "\(spanVal) \(coord.unit.shortLabel.lowercased())"
-            let labelPos = CGPoint(x: (leftPt + rightPt) / 2 - 26, y: cursorYPt - 28)
-            _ = OverlayDrawingHelpers.drawPillBadge(
+            let hSize = OverlayDrawingHelpers.measurePillBadgeSize(
+                text: label,
+                fontSize: 11.5,
+                paddingX: 7,
+                paddingY: 3
+            )
+            let anchorTopY = isSmallTarget ? min(topPt, cursorYPt) : cursorYPt
+            let preferAboveY = anchorTopY - hSize.height - 8
+            let fallbackBelowY = max(bottomPt, cursorYPt) + 8
+            let labelY = (preferAboveY >= bounds.minY + 8) ? preferAboveY : fallbackBelowY
+            let labelPos = CGPoint(x: (leftPt + rightPt) / 2 - hSize.width / 2, y: labelY)
+            drawnHorizontalRect = OverlayDrawingHelpers.drawPillBadge(
                 text: label,
                 at: labelPos,
                 in: context,
@@ -439,8 +453,8 @@ private final class PixelRulerOverlayView: NSView {
             )
         }
 
-        // Vertical ruler line + T-caps + distance label
-        if coord.axis == .vertical || coord.axis == .both {
+        // Vertical ruler line + T-caps + distance label (collision-avoided for small <40pt controls)
+        if showVertical {
             drawRulerLine(
                 from: CGPoint(x: cursorXPt, y: topPt),
                 to: CGPoint(x: cursorXPt, y: bottomPt),
@@ -453,10 +467,40 @@ private final class PixelRulerOverlayView: NSView {
                 ? detected.verticalSpanPixels
                 : Int((CGFloat(detected.verticalSpanPixels) / scale).rounded())
             let label = "\(spanVal) \(coord.unit.shortLabel.lowercased())"
-            let labelPos = CGPoint(x: cursorXPt + 10, y: (topPt + bottomPt) / 2 - 11)
+            let vSize = OverlayDrawingHelpers.measurePillBadgeSize(
+                text: label,
+                fontSize: 11.5,
+                paddingX: 7,
+                paddingY: 3
+            )
+            let baseRightX = (isSmallTarget ? max(rightPt, cursorXPt) : cursorXPt) + 10
+            let baseLeftX = (isSmallTarget ? min(leftPt, cursorXPt) : cursorXPt) - vSize.width - 10
+            var labelX = (baseRightX + vSize.width <= bounds.maxX - 8) ? baseRightX : baseLeftX
+            var labelY = (topPt + bottomPt) / 2 - vSize.height / 2
+
+            if let hRect = drawnHorizontalRect {
+                let candidate = CGRect(origin: CGPoint(x: labelX, y: labelY), size: vSize)
+                if hRect.insetBy(dx: -4, dy: -4).intersects(candidate) {
+                    let pushedRightX = max(baseRightX, hRect.maxX + 8)
+                    let pushedLeftX = min(baseLeftX, hRect.minX - vSize.width - 8)
+                    if pushedRightX + vSize.width <= bounds.maxX - 8 {
+                        labelX = pushedRightX
+                    } else if pushedLeftX >= bounds.minX + 8 {
+                        labelX = pushedLeftX
+                    } else {
+                        let belowY = max(bottomPt, hRect.maxY) + 8
+                        if belowY + vSize.height <= bounds.maxY - 52 {
+                            labelY = belowY
+                        } else {
+                            labelY = max(bounds.minY + 8, hRect.minY - vSize.height - 8)
+                        }
+                    }
+                }
+            }
+
             _ = OverlayDrawingHelpers.drawPillBadge(
                 text: label,
-                at: labelPos,
+                at: CGPoint(x: labelX, y: labelY),
                 in: context,
                 fontSize: 11.5,
                 backgroundColor: accent.withAlphaComponent(0.92),
@@ -468,12 +512,13 @@ private final class PixelRulerOverlayView: NSView {
             )
         }
 
-        // Bottom shortcut hint
+        // Bottom shortcut hint (flips to top when cursor approaches bottom edge)
         let hint = L10n.tr("capture_hud.ruler.hint", coord.unit.shortLabel)
         let pillWidth = OverlayDrawingHelpers.measurePillBadgeSize(text: hint, fontSize: 11.5).width
+        let hintY = (cursorYPt > bounds.height - 84) ? 18 : (bounds.height - 44)
         _ = OverlayDrawingHelpers.drawPillBadge(
             text: hint,
-            at: CGPoint(x: max(12, (bounds.width - pillWidth) / 2), y: bounds.height - 44),
+            at: CGPoint(x: max(12, (bounds.width - pillWidth) / 2), y: hintY),
             in: context,
             fontSize: 11.5,
             clampBounds: bounds

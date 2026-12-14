@@ -5,21 +5,28 @@ import Foundation
 import SwiftUI
 import UniformTypeIdentifiers
 
-// MARK: - Custom Top-Left Floating Panel Supporting Whole-Window Drag & Normal Button Clicks
+// MARK: - Custom Floating Panel Supporting Header Reposition + Preview-Area Whole-Window Drag
 
 @MainActor
 final class CaptureStackFloatingPanel: NSPanel, NSDraggingSource {
     /// Returns `true` when the transaction has ended (`.committed`) and whole-window drag-out is enabled.
     var isWholeWindowDragEnabled: (@MainActor () -> Bool)?
+    /// Returns `true` when the expanded thumbnail list is visible so drags inside the scroll list are not hijacked.
+    var isExpandedListVisible: (@MainActor () -> Bool)?
     /// Supplies materialized files + card snapshot + per-item thumbnails when a whole-window drag begins.
     var prepareDragPayload: (@MainActor () -> CaptureStackDragPayload?)?
     var onDragWillBegin: (@MainActor (NSPoint) -> Void)?
     var onDragMoved: (@MainActor (NSPoint) -> Void)?
     var onDragEnded: (@MainActor (NSPoint, NSPoint, NSDragOperation) -> Void)?
+    /// Called when the user finishes repositioning the panel via its header bar.
+    var onPanelRepositioned: (@MainActor (NSRect) -> Void)?
 
     private var dragCandidateDownInWindow: NSPoint?
     private var dragGrabOffsetFromOrigin: NSPoint = .zero
     private var isDraggingWholeWindow = false
+    private var isRepositioningPanel = false
+    private var repositionStartMouseScreen: NSPoint = .zero
+    private var repositionStartOrigin: NSPoint = .zero
 
     override var canBecomeKey: Bool { false }
     override var canBecomeMain: Bool { false }
@@ -27,15 +34,38 @@ final class CaptureStackFloatingPanel: NSPanel, NSDraggingSource {
     override func sendEvent(_ event: NSEvent) {
         switch event.type {
         case .leftMouseDown:
-            if isWholeWindowDragEnabled?() == true {
-                dragCandidateDownInWindow = event.locationInWindow
-                dragGrabOffsetFromOrigin = event.locationInWindow
+            let loc = event.locationInWindow
+            let panelHeight = contentView?.bounds.height ?? frame.height
+            let isInHeaderBand = loc.y >= panelHeight - 40
+            let isInBottomBar = loc.y <= 44
+            let isInExpandedListBand = (isExpandedListVisible?() == true) && (loc.y > 44 && loc.y < 196)
+
+            if isInHeaderBand && loc.x < (frame.width - 68) {
+                isRepositioningPanel = true
+                repositionStartMouseScreen = NSEvent.mouseLocation
+                repositionStartOrigin = frame.origin
+                dragCandidateDownInWindow = nil
+            } else if isWholeWindowDragEnabled?() == true && !isInBottomBar && !isInExpandedListBand {
+                isRepositioningPanel = false
+                dragCandidateDownInWindow = loc
+                dragGrabOffsetFromOrigin = loc
             } else {
+                isRepositioningPanel = false
                 dragCandidateDownInWindow = nil
             }
             super.sendEvent(event)
 
         case .leftMouseDragged:
+            if isRepositioningPanel {
+                let now = NSEvent.mouseLocation
+                let nextOrigin = NSPoint(
+                    x: repositionStartOrigin.x + (now.x - repositionStartMouseScreen.x),
+                    y: repositionStartOrigin.y + (now.y - repositionStartMouseScreen.y)
+                )
+                setFrameOrigin(nextOrigin)
+                return
+            }
+
             if !isDraggingWholeWindow,
                isWholeWindowDragEnabled?() == true,
                let downPt = dragCandidateDownInWindow {
@@ -50,11 +80,39 @@ final class CaptureStackFloatingPanel: NSPanel, NSDraggingSource {
             super.sendEvent(event)
 
         case .leftMouseUp:
+            if isRepositioningPanel {
+                isRepositioningPanel = false
+                snapFrameToScreenEdges()
+                onPanelRepositioned?(frame)
+            }
             dragCandidateDownInWindow = nil
             super.sendEvent(event)
 
         default:
             super.sendEvent(event)
+        }
+    }
+
+    private func snapFrameToScreenEdges() {
+        let threshold: CGFloat = 14
+        let current = frame
+        guard let screen = NSScreen.screens.first(where: { $0.frame.intersects(current) }) ?? NSScreen.main else {
+            return
+        }
+        let visible = screen.visibleFrame
+        var origin = current.origin
+        if abs(origin.x - visible.minX) <= threshold {
+            origin.x = visible.minX + 8
+        } else if abs(current.maxX - visible.maxX) <= threshold {
+            origin.x = visible.maxX - current.width - 8
+        }
+        if abs(origin.y - visible.minY) <= threshold {
+            origin.y = visible.minY + 8
+        } else if abs(current.maxY - visible.maxY) <= threshold {
+            origin.y = visible.maxY - current.height - 8
+        }
+        if origin != current.origin {
+            setFrameOrigin(origin)
         }
     }
 
@@ -76,8 +134,6 @@ final class CaptureStackFloatingPanel: NSPanel, NSDraggingSource {
         draggingItems.reserveCapacity(payload.files.count)
 
         for (index, file) in payload.files.enumerated() {
-            // Pass canonical `NSURL` directly so macOS issues kernel sandbox extensions for sandboxed target apps
-            // (e.g. Mac App Store WeChat, Messages, Notes, Mail) AND populates `public.file-url` + `NSFilenamesPboardType`.
             let nsURL = file.fileURL as NSURL
             let item = NSDraggingItem(pasteboardWriter: nsURL)
             if index == 0 {
@@ -103,7 +159,6 @@ final class CaptureStackFloatingPanel: NSPanel, NSDraggingSource {
 
         isDraggingWholeWindow = true
         let session = hostView.beginDraggingSession(with: draggingItems, event: event, source: self)
-        // We animate the floating panel smoothly back to its initial top-left anchor ourselves on drop/cancel.
         session.animatesToStartingPositionsOnCancelOrFail = false
         session.draggingFormation = .none
         return true
@@ -116,7 +171,6 @@ final class CaptureStackFloatingPanel: NSPanel, NSDraggingSource {
         sourceOperationMaskFor context: NSDraggingContext
     ) -> NSDragOperation {
         _ = (session, context)
-        // Allow `.copy` and `.generic` (never `.move` or `.delete` so staged files stay intact for repeated drags).
         return [.copy, .generic]
     }
 
@@ -152,6 +206,13 @@ struct CaptureStackDragPayload {
     let thumbnails: [NSImage]
 }
 
+struct BatchUploadState: Equatable {
+    var total: Int = 0
+    var completed: Int = 0
+    var failedCount: Int = 0
+    var isRunning: Bool = false
+}
+
 // MARK: - Capture Stack ViewModel
 
 @MainActor
@@ -161,6 +222,7 @@ final class CaptureStackViewModel: ObservableObject {
     @Published var selectedItemID: UUID?
     @Published var isListExpanded: Bool = false
     @Published var isUploadingSequentially: Bool = false
+    @Published var batchUploadState: BatchUploadState = BatchUploadState()
     @Published var thumbnails: [UUID: NSImage] = [:]
 
     var selectedIndex: Int? {
@@ -172,15 +234,23 @@ final class CaptureStackViewModel: ObservableObject {
         guard let idx = selectedIndex, items.indices.contains(idx) else { return nil }
         return items[idx]
     }
+
+    func moveItem(id: UUID, delta: Int) {
+        guard let index = items.firstIndex(where: { $0.id == id }) else { return }
+        let destination = index + delta
+        guard items.indices.contains(destination) else { return }
+        items.move(fromOffsets: IndexSet(integer: index), toOffset: destination > index ? destination + 1 : destination)
+    }
 }
 
 // MARK: - Capture Stack Floating Window & Staging Buffer Manager (`CaptureStackManaging`)
 
 @MainActor
 public final class CaptureStackWindowManager: CaptureStackManaging {
-    static let compactPanelSize = NSSize(width: 288, height: 224)
-    static let expandedPanelSize = NSSize(width: 288, height: 376)
+    static let compactPanelSize = NSSize(width: 304, height: 228)
+    static let expandedPanelSize = NSSize(width: 304, height: 380)
     static let topLeftScreenMargin: CGFloat = 20
+    private static let savedAnchorTopLeftKey = "com.jiest.captureStack.anchorTopLeft"
 
     private let preferencesStore: PreferencesStore
     private let canvas: CanvasModuleServices
@@ -195,15 +265,23 @@ public final class CaptureStackWindowManager: CaptureStackManaging {
 
     private var panel: CaptureStackFloatingPanel?
     private var hostingController: NSHostingController<CaptureStackFloatingView>?
-    /// Initial top-left anchor origin (`NSWindow.frame.origin`) recorded when the stack floating window appears.
     public private(set) var initialAnchorOrigin: CGPoint?
     private var anchorScreenTopLeft: CGPoint?
     private var nextSequenceNumber: Int = 1
 
-    /// Dedicated temporary directory on disk holding materialized drag files until manual close.
     private var stagingSessionDirectoryURL: URL?
     private var materializedCache: [UUID: MaterializedStackFile] = [:]
     private var languageCancellable: AnyCancellable?
+
+    // 12-second soft-delete undo buffer
+    private struct SoftDeletedItem {
+        let item: CaptureStackItem
+        let index: Int
+        let thumbnail: NSImage?
+    }
+    private var lastRemovedItem: SoftDeletedItem?
+    private var undoClearTask: Task<Void, Never>?
+    private var batchUploadTask: Task<Void, Never>?
 
     /// Count of completed drag sessions (exposed for deterministic unit-test verification).
     public private(set) var completedDragCount: Int = 0
@@ -286,7 +364,6 @@ public final class CaptureStackWindowManager: CaptureStackManaging {
         syncActiveEditorDocumentIfStaged()
 
         if viewModel.items.isEmpty {
-            // No screenshots were captured in this transaction and stack is empty: return cleanly to idle.
             hideFloatingPanelOnly()
             viewModel.state = .idle
             return
@@ -294,11 +371,22 @@ public final class CaptureStackWindowManager: CaptureStackManaging {
 
         viewModel.state = .committed
         ensureFloatingPanelPresentedAtTopLeft()
-        // Pre-materialize files asynchronously/eagerly on commit so whole-window drag begins with zero latency.
         _ = try? materializeDragFiles()
     }
 
     // MARK: - Pushing & Live-Editing Screenshots in the Stack
+
+    public func importRecentHistory(limit: Int = 5) {
+        if viewModel.state == .idle {
+            viewModel.state = .recording
+        }
+        let existing = Set(viewModel.items.map(\.id))
+        let recent = system.sessionHistory.allDocuments().filter { !existing.contains($0.id) }.suffix(limit)
+        for document in recent {
+            pushCapture(document)
+        }
+        ensureFloatingPanelPresentedAtTopLeft()
+    }
 
     public func pushCapture(_ document: ScreenshotDocument) {
         if viewModel.state == .idle {
@@ -335,20 +423,30 @@ public final class CaptureStackWindowManager: CaptureStackManaging {
         }
         viewModel.items[idx].document = document
         viewModel.items[idx].revision += 1
-        // Invalidate cached temp file so subsequent drag or save includes the latest annotations / arrows!
         if let stale = materializedCache.removeValue(forKey: document.id) {
             try? fileManager.removeItem(at: stale.fileURL)
         }
         refreshThumbnail(for: document)
     }
 
-    /// Removes any screenshot (first, middle, or last) from the stack while keeping the stack session intact.
+    /// Removes any screenshot (first, middle, or last) from the stack with a 12-second soft-delete undo buffer.
     @discardableResult
     public func removeItem(id: UUID) -> Bool {
         guard let removedIndex = viewModel.items.firstIndex(where: { $0.id == id }) else {
             return false
         }
+        let removedItem = viewModel.items[removedIndex]
+        let removedThumb = viewModel.thumbnails[id]
         let wasSelected = (viewModel.selectedItem?.id == id)
+
+        lastRemovedItem = SoftDeletedItem(item: removedItem, index: removedIndex, thumbnail: removedThumb)
+        undoClearTask?.cancel()
+        undoClearTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .seconds(12))
+            guard !Task.isCancelled else { return }
+            self?.lastRemovedItem = nil
+        }
+
         viewModel.items.remove(at: removedIndex)
         viewModel.thumbnails.removeValue(forKey: id)
         if let stale = materializedCache.removeValue(forKey: id) {
@@ -366,6 +464,36 @@ public final class CaptureStackWindowManager: CaptureStackManaging {
             viewModel.selectedItemID = viewModel.items[clampedIndex].id
         }
 
+        coordinator?.uiServices.menuBar.refreshMenu()
+        if !UIRuntimeEnvironment.isUnitTestHost {
+            coordinator?.uiServices.editorWindows.showHUDNotification(
+                title: L10n.tr("hud.stack_removed_item", removedItem.sequenceNumber),
+                subtitle: L10n.tr("hud.stack_removed_undo_subtitle"),
+                systemImage: "trash",
+                actionTitle: L10n.tr("stack.action.undo"),
+                onAction: { [weak self] in
+                    self?.undoLastRemoval()
+                }
+            )
+        }
+        return true
+    }
+
+    @discardableResult
+    public func undoLastRemoval() -> Bool {
+        guard let soft = lastRemovedItem else { return false }
+        lastRemovedItem = nil
+        undoClearTask?.cancel()
+        undoClearTask = nil
+
+        let insertIndex = min(soft.index, viewModel.items.count)
+        viewModel.items.insert(soft.item, at: insertIndex)
+        if let thumb = soft.thumbnail {
+            viewModel.thumbnails[soft.item.id] = thumb
+        } else {
+            refreshThumbnail(for: soft.item.document)
+        }
+        viewModel.selectedItemID = soft.item.id
         coordinator?.uiServices.menuBar.refreshMenu()
         return true
     }
@@ -402,7 +530,155 @@ public final class CaptureStackWindowManager: CaptureStackManaging {
         resizeFloatingPanelPreservingTopLeftAnchor(animated: !UIRuntimeEnvironment.isUnitTestHost)
     }
 
-    // MARK: - Materializing Drag Files for Web Uploads & Native Apps (WeChat, Slack, Feishu, Finder)
+    // MARK: - Collage & Before/After Composition Export (`CollageCompositor`)
+
+    public func composeCollageAndOpenEditor(layout: CollageLayout) {
+        syncActiveEditorDocumentIfStaged()
+        let images = viewModel.items.map { renderFullDocument($0.document) }
+        guard images.count >= 2 else {
+            coordinator?.uiServices.editorWindows.showHUDNotification(
+                title: L10n.tr("hud.stack_collage_min_items"),
+                subtitle: nil,
+                systemImage: "rectangle.split.2x2",
+                actionTitle: nil,
+                onAction: nil
+            )
+            return
+        }
+
+        do {
+            let config = CollageConfig(layout: layout)
+            let composed = try CollageCompositor.compose(images: images, config: config)
+            let scale = viewModel.items.first?.document.scaleFactor ?? 2.0
+            let metadata = CaptureMetadata(
+                capturedAt: Date(),
+                mode: .area,
+                sourceWindowTitle: "Collage (\(images.count))",
+                backingScaleFactor: scale
+            )
+            let result = CaptureResult(image: composed, scaleFactor: scale, metadata: metadata)
+            let doc = ScreenshotDocument(
+                captureResult: result,
+                defaultBackdrop: preferencesStore.preferences.defaultBackdrop
+            )
+            coordinator?.uiServices.editorWindows.openEditor(for: doc)
+        } catch {
+            coordinator?.uiServices.editorWindows.showHUDNotification(
+                title: L10n.tr("hud.stack_collage_failed"),
+                subtitle: error.localizedDescription,
+                systemImage: "exclamationmark.triangle",
+                actionTitle: nil,
+                onAction: nil
+            )
+        }
+    }
+
+    // MARK: - Cloud Batch Upload with Progress, Cancel & Retry
+
+    public func uploadAllToCloud() {
+        syncActiveEditorDocumentIfStaged()
+        guard !viewModel.items.isEmpty, !viewModel.batchUploadState.isRunning else { return }
+
+        let prefs = preferencesStore.preferences
+        var cloudConfig = prefs.cloudUploadConfig
+        if (cloudConfig.activeProvider == .s3Compatible || cloudConfig.activeProvider == .cloudflareR2),
+           !cloudConfig.s3Config.isConfigured,
+           prefs.s3UploadConfig.isConfigured {
+            cloudConfig.s3Config = prefs.s3UploadConfig
+        }
+
+        let finalCloudConfig = cloudConfig
+        let itemsSnapshot = viewModel.items
+        viewModel.batchUploadState = BatchUploadState(
+            total: itemsSnapshot.count,
+            completed: 0,
+            failedCount: 0,
+            isRunning: true
+        )
+
+        batchUploadTask?.cancel()
+        batchUploadTask = Task { @MainActor [weak self] in
+            await self?.performBatchUpload(
+                itemsSnapshot: itemsSnapshot,
+                prefs: prefs,
+                cloudConfig: finalCloudConfig
+            )
+        }
+    }
+
+    private func performBatchUpload(
+        itemsSnapshot: [CaptureStackItem],
+        prefs: AppPreferences,
+        cloudConfig: CloudUploadConfig
+    ) async {
+        var copiedLines: [String] = []
+        for item in itemsSnapshot {
+            if Task.isCancelled { break }
+            do {
+                let rendered = renderFullDocument(item.document)
+                let encoded = try tools.imageEncoding.encode(
+                    rendered,
+                    format: prefs.saveFormat,
+                    quality: prefs.lossyQuality,
+                    scaleFactor: max(item.document.scaleFactor, 1.0),
+                    downscaleTo1x: prefs.downscaleRetinaTo1x
+                )
+                let ctx = FilenameTemplateEngine.Context(
+                    date: item.capturedAt,
+                    metadata: item.document.metadata,
+                    pixelSize: CGSize(width: rendered.width, height: rendered.height)
+                )
+                let base = filenameEngine.renderBaseName(template: prefs.filenameTemplate, context: ctx)
+                let filename = "\(base)-\(item.sequenceNumber).\(encoded.resolvedFormat.fileExtension)"
+                let outcome = try await system.cloudUploadRouter.upload(
+                    data: encoded.data,
+                    filename: filename,
+                    contentType: encoded.resolvedFormat.mimeType,
+                    config: cloudConfig
+                )
+                copiedLines.append(outcome.formattedClipboardText)
+                viewModel.batchUploadState.completed += 1
+            } catch {
+                viewModel.batchUploadState.failedCount += 1
+            }
+        }
+
+        viewModel.batchUploadState.isRunning = false
+        if !copiedLines.isEmpty {
+            system.exportClipboard.copyTextToClipboard(copiedLines.joined(separator: "\n"))
+            coordinator?.uiServices.menuBar.flashConfirmationIcon()
+            let failed = viewModel.batchUploadState.failedCount
+            let retryAction: (@MainActor () -> Void)? = failed > 0 ? { @MainActor [weak self] in
+                guard let self else { return }
+                self.uploadAllToCloud()
+            } : nil
+            coordinator?.uiServices.editorWindows.showHUDNotification(
+                title: failed == 0
+                    ? L10n.tr("hud.stack_batch_upload_done", copiedLines.count)
+                    : L10n.tr("hud.stack_batch_upload_partial", copiedLines.count, failed),
+                subtitle: L10n.tr("hud.stack_batch_upload_subtitle"),
+                systemImage: "icloud.and.arrow.up",
+                actionTitle: failed > 0 ? L10n.tr("stack.action.retry") : nil,
+                onAction: retryAction
+            )
+        } else if !Task.isCancelled {
+            coordinator?.uiServices.editorWindows.showHUDNotification(
+                title: L10n.tr("hud.stack_batch_upload_failed"),
+                subtitle: L10n.tr("hud.stack_batch_upload_failed_subtitle"),
+                systemImage: "exclamationmark.triangle",
+                actionTitle: L10n.tr("stack.action.retry"),
+                onAction: { [weak self] in self?.uploadAllToCloud() }
+            )
+        }
+    }
+
+    public func cancelBatchUpload() {
+        batchUploadTask?.cancel()
+        batchUploadTask = nil
+        viewModel.batchUploadState.isRunning = false
+    }
+
+    // MARK: - Materializing Drag Files for Web Uploads & Native Apps
 
     public func materializeDragFiles() throws -> [MaterializedStackFile] {
         syncActiveEditorDocumentIfStaged()
@@ -410,8 +686,6 @@ public final class CaptureStackWindowManager: CaptureStackManaging {
 
         let dirURL = try ensureStagingDirectory()
         let prefs = preferencesStore.preferences
-        // Use universally supported PNG/JPEG (`autoPngJpeg` when user selected `.heic`/`.webp`) so both
-        // HTML `<input type="file">` / `<div ondrop>` AND IM apps like WeChat / Feishu / Slack render inline images.
         let dragRequestedFormat: ImageExportFormat = {
             switch prefs.saveFormat {
             case .png: return .png
@@ -567,7 +841,6 @@ public final class CaptureStackWindowManager: CaptureStackManaging {
 
     // MARK: - Snap-Back After Drag & Manual Close Destruction
 
-    /// Restores the floating window to its initial top-left anchor position without closing it.
     public func resetFloatingWindowToInitialPosition(animated: Bool) {
         guard let panel else { return }
         let targetOrigin = computeCurrentAnchorOrigin(for: panel.frame.size)
@@ -586,8 +859,6 @@ public final class CaptureStackWindowManager: CaptureStackManaging {
         }
     }
 
-    /// Simulates or completes a whole-window drag drop at `dropScreenPoint` and returns the floating window
-    /// back to its initial top-left position without closing it.
     @discardableResult
     public func handleCompletedWholeWindowDrag(
         endedAt dropScreenPoint: NSPoint,
@@ -607,7 +878,6 @@ public final class CaptureStackWindowManager: CaptureStackManaging {
             panel.ignoresMouseEvents = false
         }
 
-        // Always snap back to initial top-left position and NEVER auto-close after drag!
         resetFloatingWindowToInitialPosition(animated: animatedSnapBack)
         completedDragCount += 1
 
@@ -644,8 +914,13 @@ public final class CaptureStackWindowManager: CaptureStackManaging {
         return outcome
     }
 
-    /// Manually closes the floating window — the ONLY entry point permitted to destroy staged screenshot data.
     public func closeFloatingWindowAndDestroyData() {
+        batchUploadTask?.cancel()
+        batchUploadTask = nil
+        undoClearTask?.cancel()
+        undoClearTask = nil
+        lastRemovedItem = nil
+
         hideFloatingPanelOnly()
         panel?.close()
         panel = nil
@@ -653,12 +928,12 @@ public final class CaptureStackWindowManager: CaptureStackManaging {
         initialAnchorOrigin = nil
         anchorScreenTopLeft = nil
 
-        // Destroy all in-memory screenshot documents, rendered thumbnails, and materialized disk files.
         viewModel.items.removeAll()
         viewModel.thumbnails.removeAll()
         viewModel.selectedItemID = nil
         viewModel.isListExpanded = false
         viewModel.isUploadingSequentially = false
+        viewModel.batchUploadState = BatchUploadState()
         viewModel.state = .idle
         nextSequenceNumber = 1
         materializedCache.removeAll()
@@ -676,7 +951,7 @@ public final class CaptureStackWindowManager: CaptureStackManaging {
 
         if let existingPanel = panel {
             if initialAnchorOrigin == nil {
-                let frame = Self.defaultTopLeftFrame(size: size)
+                let frame = Self.restoredOrDefaultFrame(size: size)
                 anchorScreenTopLeft = CGPoint(x: frame.minX, y: frame.maxY)
                 initialAnchorOrigin = frame.origin
                 existingPanel.setFrame(frame, display: true)
@@ -689,7 +964,7 @@ public final class CaptureStackWindowManager: CaptureStackManaging {
             return
         }
 
-        let frame = Self.defaultTopLeftFrame(size: size)
+        let frame = Self.restoredOrDefaultFrame(size: size)
         anchorScreenTopLeft = CGPoint(x: frame.minX, y: frame.maxY)
         initialAnchorOrigin = frame.origin
 
@@ -711,6 +986,9 @@ public final class CaptureStackWindowManager: CaptureStackManaging {
         newPanel.isWholeWindowDragEnabled = { [weak self] in
             guard let self else { return false }
             return self.viewModel.state == .committed && !self.viewModel.items.isEmpty
+        }
+        newPanel.isExpandedListVisible = { [weak self] in
+            self?.viewModel.isListExpanded == true
         }
         newPanel.prepareDragPayload = { [weak self] in
             self?.buildWholeWindowDragPayload()
@@ -740,6 +1018,13 @@ public final class CaptureStackWindowManager: CaptureStackManaging {
                     operation: operation
                 )
             }
+        }
+        newPanel.onPanelRepositioned = { [weak self] updatedFrame in
+            guard let self else { return }
+            let topLeft = CGPoint(x: updatedFrame.minX, y: updatedFrame.maxY)
+            self.anchorScreenTopLeft = topLeft
+            self.initialAnchorOrigin = updatedFrame.origin
+            Self.saveAnchorTopLeft(topLeft)
         }
 
         let rootView = CaptureStackFloatingView(
@@ -771,6 +1056,18 @@ public final class CaptureStackWindowManager: CaptureStackManaging {
             },
             onSaveAll: { [weak self] in
                 self?.promptAndSaveAll()
+            },
+            onImportRecent: { [weak self] in
+                self?.importRecentHistory()
+            },
+            onComposeCollage: { [weak self] layout in
+                self?.composeCollageAndOpenEditor(layout: layout)
+            },
+            onBatchUpload: { [weak self] in
+                self?.uploadAllToCloud()
+            },
+            onCancelBatchUpload: { [weak self] in
+                self?.cancelBatchUpload()
             },
             onManualClose: { [weak self] in
                 self?.coordinator?.closeCaptureStack()
@@ -808,6 +1105,23 @@ public final class CaptureStackWindowManager: CaptureStackManaging {
             return CGPoint(x: topLeft.x, y: topLeft.y - size.height)
         }
         return Self.defaultTopLeftFrame(size: size).origin
+    }
+
+    private static func saveAnchorTopLeft(_ point: CGPoint) {
+        guard !UIRuntimeEnvironment.isUnitTestHost else { return }
+        UserDefaults.standard.set([Double(point.x), Double(point.y)], forKey: savedAnchorTopLeftKey)
+    }
+
+    private static func restoredOrDefaultFrame(size: NSSize) -> NSRect {
+        if !UIRuntimeEnvironment.isUnitTestHost,
+           let saved = UserDefaults.standard.array(forKey: savedAnchorTopLeftKey) as? [Double],
+           saved.count == 2 {
+            let candidate = NSRect(x: saved[0], y: saved[1] - size.height, width: size.width, height: size.height)
+            if NSScreen.screens.contains(where: { $0.visibleFrame.intersects(candidate) }) {
+                return candidate
+            }
+        }
+        return defaultTopLeftFrame(size: size)
     }
 
     static func defaultTopLeftFrame(size: NSSize) -> NSRect {
@@ -906,7 +1220,7 @@ public final class CaptureStackWindowManager: CaptureStackManaging {
     }
 }
 
-// MARK: - SwiftUI Top-Left Floating Stack Card View
+// MARK: - SwiftUI Floating Stack Card View
 
 private struct CaptureStackFloatingView: View {
     @ObservedObject var viewModel: CaptureStackViewModel
@@ -921,6 +1235,10 @@ private struct CaptureStackFloatingView: View {
     let onSelectNext: @MainActor () -> Void
     let onToggleExpand: @MainActor () -> Void
     let onSaveAll: @MainActor () -> Void
+    let onImportRecent: @MainActor () -> Void
+    let onComposeCollage: @MainActor (CollageLayout) -> Void
+    let onBatchUpload: @MainActor () -> Void
+    let onCancelBatchUpload: @MainActor () -> Void
     let onManualClose: @MainActor () -> Void
 
     var body: some View {
@@ -931,6 +1249,10 @@ private struct CaptureStackFloatingView: View {
             if viewModel.isListExpanded && !viewModel.items.isEmpty {
                 Divider().opacity(0.45)
                 expandedItemsList
+            }
+            if viewModel.batchUploadState.isRunning {
+                Divider().opacity(0.45)
+                batchUploadProgressBar
             }
             Divider().opacity(0.45)
             bottomActionBar
@@ -952,8 +1274,6 @@ private struct CaptureStackFloatingView: View {
         return Color.accentColor.opacity(0.45)
     }
 
-    // MARK: - Header
-
     private var headerBar: some View {
         HStack(spacing: 6) {
             Circle()
@@ -974,6 +1294,14 @@ private struct CaptureStackFloatingView: View {
                 )
 
             Spacer(minLength: 4)
+
+            Button(action: onImportRecent) {
+                Image(systemName: "clock.arrow.circlepath")
+                    .font(.system(size: 10.5, weight: .semibold))
+                    .frame(width: 20, height: 20)
+            }
+            .buttonStyle(BSToolbarIconButtonStyle(compact: true))
+            .help(L10n.tr("stack.action.import_recent"))
 
             if !viewModel.items.isEmpty {
                 Button(action: onToggleExpand) {
@@ -1001,7 +1329,7 @@ private struct CaptureStackFloatingView: View {
     }
 
     private var headerTitle: String {
-        if viewModel.isUploadingSequentially {
+        if viewModel.isUploadingSequentially || viewModel.batchUploadState.isRunning {
             return L10n.tr("stack.status.uploading")
         }
         return viewModel.state.isRecording
@@ -1009,7 +1337,24 @@ private struct CaptureStackFloatingView: View {
             : L10n.tr("stack.status.committed")
     }
 
-    // MARK: - Layered Card Preview
+    private var batchUploadProgressBar: some View {
+        HStack(spacing: 8) {
+            ProgressView(
+                value: Double(viewModel.batchUploadState.completed),
+                total: Double(max(1, viewModel.batchUploadState.total))
+            )
+            .progressViewStyle(.linear)
+            Text("\(viewModel.batchUploadState.completed)/\(viewModel.batchUploadState.total)")
+                .font(.system(size: 10, design: .monospaced))
+                .foregroundStyle(.secondary)
+            Button("取消", action: onCancelBatchUpload)
+                .buttonStyle(.borderless)
+                .font(.system(size: 10, weight: .medium))
+                .foregroundStyle(.red)
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 5)
+    }
 
     private var stackPreviewArea: some View {
         ZStack {
@@ -1017,7 +1362,6 @@ private struct CaptureStackFloatingView: View {
                 .fill(Color.black.opacity(0.14))
 
             if let selected = viewModel.selectedItem {
-                // Background deck card hints when multiple screenshots are staged
                 if viewModel.items.count >= 3 {
                     RoundedRectangle(cornerRadius: 6, style: .continuous)
                         .fill(Color.primary.opacity(0.10))
@@ -1042,7 +1386,6 @@ private struct CaptureStackFloatingView: View {
                         .padding(6)
                 }
 
-                // Top-right badge showing index, dimensions & annotation count
                 VStack {
                     HStack {
                         if viewModel.state.isCommitted {
@@ -1121,8 +1464,6 @@ private struct CaptureStackFloatingView: View {
         .padding(.vertical, 6)
     }
 
-    // MARK: - Expanded Scrollable Thumbnail List (Click Any Item to Preview / Edit)
-
     private var expandedItemsList: some View {
         ScrollView {
             LazyVStack(spacing: 4) {
@@ -1168,6 +1509,15 @@ private struct CaptureStackFloatingView: View {
                             .help(L10n.tr("stack.action.edit"))
 
                             Button {
+                                viewModel.moveItem(id: item.id, delta: -1)
+                            } label: {
+                                Image(systemName: "arrow.up")
+                                    .font(.system(size: 10, weight: .bold))
+                                    .frame(width: 18, height: 20)
+                            }
+                            .buttonStyle(BSToolbarIconButtonStyle(compact: true))
+
+                            Button {
                                 onRemoveItem(item.id)
                             } label: {
                                 Image(systemName: "trash")
@@ -1198,14 +1548,12 @@ private struct CaptureStackFloatingView: View {
         .frame(maxHeight: 146)
     }
 
-    // MARK: - Bottom Action Bar
-
     private var bottomActionBar: some View {
         HStack(spacing: 4) {
             Button(action: onEditSelected) {
-                Label(L10n.tr("stack.action.edit"), systemImage: "pencil.and.outline")
-                    .font(.system(size: 10.5, weight: .medium))
-                    .lineLimit(1)
+                Image(systemName: "pencil.and.outline")
+                    .font(.system(size: 11, weight: .medium))
+                    .frame(width: 18, height: 18)
             }
             .buttonStyle(BSToolbarIconButtonStyle(compact: true))
             .disabled(viewModel.items.isEmpty)
@@ -1223,13 +1571,30 @@ private struct CaptureStackFloatingView: View {
             .help(L10n.tr("stack.action.remove_selected_help"))
 
             Button(action: onSaveAll) {
-                Label(L10n.tr("stack.action.save_all"), systemImage: "folder.badge.plus")
-                    .font(.system(size: 10.5, weight: .medium))
-                    .lineLimit(1)
+                Image(systemName: "folder.badge.plus")
+                    .font(.system(size: 11, weight: .medium))
+                    .frame(width: 18, height: 18)
             }
             .buttonStyle(BSToolbarIconButtonStyle(compact: true))
             .disabled(viewModel.items.isEmpty)
             .help(L10n.tr("stack.action.save_all_help"))
+
+            Menu {
+                Button(L10n.tr("stack.collage.horizontal")) { onComposeCollage(.horizontal) }
+                Button(L10n.tr("stack.collage.vertical")) { onComposeCollage(.vertical) }
+                Button(L10n.tr("stack.collage.grid2x2")) { onComposeCollage(.grid2x2) }
+                Button(L10n.tr("stack.collage.before_after")) { onComposeCollage(.beforeAfterSplit) }
+                Divider()
+                Button(L10n.tr("stack.action.batch_upload")) { onBatchUpload() }
+            } label: {
+                Image(systemName: "rectangle.split.2x2")
+                    .font(.system(size: 11, weight: .medium))
+                    .frame(width: 18, height: 18)
+            }
+            .menuStyle(.borderlessButton)
+            .fixedSize()
+            .disabled(viewModel.items.isEmpty)
+            .help("拼图导出与批量上传")
 
             Spacer(minLength: 2)
 

@@ -50,19 +50,116 @@ struct ShortcutKeyOption: Identifiable, Hashable {
     var id: UInt32 { keyCode }
 }
 
+/// 6-group sidebar navigation model for Preferences.
+enum PreferencesSidebarGroup: String, CaseIterable, Identifiable, Hashable {
+    case general
+    case captureAndRecording
+    case saveAndNaming
+    case cloudUpload
+    case hotkeys
+    case automationAndAdvanced
+
+    var id: String { rawValue }
+
+    var displayName: String {
+        switch self {
+        case .general: return L10n.tr("preferences.sidebar.general")
+        case .captureAndRecording: return L10n.tr("preferences.sidebar.capture_recording")
+        case .saveAndNaming: return L10n.tr("preferences.sidebar.save_naming")
+        case .cloudUpload: return L10n.tr("preferences.sidebar.cloud_upload")
+        case .hotkeys: return L10n.tr("preferences.sidebar.hotkeys")
+        case .automationAndAdvanced: return L10n.tr("preferences.sidebar.automation_advanced")
+        }
+    }
+
+    var systemImageName: String {
+        switch self {
+        case .general: return "gearshape"
+        case .captureAndRecording: return "camera.viewfinder"
+        case .saveAndNaming: return "square.and.arrow.down"
+        case .cloudUpload: return "icloud.and.arrow.up"
+        case .hotkeys: return "keyboard"
+        case .automationAndAdvanced: return "slider.horizontal.3"
+        }
+    }
+
+    var parentTab: PreferencesTab {
+        switch self {
+        case .general, .captureAndRecording: return .general
+        case .saveAndNaming, .cloudUpload: return .saveAndExport
+        case .hotkeys: return .hotkeys
+        case .automationAndAdvanced: return .advanced
+        }
+    }
+
+    static func from(tab: PreferencesTab) -> PreferencesSidebarGroup {
+        switch tab {
+        case .general, .editor: return .general
+        case .capture, .recording: return .captureAndRecording
+        case .saveAndExport: return .saveAndNaming
+        case .hotkeys: return .hotkeys
+        case .advanced: return .automationAndAdvanced
+        }
+    }
+}
+
 // MARK: - 4-Tab Preferences ViewModel (`SPEC §13`)
 
 @MainActor
 final class PreferencesViewModel: ObservableObject {
-    @Published var selectedTab: PreferencesTab
+    @Published var selectedTab: PreferencesTab {
+        didSet {
+            if !isApplyingSearchFocus {
+                focusedPreferenceID = nil
+                focusedSectionID = nil
+            }
+            guard !isSyncingNavigation else { return }
+            isSyncingNavigation = true
+            let mapped = PreferencesSidebarGroup.from(tab: selectedTab)
+            if selectedGroup != mapped {
+                selectedGroup = mapped
+            }
+            if selectedGroup != .hotkeys {
+                endRecordingHotkey()
+            }
+            isSyncingNavigation = false
+        }
+    }
+    @Published var selectedGroup: PreferencesSidebarGroup {
+        didSet {
+            guard !isSyncingNavigation else { return }
+            isSyncingNavigation = true
+            let mapped = selectedGroup.parentTab
+            if selectedTab != mapped {
+                selectedTab = mapped
+            }
+            if selectedGroup != .hotkeys {
+                endRecordingHotkey()
+            }
+            isSyncingNavigation = false
+        }
+    }
+    @Published var focusedPreferenceID: String? = nil
+    @Published var focusedSectionID: String? = nil
+    @Published var preferenceFocusGeneration: Int = 0
     @Published var preferences: AppPreferences
     @Published var appearanceMode: BSAppearanceMode
 
     // Save & Export — Keychain secret + S3 Test Connection state
     @Published var s3SecretAccessKey: String = ""
+    @Published var githubToken: String = ""
     @Published var isTestingS3: Bool = false
     @Published var s3StatusMessage: String?
     @Published var s3StatusIsError: Bool = false
+
+    // Sidebar search filter, Launch-at-Login error & OCR index rebuild
+    @Published var searchQuery: String = ""
+    @Published var launchAtLoginError: String?
+    @Published var isRebuildingOCRIndex: Bool = false
+    @Published var ocrRebuildProgressText: String?
+    @Published var libraryIndexStats: LibraryIndexStats = LibraryIndexStats()
+    @Published var automationRules: [CaptureAutomationRule] = []
+    @Published var editingAutomationRule: CaptureAutomationRule? = nil
 
     // Hotkeys — Live conflict diagnostics, one-click unbind & tutorial sheet state
     @Published var registrationStatuses: [HotkeyAction: HotkeyRegistrationStatus] = [:]
@@ -72,6 +169,9 @@ final class PreferencesViewModel: ObservableObject {
     @Published var activeConflictGuide: HotkeyConflictGuideContext?
     @Published var unbindBanner: HotkeyUnbindBanner?
     @Published var isPerformingUnbind: Bool = false
+    @Published var activeRecordingAction: HotkeyAction? = nil
+    private var isSyncingNavigation: Bool = false
+    private var isApplyingSearchFocus: Bool = false
 
     /// Prevents opening macOS System Settings during unit tests unless explicitly enabled for mock testing.
     var suppressSystemURLOpenInTests: Bool = UIRuntimeEnvironment.isUnitTestHost
@@ -84,10 +184,14 @@ final class PreferencesViewModel: ObservableObject {
 
     var supportedOCRLanguages: [(code: String, label: String)] {
         let activeLocale = LocalizationManager.shared.locale
-        return supportedOCRLanguageCodes.map { code in
+        var list: [(code: String, label: String)] = [
+            (code: "auto", label: L10n.tr("preferences.general.ocr_language_auto"))
+        ]
+        for code in supportedOCRLanguageCodes {
             let display = activeLocale.localizedString(forIdentifier: code) ?? code
-            return (code: code, label: "\(display) (\(code))")
+            list.append((code: code, label: "\(display) (\(code))"))
         }
+        return list
     }
 
     static var templateTokens: [(token: String, label: String)] {
@@ -133,12 +237,14 @@ final class PreferencesViewModel: ObservableObject {
         coordinator: (any AppCoordinating)?
     ) {
         self.selectedTab = initialTab
+        self.selectedGroup = PreferencesSidebarGroup.from(tab: initialTab)
         self.preferencesStore = preferencesStore
         self.tools = tools
         self.system = system
         self.coordinator = coordinator
         self.preferences = preferencesStore.preferences
         self.appearanceMode = BSAppearanceMode.loadCurrent()
+        self.automationRules = system.automationRuleEngine.rules
 
         let rawCodes = tools.ocr.supportedLanguages()
         self.supportedOCRLanguageCodes = rawCodes.isEmpty
@@ -184,13 +290,219 @@ final class PreferencesViewModel: ObservableObject {
     }
 
     func setLaunchAtLogin(_ enabled: Bool) {
+        launchAtLoginError = nil
         do {
             try system.launchAtLogin.setEnabled(enabled)
             mutate { $0.launchAtLogin = enabled }
         } catch {
-            mutate { $0.launchAtLogin = enabled }
+            // Roll back preference state so UI toggle reflects actual system status
+            mutate { $0.launchAtLogin = !enabled }
+            launchAtLoginError = L10n.tr("preferences.general.launch_at_login_failed", error.localizedDescription)
             BSLog.ui.warning("Launch at login toggle reported error: \(error.localizedDescription, privacy: .public)")
         }
+    }
+
+    func saveGitHubToken() {
+        let token = githubToken.trimmingCharacters(in: .whitespacesAndNewlines)
+        let router = system.cloudUploadRouter
+        Task { @MainActor [weak self] in
+            do {
+                try await router.saveRepoCredential(token)
+                self?.s3StatusMessage = token.isEmpty
+                    ? L10n.tr("preferences.save.github_token_cleared")
+                    : L10n.tr("preferences.save.github_token_saved")
+                self?.s3StatusIsError = false
+            } catch {
+                self?.s3StatusMessage = L10n.tr("preferences.save.github_token_failed", error.localizedDescription)
+                self?.s3StatusIsError = true
+            }
+        }
+    }
+
+    func loadGitHubTokenFromKeychain() {
+        let router = system.cloudUploadRouter
+        Task { @MainActor [weak self] in
+            if let token = await router.loadRepoCredential(), !token.isEmpty {
+                self?.githubToken = token
+            }
+        }
+    }
+
+    var excludedBundleIDsText: String {
+        get { preferences.excludedIndexBundleIDs.joined(separator: ", ") }
+        set {
+            let parsed = newValue
+                .split(whereSeparator: { $0 == "," || $0 == "\n" || $0 == ";" })
+                .map { String($0).trimmingCharacters(in: .whitespacesAndNewlines) }
+                .filter { !$0.isEmpty }
+            mutate { $0.excludedIndexBundleIDs = parsed }
+        }
+    }
+
+    func refreshIndexStats() {
+        let library = system.library
+        Task { @MainActor [weak self] in
+            let stats = await library.indexStats()
+            self?.libraryIndexStats = stats
+        }
+    }
+
+    func rebuildOCRIndex(incremental: Bool = true) {
+        guard !isRebuildingOCRIndex else { return }
+        isRebuildingOCRIndex = true
+        ocrRebuildProgressText = L10n.tr("preferences.index.scanning")
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            await self.coordinator?.rebuildLibraryOCRIndex(incremental: incremental) { [weak self] done, total in
+                self?.ocrRebuildProgressText = L10n.tr("preferences.index.progress", done, total)
+            }
+            self.isRebuildingOCRIndex = false
+            self.ocrRebuildProgressText = L10n.tr("preferences.index.completed")
+            self.refreshIndexStats()
+        }
+    }
+
+    func cancelOCRRebuild() {
+        let library = system.library
+        Task { @MainActor [weak self] in
+            await library.cancelBackgroundIndexing()
+            self?.isRebuildingOCRIndex = false
+            self?.ocrRebuildProgressText = L10n.tr("preferences.index.cancelled")
+            self?.refreshIndexStats()
+        }
+    }
+
+    func clearLibraryIndex() {
+        let library = system.library
+        Task { @MainActor [weak self] in
+            await library.clearIndex()
+            self?.isRebuildingOCRIndex = false
+            self?.ocrRebuildProgressText = L10n.tr("preferences.index.cleared")
+            self?.refreshIndexStats()
+        }
+    }
+
+    func restoreDefaultHotkeys() {
+        pendingConflicts.removeAll()
+        unbindBanner = nil
+        let defaults = AppPreferences().hotkeys
+        mutate { $0.hotkeys = defaults }
+        reRegisterHotkeys()
+    }
+
+    func reloadAutomationRules() {
+        system.automationRuleEngine.loadRules()
+        automationRules = system.automationRuleEngine.rules
+    }
+
+    func addDefaultAutomationRule() {
+        let rule = CaptureAutomationRule(
+            name: L10n.tr("preferences.automation.default_rule_name"),
+            isEnabled: true,
+            condition: CaptureRuleCondition(sourceAppNameContains: "Safari"),
+            actions: [.autoRedact, .copyToClipboard]
+        )
+        var updated = automationRules
+        updated.append(rule)
+        system.automationRuleEngine.saveRules(updated)
+        automationRules = updated
+    }
+
+    func toggleAutomationRule(id: UUID) {
+        var updated = automationRules
+        guard let idx = updated.firstIndex(where: { $0.id == id }) else { return }
+        updated[idx].isEnabled.toggle()
+        system.automationRuleEngine.saveRules(updated)
+        automationRules = updated
+    }
+
+    func deleteAutomationRule(id: UUID) {
+        var updated = automationRules
+        updated.removeAll { $0.id == id }
+        system.automationRuleEngine.saveRules(updated)
+        automationRules = updated
+    }
+
+    func startCreatingAutomationRule() {
+        editingAutomationRule = CaptureAutomationRule(
+            name: "",
+            isEnabled: true,
+            condition: CaptureRuleCondition(),
+            actions: [.copyToClipboard],
+            stopProcessingSubsequentRules: false
+        )
+    }
+
+    func startEditingAutomationRule(_ rule: CaptureAutomationRule) {
+        editingAutomationRule = rule
+    }
+
+    func saveAutomationRule(_ rule: CaptureAutomationRule) {
+        var updated = automationRules
+        if let idx = updated.firstIndex(where: { $0.id == rule.id }) {
+            updated[idx] = rule
+        } else {
+            updated.append(rule)
+        }
+        system.automationRuleEngine.saveRules(updated)
+        automationRules = updated
+        editingAutomationRule = nil
+    }
+
+    func cancelEditingAutomationRule() {
+        editingAutomationRule = nil
+    }
+
+    // MARK: - Global preference search
+
+    var searchItems: [PreferencesSearchItem] {
+        PreferencesSearchCatalog.items()
+    }
+
+    func matchingSearchItems(for query: String) -> [PreferencesSearchItem] {
+        PreferencesSearchCatalog.matches(in: searchItems, query: query)
+    }
+
+    func focusSearchItem(_ item: PreferencesSearchItem) {
+        isApplyingSearchFocus = true
+        selectedTab = item.tab
+        focusedSectionID = item.sectionID
+        focusedPreferenceID = item.id
+        preferenceFocusGeneration &+= 1
+        searchQuery = ""
+        isApplyingSearchFocus = false
+    }
+
+    // MARK: - Single-Instance Hotkey Recording Mutex
+
+    func beginRecordingHotkey(for action: HotkeyAction) {
+        if activeRecordingAction == nil {
+            system.hotkeys.unregisterAll()
+        }
+        activeRecordingAction = action
+    }
+
+    func endRecordingHotkey(for action: HotkeyAction? = nil) {
+        if let action, activeRecordingAction != action {
+            return
+        }
+        guard activeRecordingAction != nil else { return }
+        activeRecordingAction = nil
+        reRegisterHotkeys()
+    }
+
+    func isRecordingBinding(for action: HotkeyAction) -> Binding<Bool> {
+        Binding(
+            get: { [weak self] in self?.activeRecordingAction == action },
+            set: { [weak self] isRecording in
+                guard let self else { return }
+                if isRecording {
+                    self.beginRecordingHotkey(for: action)
+                } else {
+                    self.endRecordingHotkey(for: action)
+                }
+            }
+        )
     }
 
     func setAfterCaptureFlag(_ flag: PostCaptureActions, enabled: Bool) {

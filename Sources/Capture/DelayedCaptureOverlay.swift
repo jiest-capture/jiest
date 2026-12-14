@@ -10,7 +10,10 @@ import Foundation
 internal final class DelayedCaptureCountdownOverlay {
     private let panel: CaptureHUDPanel
     private let view: CountdownPillView
+    private let pillSize = CGSize(width: 208, height: 68)
     private let escapeKeyMonitor = EscapeKeyMonitor()
+    private var globalMouseMonitor: Any?
+    private var lastScreenNumber: UInt32?
     private var onCancel: (() -> Void)?
 
     init(
@@ -21,7 +24,6 @@ internal final class DelayedCaptureCountdownOverlay {
     ) {
         self.onCancel = onCancel
 
-        let pillSize = CGSize(width: 208, height: 68)
         let screenAppKit = CaptureCoordinateConverter.quartzToAppKit(
             rect: displayFrameQuartz,
             primaryDisplayHeight: primaryDisplayHeight
@@ -46,20 +48,64 @@ internal final class DelayedCaptureCountdownOverlay {
     func show(remainingSeconds: Int) {
         view.remainingSeconds = remainingSeconds
         view.needsDisplay = true
+        updatePositionForMouseScreen()
         panel.orderFrontRegardless()
         installCancelMonitors()
+        installMouseFollowMonitor()
     }
 
     func update(remainingSeconds: Int) {
         view.remainingSeconds = remainingSeconds
         view.needsDisplay = true
+        updatePositionForMouseScreen()
     }
 
     func dismiss() {
         escapeKeyMonitor.stop()
+        if let globalMouseMonitor {
+            NSEvent.removeMonitor(globalMouseMonitor)
+            self.globalMouseMonitor = nil
+        }
+        lastScreenNumber = nil
         onCancel = nil
         panel.orderOut(nil)
         panel.close()
+    }
+
+    private func installMouseFollowMonitor() {
+        guard !CaptureRuntimeEnvironment.isUnitTestHost, globalMouseMonitor == nil else { return }
+        globalMouseMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.mouseMoved]) { [weak self] _ in
+            if Thread.isMainThread {
+                MainActor.assumeIsolated {
+                    self?.updatePositionForMouseScreen()
+                }
+            } else {
+                Task { @MainActor [weak self] in
+                    self?.updatePositionForMouseScreen()
+                }
+            }
+        }
+    }
+
+    private func updatePositionForMouseScreen() {
+        guard !CaptureRuntimeEnvironment.isUnitTestHost else { return }
+        let mouse = NSEvent.mouseLocation
+        guard let screen = NSScreen.screens.first(where: { $0.frame.contains(mouse) })
+            ?? NSScreen.main
+            ?? NSScreen.screens.first else {
+            return
+        }
+        let screenNumber = (screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value
+        if let screenNumber, screenNumber == lastScreenNumber {
+            return
+        }
+        lastScreenNumber = screenNumber
+        let visible = screen.visibleFrame
+        let origin = CGPoint(
+            x: visible.maxX - pillSize.width - 28,
+            y: visible.minY + 36
+        )
+        panel.setFrameOrigin(origin)
     }
 
     private func installCancelMonitors() {

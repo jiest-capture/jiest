@@ -48,7 +48,7 @@ struct EditorRootView: View {
             if viewModel.shouldShowSubToolbar {
                 EditorSubToolbarView(viewModel: viewModel)
                     .transition(.move(edge: .top).combined(with: .opacity))
-                Divider().opacity(0.5)
+                Divider().opacity(0.6)
             }
 
             HStack(spacing: 0) {
@@ -61,6 +61,38 @@ struct EditorRootView: View {
                             .padding(.top, 10)
                             .transition(.opacity.combined(with: .scale(scale: 0.96)))
                     }
+
+                    if let lifted = viewModel.liftedSubjectImage {
+                        VStack {
+                            Spacer()
+                            SubjectLiftPreviewBar(image: lifted, viewModel: viewModel)
+                                .padding(.bottom, 14)
+                                .transition(.move(edge: .bottom).combined(with: .opacity))
+                        }
+                    } else if viewModel.isLiftingSubject {
+                        VStack {
+                            Spacer()
+                            HStack(spacing: 8) {
+                                ProgressView()
+                                    .controlSize(.small)
+                                Text(L10n.tr("editor.subject_lift.extracting"))
+                                    .font(.system(size: 11.5, weight: .medium))
+                            }
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 8)
+                            .background(.regularMaterial, in: Capsule())
+                            .overlay(Capsule().strokeBorder(Color.primary.opacity(0.16), lineWidth: 1))
+                            .shadow(color: Color.black.opacity(0.18), radius: 8, y: 4)
+                            .padding(.bottom, 14)
+                            .transition(.move(edge: .bottom).combined(with: .opacity))
+                        }
+                    }
+                }
+
+                if viewModel.isLayerPanelVisible {
+                    Divider().opacity(0.6)
+                    EditorLayerPanel(viewModel: viewModel)
+                        .transition(.move(edge: .trailing))
                 }
 
                 if viewModel.isBackdropInspectorVisible {
@@ -69,12 +101,102 @@ struct EditorRootView: View {
                         .transition(.move(edge: .trailing))
                 }
             }
+            .overlay(alignment: .top) {
+                if viewModel.isCommandPalettePresented {
+                    EditorCommandPalette(viewModel: viewModel)
+                        .padding(.top, 8)
+                }
+            }
+            .overlay(alignment: .center) {
+                if viewModel.isShortcutSheetPresented {
+                    EditorShortcutSheet(viewModel: viewModel)
+                }
+            }
+
+            Divider().opacity(0.6)
+            EditorStatusBarView(viewModel: viewModel)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .environment(\.locale, localization.resolvedLanguage.locale)
         .animation(.easeInOut(duration: 0.16), value: viewModel.shouldShowSubToolbar)
         .animation(.easeInOut(duration: 0.18), value: viewModel.isBackdropInspectorVisible)
         .animation(.easeInOut(duration: 0.14), value: viewModel.activeSelectionRect != nil)
+        .animation(.easeInOut(duration: 0.18), value: viewModel.liftedSubjectImage != nil)
+        .animation(.easeInOut(duration: 0.18), value: viewModel.isLiftingSubject)
+    }
+}
+
+private struct SubjectLiftPreviewBar: View {
+    let image: CGImage
+    @ObservedObject var viewModel: EditorViewModel
+
+    var body: some View {
+        HStack(spacing: 10) {
+            Image(decorative: image, scale: 2.0)
+                .resizable()
+                .aspectRatio(contentMode: .fit)
+                .frame(width: 44, height: 34)
+                .background(
+                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                        .fill(Color.primary.opacity(0.08))
+                )
+                .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+
+            VStack(alignment: .leading, spacing: 1) {
+                Text(L10n.tr("editor.subject_lift.extracted_title"))
+                    .font(.system(size: 11.5, weight: .semibold))
+                Text("\(image.width) × \(image.height) px")
+                    .font(.system(size: 10, design: .monospaced))
+                    .foregroundStyle(.secondary)
+            }
+
+            Divider().frame(height: 22)
+
+            Button {
+                viewModel.copyLiftedSubject()
+            } label: {
+                Label(L10n.tr("editor.subject_lift.copy_png"), systemImage: "doc.on.clipboard")
+                    .font(.system(size: 11, weight: .medium))
+            }
+            .buttonStyle(.borderedProminent)
+            .controlSize(.small)
+
+            Button {
+                viewModel.pinLiftedSubject()
+            } label: {
+                Label(L10n.tr("editor.subject_lift.pin"), systemImage: "pin")
+                    .font(.system(size: 11))
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.small)
+
+            Button {
+                viewModel.applyLiftedSubjectToCanvas()
+            } label: {
+                Label(L10n.tr("editor.subject_lift.insert_to_canvas"), systemImage: "plus.square.on.square")
+                    .font(.system(size: 11))
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.small)
+
+            Button {
+                viewModel.dismissLiftedSubject()
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.system(size: 10, weight: .semibold))
+            }
+            .buttonStyle(.plain)
+            .foregroundStyle(.secondary)
+            .padding(.leading, 2)
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
+        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .strokeBorder(Color.primary.opacity(0.16), lineWidth: 1)
+        )
+        .shadow(color: Color.black.opacity(0.22), radius: 12, y: 5)
     }
 }
 
@@ -117,12 +239,12 @@ struct EditorTopToolbarView: View {
                 Divider().frame(height: 18).padding(.horizontal, 2)
 
                 toolbarButton(systemImage: "arrow.uturn.backward", tooltip: L10n.tr("editor.toolbar.undo")) {
-                    viewModel.session.undo()
+                    viewModel.undo()
                 }
                 .disabled(!viewModel.canUndo)
 
                 toolbarButton(systemImage: "arrow.uturn.forward", tooltip: L10n.tr("editor.toolbar.redo")) {
-                    viewModel.session.redo()
+                    viewModel.redo()
                 }
                 .disabled(!viewModel.canRedo)
             }
@@ -132,46 +254,56 @@ struct EditorTopToolbarView: View {
             Divider().frame(height: 20).padding(.horizontal, 1)
 
             // Scrollable Instruments Strip
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 1) {
-                    ForEach(Self.drawingTools, id: \.self) { tool in
-                        if tool == .conceal {
-                            concealBlurEraseButton
-                            mosaicToolButton
-                        } else {
-                            instrumentButton(for: tool)
-                        }
-                    }
+            ScrollView(.horizontal, showsIndicators: true) {
+                HStack(spacing: 4) {
+                    instrumentButton(for: .select)
+                    toolMenu(tools: [.rectangle, .oval, .line, .arrow, .polyline], fallbackSymbol: "square.on.square")
+                    toolMenu(tools: [.text, .callout, .keycap], fallbackSymbol: "textformat")
+                    toolMenu(tools: [.freehand, .highlighter], fallbackSymbol: "scribble")
+                    concealBlurEraseButton
+                    mosaicToolButton
+                    toolMenu(tools: [.spotlight, .counter, .magnifier, .watermark], fallbackSymbol: "sparkles")
 
                     Divider().frame(height: 18).padding(.horizontal, 2)
 
-                    Menu {
-                        Button(L10n.tr("ocr.mode.plain_text")) {
-                            viewModel.runOCR()
-                        }
-                        Button(L10n.tr("ocr.mode.markdown_table")) {
-                            viewModel.runStructuredOCR(mode: .markdownTable)
-                        }
-                        Button(L10n.tr("ocr.mode.code_block")) {
-                            viewModel.runStructuredOCR(mode: .codeBlock)
-                        }
+                    Button {
+                        viewModel.toggleStructuredOCRPopover()
                     } label: {
-                        Image(systemName: "text.viewfinder")
-                            .font(.system(size: 12, weight: .medium))
-                            .frame(width: 18, height: 20)
-                    } primaryAction: {
-                        viewModel.runOCR()
+                        Group {
+                            if viewModel.isRunningStructuredOCR {
+                                ProgressView()
+                                    .controlSize(.mini)
+                            } else {
+                                Image(systemName: "text.viewfinder")
+                                    .font(.system(size: 12, weight: .medium))
+                            }
+                        }
+                        .frame(width: 18, height: 20)
                     }
-                    .menuStyle(.borderlessButton)
-                    .fixedSize()
+                    .buttonStyle(BSToolbarIconButtonStyle(isSelected: viewModel.isStructuredOCRPopoverPresented, compact: true))
                     .help(L10n.tr("editor.toolbar.ocr_help"))
-
-                    toolbarButton(systemImage: "eye.slash.circle", tooltip: L10n.tr("editor.toolbar.auto_redact_help")) {
-                        viewModel.performAutoRedaction()
+                    .popover(isPresented: $viewModel.isStructuredOCRPopoverPresented, arrowEdge: .bottom) {
+                        StructuredOCRPopoverView(viewModel: viewModel)
                     }
 
-                    toolbarButton(systemImage: "scissors", tooltip: L10n.tr("editor.toolbar.subject_lift_help")) {
-                        viewModel.performSubjectLift()
+                    Button {
+                        viewModel.toggleAutoRedactPopover()
+                    } label: {
+                        Group {
+                            if viewModel.isScanningRedaction {
+                                ProgressView()
+                                    .controlSize(.mini)
+                            } else {
+                                Image(systemName: "eye.slash.circle")
+                                    .font(.system(size: 12, weight: .medium))
+                            }
+                        }
+                        .frame(width: 18, height: 20)
+                    }
+                    .buttonStyle(BSToolbarIconButtonStyle(isSelected: viewModel.isAutoRedactPopoverPresented, compact: true))
+                    .help(L10n.tr("editor.toolbar.auto_redact_help"))
+                    .popover(isPresented: $viewModel.isAutoRedactPopoverPresented, arrowEdge: .bottom) {
+                        AutoRedactionPopoverView(viewModel: viewModel)
                     }
 
                     toolbarButton(
@@ -182,16 +314,74 @@ struct EditorTopToolbarView: View {
                         viewModel.toggleBackdropInspector()
                     }
 
-                    toolbarButton(systemImage: "photo.badge.plus", tooltip: L10n.tr("editor.toolbar.add_capture_help")) {
-                        viewModel.addCapture()
+                    // Overflow menu for secondary tools so the bar fits cleanly on compact (820pt) windows
+                    Menu {
+                        Button {
+                            viewModel.liftSubjectForPreview()
+                        } label: {
+                            Label(
+                                L10n.tr(viewModel.isLiftingSubject ? "editor.subject_lift.extracting" : "editor.toolbar.subject_lift_help"),
+                                systemImage: "scissors"
+                            )
+                        }
+                        .disabled(viewModel.isLiftingSubject)
+
+                        Button {
+                            viewModel.addCapture()
+                        } label: {
+                            Label(L10n.tr("editor.toolbar.add_capture_help"), systemImage: "photo.badge.plus")
+                        }
+
+                        Button {
+                            viewModel.openCurrentDocumentInNewWindow()
+                        } label: {
+                            Label(L10n.tr("editor.toolbar.open_in_new_window"), systemImage: "macwindow.badge.plus")
+                        }
+
+                        Divider()
+
+                        Button {
+                            viewModel.runOCR()
+                        } label: {
+                            Label(L10n.tr("editor.toolbar.quick_plain_ocr"), systemImage: "text.viewfinder")
+                        }
+
+                        Button {
+                            viewModel.copyBase64()
+                        } label: {
+                            Label(L10n.tr("main_menu.file.copy_base64"), systemImage: "chevron.left.forwardslash.chevron.right")
+                        }
+
+                        Button {
+                            viewModel.printCurrentImage()
+                        } label: {
+                            Label(L10n.tr("main_menu.file.print"), systemImage: "printer")
+                        }
+                    } label: {
+                        Group {
+                            if viewModel.isLiftingSubject {
+                                ProgressView()
+                                    .controlSize(.mini)
+                            } else {
+                                Image(systemName: "ellipsis.circle")
+                                    .font(.system(size: 12, weight: .medium))
+                            }
+                        }
+                        .frame(width: 18, height: 20)
+                    }
+                    .menuStyle(.borderlessButton)
+                    .fixedSize()
+                    .help(L10n.tr("editor.toolbar.more_tools_help"))
+
+                    toolbarButton(systemImage: "square.3.layers.3d", isSelected: viewModel.isLayerPanelVisible, tooltip: L10n.tr("editor.toolbar.layers")) {
+                        viewModel.isLayerPanelVisible.toggle()
+                    }
+                    toolbarButton(systemImage: "command", tooltip: L10n.tr("editor.toolbar.commands")) {
+                        viewModel.isCommandPalettePresented = true
                     }
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
-
-            // Info Group (Color Helper, Zoom, Size/PX-PT)
-            infoGroup
-                .layoutPriority(1)
 
             Divider().frame(height: 20).padding(.horizontal, 1)
 
@@ -199,10 +389,36 @@ struct EditorTopToolbarView: View {
             exportGroup
                 .layoutPriority(1)
         }
-        .padding(.horizontal, 8)
+        .padding(.leading, BSTheme.titlebarTrafficLightSafeWidth)
+        .padding(.trailing, 8)
         .frame(height: BSTheme.toolbarHeight)
         .background(BSVisualEffectView(material: .headerView, blendingMode: .withinWindow))
         .environment(\.locale, localization.resolvedLanguage.locale)
+    }
+
+    private func toolMenu(tools: [ToolType], fallbackSymbol: String) -> some View {
+        let selected = tools.first { viewModel.activeTool == $0 }
+        let symbol = selected?.systemImageName ?? fallbackSymbol
+        return Menu {
+            ForEach(tools, id: \.self) { tool in
+                Button {
+                    viewModel.selectTool(tool)
+                } label: {
+                    Label(tool.displayName, systemImage: tool.systemImageName)
+                }
+            }
+            Divider()
+            Button(L10n.tr("editor.toolbar.lock_tool")) {
+                viewModel.lockTool(selected ?? tools[0])
+            }
+        } label: {
+            Image(systemName: symbol)
+                .font(.system(size: 12.5, weight: selected == nil ? .regular : .semibold))
+                .frame(width: 22, height: 20)
+        }
+        .menuStyle(.borderlessButton)
+        .fixedSize()
+        .help(tools.map(\.displayName).joined(separator: " / "))
     }
 
     private func instrumentButton(for tool: ToolType) -> some View {
@@ -261,92 +477,6 @@ struct EditorTopToolbarView: View {
         .help(tooltip)
     }
 
-    // MARK: - Info Group (`viewInfoGroup`)
-
-    private var infoGroup: some View {
-        HStack(spacing: 4) {
-            // Color Helper + WCAG/APCA Contrast Pill
-            Button {
-                viewModel.isColorPopoverPresented.toggle()
-            } label: {
-                HStack(spacing: 5) {
-                    RoundedRectangle(cornerRadius: 3, style: .continuous)
-                        .fill(viewModel.hoveredColor.swiftUIColor)
-                        .frame(width: 13, height: 13)
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 3, style: .continuous)
-                                .strokeBorder(Color.primary.opacity(0.25), lineWidth: 0.75)
-                        )
-                    Text(viewModel.formattedHoveredColor)
-                        .font(.system(size: 10.5, weight: .medium, design: .monospaced))
-                        .lineLimit(1)
-                        .fixedSize(horizontal: true, vertical: false)
-                }
-                .padding(.horizontal, 6)
-                .padding(.vertical, 4)
-                .background(
-                    RoundedRectangle(cornerRadius: BSTheme.cornerRadiusSmall, style: .continuous)
-                        .fill(Color.primary.opacity(0.06))
-                )
-                .contentShape(RoundedRectangle(cornerRadius: BSTheme.cornerRadiusSmall, style: .continuous))
-            }
-            .buttonStyle(.plain)
-            .fixedSize(horizontal: true, vertical: false)
-            .help(L10n.tr("editor.toolbar.color_helper_help"))
-            .popover(isPresented: $viewModel.isColorPopoverPresented, arrowEdge: .bottom) {
-                ColorHelperPopoverView(viewModel: viewModel)
-            }
-
-            // Zoom Pill
-            Button {
-                viewModel.isZoomPopoverPresented.toggle()
-            } label: {
-                Text(viewModel.formattedZoomPercentage)
-                    .font(.system(size: 10.5, weight: .medium, design: .monospaced))
-                    .lineLimit(1)
-                    .fixedSize(horizontal: true, vertical: false)
-                    .padding(.horizontal, 6)
-                    .padding(.vertical, 4)
-                    .background(
-                        RoundedRectangle(cornerRadius: BSTheme.cornerRadiusSmall, style: .continuous)
-                            .fill(Color.primary.opacity(0.06))
-                    )
-                    .contentShape(RoundedRectangle(cornerRadius: BSTheme.cornerRadiusSmall, style: .continuous))
-            }
-            .buttonStyle(.plain)
-            .fixedSize(horizontal: true, vertical: false)
-            .help(L10n.tr("editor.toolbar.zoom_help"))
-            .popover(isPresented: $viewModel.isZoomPopoverPresented, arrowEdge: .bottom) {
-                ZoomPopoverView(viewModel: viewModel)
-            }
-
-            // Size & Resize / PX-PT Pill
-            Button {
-                viewModel.syncResizeFieldsFromDocument()
-                viewModel.isResizePopoverPresented.toggle()
-            } label: {
-                Text(viewModel.formattedSizeString)
-                    .font(.system(size: 10.5, weight: .medium, design: .monospaced))
-                    .lineLimit(1)
-                    .fixedSize(horizontal: true, vertical: false)
-                    .padding(.horizontal, 6)
-                    .padding(.vertical, 4)
-                    .background(
-                        RoundedRectangle(cornerRadius: BSTheme.cornerRadiusSmall, style: .continuous)
-                            .fill(Color.primary.opacity(0.06))
-                    )
-                    .contentShape(RoundedRectangle(cornerRadius: BSTheme.cornerRadiusSmall, style: .continuous))
-            }
-            .buttonStyle(.plain)
-            .fixedSize(horizontal: true, vertical: false)
-            .help(L10n.tr("editor.toolbar.size_help", viewModel.sizeDescription))
-            .popover(isPresented: $viewModel.isResizePopoverPresented, arrowEdge: .bottom) {
-                ResizePopoverView(viewModel: viewModel)
-            }
-        }
-        .fixedSize(horizontal: true, vertical: false)
-    }
-
     // MARK: - Export & Drag-Out Group (`scExportButtons` + `btnDragOut`)
 
     private var exportGroup: some View {
@@ -367,8 +497,18 @@ struct EditorTopToolbarView: View {
                 viewModel.copyImage()
             }
 
-            toolbarButton(systemImage: "square.and.arrow.down", tooltip: L10n.tr("editor.toolbar.save_help")) {
-                viewModel.saveImage()
+            // Export & Save Popover (mutually exclusive with Backdrop/Resize/OCR/AutoRedact)
+            Button {
+                viewModel.toggleExportPopover()
+            } label: {
+                Image(systemName: "square.and.arrow.down")
+                    .font(.system(size: 12, weight: .medium))
+                    .frame(width: 18, height: 20)
+            }
+            .buttonStyle(BSToolbarIconButtonStyle(isSelected: viewModel.isExportPopoverPresented, compact: true))
+            .help(L10n.tr("editor.toolbar.save_help"))
+            .popover(isPresented: $viewModel.isExportPopoverPresented, arrowEdge: .bottom) {
+                ExportPopoverView(viewModel: viewModel)
             }
 
             ZStack {
@@ -403,6 +543,26 @@ struct EditorTopToolbarView: View {
                 )
             }
             .frame(width: 26, height: 24)
+
+            // Icon + Text Action: 【保存】 to a user-selected folder
+            Button {
+                viewModel.promptAndSaveToFolder()
+            } label: {
+                HStack(spacing: 4) {
+                    Image(systemName: "folder.badge.plus")
+                        .font(.system(size: 12, weight: .semibold))
+                    Text(L10n.tr("editor.toolbar.save_to_folder"))
+                        .font(.system(size: 11.5, weight: .semibold))
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
+                }
+                .padding(.horizontal, 3)
+                .frame(height: 20)
+            }
+            .buttonStyle(BSToolbarIconButtonStyle(compact: true))
+            .padding(.leading, 4)
+            .fixedSize(horizontal: true, vertical: false)
+            .help(L10n.tr("editor.toolbar.save_to_folder_help"))
 
             // Rightmost Icon + Text Primary Action: 【完成并复制剪切板】
             Button {
@@ -524,6 +684,18 @@ struct EditorSubToolbarView: View {
     @ObservedObject private var localization = LocalizationManager.shared
 
     private static let fontSizePresets: [Int] = [12, 14, 18, 24, 32, 48, 64]
+    private static let quickFontSizePresets: [Int] = [14, 18, 24, 32]
+    private static let borderWidthPresets: [(label: String, width: CGFloat)] = [
+        ("S", 2),
+        ("M", 4),
+        ("L", 8),
+        ("XL", 14)
+    ]
+    private static let opacityPresets: [(label: String, value: CGFloat)] = [
+        ("25%", 0.25),
+        ("50%", 0.50),
+        ("100%", 1.0)
+    ]
 
     var body: some View {
         let contextTool = viewModel.subToolbarContextTool
@@ -560,6 +732,9 @@ struct EditorSubToolbarView: View {
                 toolSpecificControls(for: contextTool)
 
                 if viewModel.selectedAnnotation != nil {
+                    Divider().frame(height: 16)
+                    layerOrderControls
+                    alignDistributeMenu
                     Divider().frame(height: 16)
                     Button(role: .destructive) {
                         viewModel.session.deleteSelectedAnnotation()
@@ -607,25 +782,19 @@ struct EditorSubToolbarView: View {
     }
 
     private var colorSwatchesControl: some View {
-        HStack(spacing: 3) {
+        HStack(spacing: 2) {
             ForEach(BSColor.defaultPalette, id: \.self) { swatch in
-                let isSelected = viewModel.style.strokeColor.hexString == swatch.hexString
-                Button {
-                    viewModel.setStrokeColor(swatch)
-                } label: {
-                    Circle()
-                        .fill(swatch.swiftUIColor)
-                        .frame(width: 14, height: 14)
-                        .overlay(
-                            Circle()
-                                .strokeBorder(
-                                    isSelected ? Color.accentColor : Color.primary.opacity(0.24),
-                                    lineWidth: isSelected ? 2 : 0.8
-                                )
-                        )
-                        .contentShape(Circle())
+                colorSwatchButton(swatch)
+            }
+
+            if !viewModel.recentColors.isEmpty {
+                Divider().frame(height: 14).padding(.horizontal, 2)
+                HStack(spacing: 1) {
+                    ForEach(viewModel.recentColors, id: \.self) { recent in
+                        colorSwatchButton(recent)
+                            .help(L10n.tr("editor.sub.recent_colors_help"))
+                    }
                 }
-                .buttonStyle(.plain)
             }
 
             ColorPicker(
@@ -644,6 +813,27 @@ struct EditorSubToolbarView: View {
             .help(L10n.tr("editor.sub.color_wheel_help"))
         }
         .fixedSize(horizontal: true, vertical: false)
+    }
+
+    private func colorSwatchButton(_ swatch: BSColor) -> some View {
+        let isSelected = viewModel.style.strokeColor.hexString.caseInsensitiveCompare(swatch.hexString) == .orderedSame
+        return Button {
+            viewModel.setStrokeColor(swatch)
+        } label: {
+            Circle()
+                .fill(swatch.swiftUIColor)
+                .frame(width: 14, height: 14)
+                .overlay(
+                    Circle()
+                        .strokeBorder(
+                            isSelected ? Color.accentColor : Color.primary.opacity(0.24),
+                            lineWidth: isSelected ? 2 : 0.8
+                        )
+                )
+                .frame(width: 20, height: 20)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
     }
 
     private func sizeSliderControl(label: String) -> some View {
@@ -700,8 +890,16 @@ struct EditorSubToolbarView: View {
             Text("\(Int(resolved.rounded())) px")
                 .font(.system(size: 10, design: .monospaced))
                 .foregroundStyle(.secondary)
-                .frame(minWidth: 30, alignment: .trailing)
+                .frame(minWidth: 28, alignment: .trailing)
                 .fixedSize(horizontal: true, vertical: false)
+            HStack(spacing: 2) {
+                ForEach(Self.borderWidthPresets, id: \.label) { preset in
+                    let active = abs(resolved - preset.width) < 0.5
+                    quickPresetChip(preset.label, isActive: active) {
+                        viewModel.setBorderWidth(preset.width)
+                    }
+                }
+            }
         }
         .fixedSize(horizontal: true, vertical: false)
         .help(L10n.tr("editor.sub.border_width_help", label))
@@ -731,8 +929,16 @@ struct EditorSubToolbarView: View {
             Text("\(Int(percentage))%")
                 .font(.system(size: 10, design: .monospaced))
                 .foregroundStyle(.secondary)
-                .frame(minWidth: 30, alignment: .trailing)
+                .frame(minWidth: 28, alignment: .trailing)
                 .fixedSize(horizontal: true, vertical: false)
+            HStack(spacing: 2) {
+                ForEach(Self.opacityPresets, id: \.label) { preset in
+                    let active = abs(viewModel.style.opacity - preset.value) < 0.03
+                    quickPresetChip(preset.label, isActive: active) {
+                        viewModel.setOpacity(preset.value)
+                    }
+                }
+            }
         }
         .fixedSize(horizontal: true, vertical: false)
         .help(L10n.tr("editor.sub.opacity_help"))
@@ -781,9 +987,35 @@ struct EditorSubToolbarView: View {
             .menuStyle(.borderlessButton)
             .fixedSize(horizontal: true, vertical: false)
             .help(L10n.tr("editor.sub.font_presets_help"))
+
+            HStack(spacing: 2) {
+                ForEach(Self.quickFontSizePresets, id: \.self) { preset in
+                    let active = Int(resolved.rounded()) == preset
+                    quickPresetChip("\(preset)", isActive: active) {
+                        viewModel.setFontSize(CGFloat(preset))
+                    }
+                }
+            }
         }
         .fixedSize(horizontal: true, vertical: false)
         .help(L10n.tr("editor.sub.font_size_help"))
+    }
+
+    private func quickPresetChip(_ title: String, isActive: Bool, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Text(title)
+                .font(.system(size: 9.5, weight: isActive ? .semibold : .medium, design: .monospaced))
+                .padding(.horizontal, 4)
+                .padding(.vertical, 2)
+                .background(
+                    RoundedRectangle(cornerRadius: 4, style: .continuous)
+                        .fill(isActive ? Color.accentColor.opacity(0.22) : Color.primary.opacity(0.06))
+                )
+                .foregroundStyle(isActive ? Color.accentColor : Color.secondary)
+                .contentShape(RoundedRectangle(cornerRadius: 4, style: .continuous))
+        }
+        .buttonStyle(.plain)
+        .fixedSize(horizontal: true, vertical: false)
     }
 
     private var mosaicGranularityControl: some View {
@@ -904,6 +1136,19 @@ struct EditorSubToolbarView: View {
             opacitySliderControl
             Divider().frame(height: 16)
             fillModePicker
+            if viewModel.style.fillMode == .transparent {
+                Toggle(
+                    L10n.tr("editor.sub.text_outline"),
+                    isOn: Binding(
+                        get: { viewModel.style.hasTextOutline },
+                        set: { viewModel.setTextOutline($0) }
+                    )
+                )
+                .toggleStyle(.checkbox)
+                .font(.system(size: 11))
+                .fixedSize(horizontal: true, vertical: false)
+                .help(L10n.tr("editor.sub.text_outline_help"))
+            }
             Picker(
                 L10n.tr("editor.sub.alignment"),
                 selection: Binding(
@@ -1038,6 +1283,21 @@ struct EditorSubToolbarView: View {
 
         case .counter:
             opacitySliderControl
+            Divider().frame(height: 16)
+            Picker(
+                "",
+                selection: Binding(
+                    get: { viewModel.counterUseAlphabeticSequence },
+                    set: { viewModel.setCounterUseAlphabeticSequence($0) }
+                )
+            ) {
+                Text(L10n.tr("editor.sub.counter_seq_num")).tag(false)
+                Text(L10n.tr("editor.sub.counter_seq_alpha")).tag(true)
+            }
+            .labelsHidden()
+            .pickerStyle(.segmented)
+            .controlSize(.small)
+            .frame(width: 72)
             Divider().frame(height: 16)
             HStack(spacing: 5) {
                 Text(L10n.tr("editor.sub.label"))
@@ -1184,5 +1444,261 @@ struct EditorSubToolbarView: View {
             }
         }
         .fixedSize(horizontal: true, vertical: false)
+    }
+
+    private var layerOrderControls: some View {
+        HStack(spacing: 1) {
+            Button {
+                viewModel.bringSelectedToFront()
+            } label: {
+                Image(systemName: "square.3.layers.3d.top.filled")
+                    .font(.system(size: 11))
+                    .frame(width: 18, height: 20)
+            }
+            .buttonStyle(BSToolbarIconButtonStyle(compact: true))
+            .help(L10n.tr("editor.sub.layer.bring_to_front"))
+
+            Button {
+                viewModel.bringSelectedForward()
+            } label: {
+                Image(systemName: "square.2.layers.3d.top.filled")
+                    .font(.system(size: 11))
+                    .frame(width: 18, height: 20)
+            }
+            .buttonStyle(BSToolbarIconButtonStyle(compact: true))
+            .help(L10n.tr("editor.sub.layer.bring_forward"))
+
+            Button {
+                viewModel.sendSelectedBackward()
+            } label: {
+                Image(systemName: "square.2.layers.3d.bottom.filled")
+                    .font(.system(size: 11))
+                    .frame(width: 18, height: 20)
+            }
+            .buttonStyle(BSToolbarIconButtonStyle(compact: true))
+            .help(L10n.tr("editor.sub.layer.send_backward"))
+
+            Button {
+                viewModel.sendSelectedToBack()
+            } label: {
+                Image(systemName: "square.3.layers.3d.bottom.filled")
+                    .font(.system(size: 11))
+                    .frame(width: 18, height: 20)
+            }
+            .buttonStyle(BSToolbarIconButtonStyle(compact: true))
+            .help(L10n.tr("editor.sub.layer.send_to_back"))
+        }
+        .fixedSize(horizontal: true, vertical: false)
+    }
+
+    private var alignDistributeMenu: some View {
+        let canAlign = viewModel.selectedAnnotationCount >= 2
+        let canDistribute = viewModel.selectedAnnotationCount >= 3
+        return Menu {
+            Section(L10n.tr("editor.sub.align.section")) {
+                Button {
+                    viewModel.alignSelectedAnnotations(.left)
+                } label: {
+                    Label(L10n.tr("editor.sub.align.left"), systemImage: "align.horizontal.left")
+                }
+                Button {
+                    viewModel.alignSelectedAnnotations(.centerHorizontal)
+                } label: {
+                    Label(L10n.tr("editor.sub.align.center_h"), systemImage: "align.horizontal.center")
+                }
+                Button {
+                    viewModel.alignSelectedAnnotations(.right)
+                } label: {
+                    Label(L10n.tr("editor.sub.align.right"), systemImage: "align.horizontal.right")
+                }
+                Divider()
+                Button {
+                    viewModel.alignSelectedAnnotations(.top)
+                } label: {
+                    Label(L10n.tr("editor.sub.align.top"), systemImage: "align.vertical.top")
+                }
+                Button {
+                    viewModel.alignSelectedAnnotations(.centerVertical)
+                } label: {
+                    Label(L10n.tr("editor.sub.align.center_v"), systemImage: "align.vertical.center")
+                }
+                Button {
+                    viewModel.alignSelectedAnnotations(.bottom)
+                } label: {
+                    Label(L10n.tr("editor.sub.align.bottom"), systemImage: "align.vertical.bottom")
+                }
+            }
+            .disabled(!canAlign)
+
+            Divider()
+
+            Section(L10n.tr("editor.sub.distribute.section")) {
+                Button {
+                    viewModel.distributeSelectedAnnotations(.horizontal)
+                } label: {
+                    Label(L10n.tr("editor.sub.distribute.horizontal"), systemImage: "distribute.horizontal.center")
+                }
+                Button {
+                    viewModel.distributeSelectedAnnotations(.vertical)
+                } label: {
+                    Label(L10n.tr("editor.sub.distribute.vertical"), systemImage: "distribute.vertical.center")
+                }
+            }
+            .disabled(!canDistribute)
+        } label: {
+            Image(systemName: "align.horizontal.left")
+                .font(.system(size: 11))
+                .frame(width: 18, height: 20)
+        }
+        .menuStyle(.borderlessButton)
+        .fixedSize()
+        .disabled(!canAlign)
+        .opacity(canAlign ? 1.0 : 0.45)
+        .help(L10n.tr("editor.sub.align_distribute_help"))
+    }
+}
+
+// MARK: - Bottom Status Bar (28pt)
+
+struct EditorStatusBarView: View {
+    @ObservedObject var viewModel: EditorViewModel
+    @ObservedObject private var localization = LocalizationManager.shared
+
+    var body: some View {
+        HStack(spacing: 8) {
+            // Canvas / Selection Size & Resize Popover
+            Button {
+                viewModel.toggleResizePopover()
+            } label: {
+                HStack(spacing: 4) {
+                    Image(systemName: "aspectratio")
+                        .font(.system(size: 10, weight: .medium))
+                        .foregroundStyle(.secondary)
+                    Text(viewModel.formattedSizeString)
+                        .font(.system(size: 10.5, weight: .medium, design: .monospaced))
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
+                }
+                .padding(.horizontal, 6)
+                .padding(.vertical, 3)
+                .background(
+                    RoundedRectangle(cornerRadius: 5, style: .continuous)
+                        .fill(viewModel.isResizePopoverPresented ? Color.accentColor.opacity(0.18) : Color.primary.opacity(0.06))
+                )
+                .contentShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
+            }
+            .buttonStyle(.plain)
+            .fixedSize(horizontal: true, vertical: false)
+            .help(L10n.tr("editor.toolbar.size_help", viewModel.sizeDescription))
+            .popover(isPresented: $viewModel.isResizePopoverPresented, arrowEdge: .top) {
+                ResizePopoverView(viewModel: viewModel)
+            }
+
+            Divider().frame(height: 14)
+
+            // Hovered Pixel Color & Contrast Checker Popover
+            Button {
+                viewModel.toggleColorPopover()
+            } label: {
+                HStack(spacing: 5) {
+                    RoundedRectangle(cornerRadius: 3, style: .continuous)
+                        .fill(viewModel.hoveredColor.swiftUIColor)
+                        .frame(width: 12, height: 12)
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 3, style: .continuous)
+                                .strokeBorder(Color.primary.opacity(0.25), lineWidth: 0.75)
+                        )
+                    Text(viewModel.formattedHoveredColor)
+                        .font(.system(size: 10.5, weight: .medium, design: .monospaced))
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
+                }
+                .padding(.horizontal, 6)
+                .padding(.vertical, 3)
+                .background(
+                    RoundedRectangle(cornerRadius: 5, style: .continuous)
+                        .fill(viewModel.isColorPopoverPresented ? Color.accentColor.opacity(0.18) : Color.primary.opacity(0.06))
+                )
+                .contentShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
+            }
+            .buttonStyle(.plain)
+            .fixedSize(horizontal: true, vertical: false)
+            .help(L10n.tr("editor.toolbar.color_helper_help"))
+            .popover(isPresented: $viewModel.isColorPopoverPresented, arrowEdge: .top) {
+                ColorHelperPopoverView(viewModel: viewModel)
+            }
+
+            if viewModel.selectedAnnotationCount > 1 {
+                Divider().frame(height: 14)
+                Text(L10n.tr("editor.status.selected_count", viewModel.selectedAnnotationCount))
+                    .font(.system(size: 10.5, weight: .medium))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
+            }
+
+            Spacer(minLength: 8)
+
+            // Logarithmic Zoom Controls (0.1x–16.0x) + Zoom Presets Popover
+            HStack(spacing: 4) {
+                Button {
+                    viewModel.zoomOut()
+                } label: {
+                    Image(systemName: "minus.magnifyingglass")
+                        .font(.system(size: 10.5, weight: .medium))
+                        .frame(width: 18, height: 18)
+                }
+                .buttonStyle(BSToolbarIconButtonStyle(compact: true))
+                .help(L10n.tr("editor.zoom.out_help"))
+
+                Slider(
+                    value: Binding(
+                        get: { EditorViewModel.zoomLevelToLogSlider(viewModel.zoomLevel) },
+                        set: { viewModel.setZoomLevel(EditorViewModel.logSliderToZoomLevel($0)) }
+                    ),
+                    in: EditorViewModel.zoomLogMin...EditorViewModel.zoomLogMax
+                )
+                .frame(width: 86)
+                .controlSize(.mini)
+                .help(L10n.tr("editor.status.zoom_slider_help"))
+
+                Button {
+                    viewModel.zoomIn()
+                } label: {
+                    Image(systemName: "plus.magnifyingglass")
+                        .font(.system(size: 10.5, weight: .medium))
+                        .frame(width: 18, height: 18)
+                }
+                .buttonStyle(BSToolbarIconButtonStyle(compact: true))
+                .help(L10n.tr("editor.zoom.in_help"))
+
+                Button {
+                    viewModel.toggleZoomPopover()
+                } label: {
+                    Text(viewModel.formattedZoomPercentage)
+                        .font(.system(size: 10.5, weight: .medium, design: .monospaced))
+                        .lineLimit(1)
+                        .frame(minWidth: 40)
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 3)
+                        .background(
+                            RoundedRectangle(cornerRadius: 5, style: .continuous)
+                                .fill(viewModel.isZoomPopoverPresented ? Color.accentColor.opacity(0.18) : Color.primary.opacity(0.06))
+                        )
+                        .contentShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
+                }
+                .buttonStyle(.plain)
+                .fixedSize(horizontal: true, vertical: false)
+                .help(L10n.tr("editor.toolbar.zoom_help"))
+                .popover(isPresented: $viewModel.isZoomPopoverPresented, arrowEdge: .top) {
+                    ZoomPopoverView(viewModel: viewModel)
+                }
+            }
+            .fixedSize(horizontal: true, vertical: false)
+        }
+        .padding(.horizontal, 10)
+        .frame(height: BSTheme.statusBarHeight)
+        .background(BSVisualEffectView(material: .headerView, blendingMode: .withinWindow))
+        .environment(\.locale, localization.resolvedLanguage.locale)
     }
 }

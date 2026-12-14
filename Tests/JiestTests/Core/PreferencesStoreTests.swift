@@ -44,11 +44,11 @@ final class PreferencesStoreTests: XCTestCase {
         XCTAssertEqual(prefs.filenameTemplate, "JIEST-%Y%m%d-%H%M%S")
 
         // Tab 3: Hotkeys (12 actions defined, unassigned by default)
-        XCTAssertEqual(HotkeyAction.allCases.count, 12)
+        XCTAssertEqual(HotkeyAction.allCases.count, 19)
         XCTAssertTrue(prefs.hotkeys.isEmpty)
 
         // Tab 4: Advanced
-        XCTAssertEqual(prefs.primaryOCRLanguage, "en-US")
+        XCTAssertEqual(prefs.primaryOCRLanguage, "auto")
         XCTAssertFalse(prefs.ocrRemoveLineBreaks)
         XCTAssertFalse(prefs.hideMenuBarIcon)
         XCTAssertFalse(prefs.dontShowSplash)

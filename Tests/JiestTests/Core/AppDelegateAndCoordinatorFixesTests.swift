@@ -182,7 +182,7 @@ final class AppDelegateAndCoordinatorFixesTests: XCTestCase {
         )
         coordinator.start(isUnitTestHost: true)
 
-        // 1. Default ON: all capture modes auto-copy screenshot to clipboard
+        // 1a. Default ON with editor opening: defers clipboard copy until editor window closes
         let captureModes: [CaptureMode] = [
             .fullscreen,
             .area,
@@ -193,6 +193,18 @@ final class AppDelegateAndCoordinatorFixesTests: XCTestCase {
             .scrollingUp,
             .delayed(seconds: 3, target: .area)
         ]
+        for (index, mode) in captureModes.enumerated() {
+            let width = 40 + index * 4
+            let height = 30 + index * 2
+            let metadata = CaptureMetadata(capturedAt: Date(), mode: mode, backingScaleFactor: 2.0)
+            let result = CaptureResult(image: makeTestImage(width: width, height: height), scaleFactor: 2.0, metadata: metadata)
+            coordinator.handleCaptureCompletion(result, mode: mode)
+
+            XCTAssertEqual(spyExport.copiedImages.count, 0, "Mode \(mode) opens editor and should defer copy until editor closes")
+        }
+
+        // 1b. Silent capture (no editor opened): auto-copies immediately to clipboard
+        store.update { $0.afterCaptureActions = [.copy] }
         for (index, mode) in captureModes.enumerated() {
             let width = 40 + index * 4
             let height = 30 + index * 2
@@ -268,7 +280,7 @@ final class AppDelegateAndCoordinatorFixesTests: XCTestCase {
         )
         coordinator.start(isUnitTestHost: true)
 
-        // 1. Default `.editor`: opens editor, no thumbnail
+        // 1. Default `.editor`: opens editor, no thumbnail, defers clipboard copy until editor closes
         XCTAssertEqual(store.preferences.areaPostAction, .editor)
         let shotEditor = CaptureResult(
             image: makeTestImage(width: 60, height: 40),
@@ -278,9 +290,9 @@ final class AppDelegateAndCoordinatorFixesTests: XCTestCase {
         coordinator.handleCaptureCompletion(shotEditor, mode: .area)
         XCTAssertEqual(spyEditor.openedDocuments.map(\.id), [shotEditor.id])
         XCTAssertTrue(spyEditor.shownThumbnails.isEmpty)
-        XCTAssertEqual(spyExport.copiedImages.count, 1)
+        XCTAssertEqual(spyExport.copiedImages.count, 0)
 
-        // 2. `.thumbnail`: shows quick preview thumbnail, does not open editor
+        // 2. `.thumbnail`: shows quick preview thumbnail, does not open editor, copies immediately
         store.update { $0.areaPostAction = .thumbnail }
         let shotThumb = CaptureResult(
             image: makeTestImage(width: 64, height: 44),
@@ -290,7 +302,7 @@ final class AppDelegateAndCoordinatorFixesTests: XCTestCase {
         coordinator.handleCaptureCompletion(shotThumb, mode: .area)
         XCTAssertEqual(spyEditor.openedDocuments.map(\.id), [shotEditor.id])
         XCTAssertEqual(spyEditor.shownThumbnails.map(\.id), [shotThumb.id])
-        XCTAssertEqual(spyExport.copiedImages.count, 2)
+        XCTAssertEqual(spyExport.copiedImages.count, 1)
 
         // 3. `.none` (不显示): shows neither editor nor thumbnail for `.area` and `.repeatArea`,
         //    while still auto-copying to clipboard and recording in session history
@@ -303,7 +315,7 @@ final class AppDelegateAndCoordinatorFixesTests: XCTestCase {
         coordinator.handleCaptureCompletion(shotNoneArea, mode: .area)
         XCTAssertEqual(spyEditor.openedDocuments.map(\.id), [shotEditor.id])
         XCTAssertEqual(spyEditor.shownThumbnails.map(\.id), [shotThumb.id])
-        XCTAssertEqual(spyExport.copiedImages.count, 3)
+        XCTAssertEqual(spyExport.copiedImages.count, 2)
         XCTAssertEqual(coordinator.lastCaptureResult?.id, shotNoneArea.id)
 
         let shotNoneRepeat = CaptureResult(
@@ -314,7 +326,7 @@ final class AppDelegateAndCoordinatorFixesTests: XCTestCase {
         coordinator.handleCaptureCompletion(shotNoneRepeat, mode: .repeatArea)
         XCTAssertEqual(spyEditor.openedDocuments.map(\.id), [shotEditor.id])
         XCTAssertEqual(spyEditor.shownThumbnails.map(\.id), [shotThumb.id])
-        XCTAssertEqual(spyExport.copiedImages.count, 4)
+        XCTAssertEqual(spyExport.copiedImages.count, 3)
 
         // 4. Non-area capture (e.g. `.fullscreen`) still opens editor when `afterCaptureActions` contains `.show`
         let shotFullscreen = CaptureResult(
@@ -334,6 +346,94 @@ final class AppDelegateAndCoordinatorFixesTests: XCTestCase {
         )
         coordinator.handleCaptureCompletion(shotForcedEdit, mode: .area, overridePostActions: [.edit])
         XCTAssertEqual(spyEditor.openedDocuments.map(\.id), [shotEditor.id, shotFullscreen.id, shotForcedEdit.id])
+    }
+
+    func testLayeredQuickMarkupAndConcealAnnotationsAreEditableAndUndoableOverUntouchedBaseImage() throws {
+        let store = PreferencesStore(userDefaults: defaults)
+        let tools = ToolsModule.makeServices(preferencesStore: store)
+        let canvas = CanvasModule.makeServices(preferencesStore: store, tools: tools)
+        let baseImage = makeTestImage(width: 200, height: 120)
+
+        let strokes: [AreaOverlayAnnotationStroke] = [
+            AreaOverlayAnnotationStroke(tool: .mosaic, start: CGPoint(x: 10, y: 10), end: CGPoint(x: 50, y: 30)),
+            AreaOverlayAnnotationStroke(tool: .rectangle, start: CGPoint(x: 60, y: 10), end: CGPoint(x: 90, y: 40), colorHex: "#FF3B30"),
+            AreaOverlayAnnotationStroke(tool: .arrow, start: CGPoint(x: 10, y: 50), end: CGPoint(x: 40, y: 55), colorHex: "#007AFF"),
+            AreaOverlayAnnotationStroke(tool: .text, start: CGPoint(x: 50, y: 50), end: CGPoint(x: 50, y: 50), colorHex: "#34C759", text: "Note")
+        ]
+        let layered = AreaMarkupCompositor.makeAnnotations(
+            from: strokes,
+            imagePixelSize: CGSize(width: 200, height: 120),
+            selectionPointSize: CGSize(width: 100, height: 60)
+        )
+        XCTAssertEqual(layered.count, 4)
+
+        let capture = CaptureResult(
+            image: baseImage,
+            scaleFactor: 2.0,
+            metadata: CaptureMetadata(capturedAt: Date(), mode: .area, backingScaleFactor: 2.0),
+            initialAnnotations: layered
+        )
+        let doc = ScreenshotDocument(captureResult: capture)
+        XCTAssertEqual(doc.annotations.count, 4)
+        XCTAssertEqual(doc.baseImage.width, 200)
+
+        let session = canvas.sessionProvider.makeSession(for: doc, defaultStyle: AnnotationStyle(), measurementUnit: .pixels, snapToObjects: true, tools: tools)
+        XCTAssertTrue(session.canUndo, "Initial layered annotations should be undoable via Cmd+Z")
+
+        // Select, move, delete individual conceal object, and undo deletion
+        let mosaicID = try XCTUnwrap(session.document.annotations.first?.id)
+        session.selectedAnnotationID = mosaicID
+        session.deleteSelectedAnnotation()
+        XCTAssertEqual(session.document.annotations.count, 3)
+        session.undo()
+        XCTAssertEqual(session.document.annotations.count, 4)
+    }
+
+    func testClosingEditorWindowRasterizesAnnotationsAndCopiesToClipboardOnce() throws {
+        let store = PreferencesStore(userDefaults: defaults)
+        let tools = ToolsModule.makeServices(preferencesStore: store)
+        let canvas = CanvasModule.makeServices(preferencesStore: store, tools: tools)
+        let spyEditor = SpyEditorWindowManager()
+        let isolatedPasteboard = NSPasteboard.withUniqueName()
+        defer { isolatedPasteboard.releaseGlobally() }
+        let spyExport = SpyExportAndClipboardService(
+            backing: ExportAndClipboardService(
+                imageEncoding: tools.imageEncoding,
+                imageProcessing: tools.imageProcessing,
+                pasteboard: isolatedPasteboard
+            )
+        )
+        let coordinator = makeTestCoordinator(
+            store: store,
+            tools: tools,
+            editor: spyEditor,
+            exportClipboard: spyExport
+        )
+        coordinator.start(isUnitTestHost: true)
+
+        let baseImage = makeTestImage(width: 160, height: 100)
+        let rectAnn = Annotation(
+            kind: .rectangle(rect: CGRect(x: 20, y: 20, width: 60, height: 40)),
+            style: AnnotationStyle(strokeColor: .annotationRed)
+        )
+        let doc = ScreenshotDocument(baseImage: baseImage, scaleFactor: 2.0, annotations: [rectAnn])
+        let session = canvas.sessionProvider.makeSession(for: doc, defaultStyle: AnnotationStyle(), measurementUnit: .pixels, snapToObjects: true, tools: tools)
+        let controller = EditorWindowController(
+            session: session,
+            preferencesStore: store,
+            canvas: canvas,
+            tools: tools,
+            system: coordinator.systemServices,
+            coordinator: coordinator
+        )
+        controller.presentWindow()
+        XCTAssertEqual(spyExport.copiedImages.count, 0)
+
+        controller.closeEditorWindow()
+        controller.windowWillClose(Notification(name: NSWindow.willCloseNotification))
+        XCTAssertEqual(spyExport.copiedImages.count, 1)
+        XCTAssertEqual(spyExport.copiedImages.first?.width, 160)
+        XCTAssertEqual(spyExport.copiedImages.first?.height, 100)
     }
 
     // MARK: - Test Doubles

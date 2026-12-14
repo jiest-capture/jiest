@@ -107,9 +107,27 @@ public enum LibraryLayoutMode: String, Sendable, Codable, CaseIterable, Hashable
     }
 }
 
-/// Exactly 4 Preferences window tabs (SPEC §13).
+/// Editor window management behavior when opening new captures.
+public enum EditorWindowOpenMode: String, Sendable, Codable, CaseIterable, Hashable {
+    case singleReuse
+    case tabbed
+    case multiWindow
+
+    public var displayName: String {
+        switch self {
+        case .singleReuse: return L10n.tr("preferences.editor.window_mode.single_reuse")
+        case .tabbed: return L10n.tr("preferences.editor.window_mode.tabbed")
+        case .multiWindow: return L10n.tr("preferences.editor.window_mode.multi_window")
+        }
+    }
+}
+
+/// Preferences window tabs (SPEC §13).
 public enum PreferencesTab: String, Sendable, Codable, CaseIterable, Hashable {
     case general
+    case capture
+    case recording
+    case editor
     case saveAndExport
     case hotkeys
     case advanced
@@ -117,6 +135,9 @@ public enum PreferencesTab: String, Sendable, Codable, CaseIterable, Hashable {
     public var displayName: String {
         switch self {
         case .general: return L10n.tr("preferences.tab.general")
+        case .capture: return L10n.tr("preferences.tab.capture")
+        case .recording: return L10n.tr("preferences.tab.recording")
+        case .editor: return L10n.tr("preferences.tab.editor")
         case .saveAndExport: return L10n.tr("preferences.tab.save_export")
         case .hotkeys: return L10n.tr("preferences.tab.hotkeys")
         case .advanced: return L10n.tr("preferences.tab.advanced")
@@ -126,6 +147,9 @@ public enum PreferencesTab: String, Sendable, Codable, CaseIterable, Hashable {
     public var systemImageName: String {
         switch self {
         case .general: return "gearshape"
+        case .capture: return "viewfinder"
+        case .recording: return "record.circle"
+        case .editor: return "pencil.and.outline"
         case .saveAndExport: return "square.and.arrow.down"
         case .hotkeys: return "keyboard"
         case .advanced: return "slider.horizontal.3"
@@ -166,7 +190,78 @@ public struct S3UploadConfig: Sendable, Codable, Equatable {
     }
 }
 
-/// Global hotkey actions supported by Jiest (SPEC §12.1 + Capture Stack Staging Mode).
+/// Policy controlling when Retina (2x/3x) screenshots are downscaled to 1x logical pixels.
+public enum DownscaleRetinaPolicy: String, Sendable, Codable, CaseIterable, Hashable {
+    case global
+    case clipboardOnly
+    case uploadOnly
+    case never
+
+    public var displayName: String {
+        switch self {
+        case .global: return L10n.tr("preferences.save.downscale_policy.global")
+        case .clipboardOnly: return L10n.tr("preferences.save.downscale_policy.clipboard_only")
+        case .uploadOnly: return L10n.tr("preferences.save.downscale_policy.upload_only")
+        case .never: return L10n.tr("preferences.save.downscale_policy.never")
+        }
+    }
+
+    public var appliesToSave: Bool {
+        self == .global
+    }
+
+    public var appliesToClipboard: Bool {
+        self == .global || self == .clipboardOnly
+    }
+
+    public var appliesToUpload: Bool {
+        self == .global || self == .uploadOnly
+    }
+}
+
+/// User-defined regex rule for custom privacy redaction.
+public struct CustomRedactionRule: Sendable, Codable, Identifiable, Equatable, Hashable {
+    public let id: UUID
+    public var name: String
+    public var pattern: String
+    public var isEnabled: Bool
+    public var isCaseInsensitive: Bool
+
+    private enum CodingKeys: String, CodingKey {
+        case id
+        case name
+        case pattern
+        case isEnabled
+        case isCaseInsensitive
+    }
+
+    public init(
+        id: UUID = UUID(),
+        name: String,
+        pattern: String,
+        isEnabled: Bool = true,
+        isCaseInsensitive: Bool = true
+    ) {
+        self.id = id
+        self.name = name
+        self.pattern = pattern
+        self.isEnabled = isEnabled
+        self.isCaseInsensitive = isCaseInsensitive
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.init(
+            id: try container.decodeIfPresent(UUID.self, forKey: .id) ?? UUID(),
+            name: try container.decodeIfPresent(String.self, forKey: .name) ?? "",
+            pattern: try container.decodeIfPresent(String.self, forKey: .pattern) ?? "",
+            isEnabled: try container.decodeIfPresent(Bool.self, forKey: .isEnabled) ?? true,
+            isCaseInsensitive: try container.decodeIfPresent(Bool.self, forKey: .isCaseInsensitive) ?? true
+        )
+    }
+}
+
+/// Global hotkey actions supported by Jiest (SPEC §12.1 + Pro Workflows).
 public enum HotkeyAction: String, Sendable, Codable, CaseIterable, Hashable {
     case captureFullscreen
     case captureArea
@@ -180,6 +275,13 @@ public enum HotkeyAction: String, Sendable, Codable, CaseIterable, Hashable {
     case loadFromClipboard
     case showApp
     case toggleCaptureStack
+    case toggleRecording
+    case disableAllClickThrough
+    case openLibrary
+    case togglePinnedVisibility
+    case pinClipboard
+    case toggleRecordingPause
+    case stopRecording
 
     public var displayName: String {
         switch self {
@@ -195,6 +297,13 @@ public enum HotkeyAction: String, Sendable, Codable, CaseIterable, Hashable {
         case .loadFromClipboard: return L10n.tr("hotkey_action.load_from_clipboard")
         case .showApp: return L10n.tr("hotkey_action.show_app")
         case .toggleCaptureStack: return L10n.tr("hotkey_action.toggle_capture_stack")
+        case .toggleRecording: return L10n.tr("hotkey_action.toggle_recording")
+        case .disableAllClickThrough: return L10n.tr("hotkey_action.disable_all_click_through")
+        case .openLibrary: return L10n.tr("hotkey_action.open_library")
+        case .togglePinnedVisibility: return L10n.tr("hotkey_action.toggle_pinned_visibility")
+        case .pinClipboard: return L10n.tr("hotkey_action.pin_clipboard")
+        case .toggleRecordingPause: return L10n.tr("hotkey_action.toggle_recording_pause")
+        case .stopRecording: return L10n.tr("hotkey_action.stop_recording")
         }
     }
 }
@@ -347,9 +456,12 @@ public enum URLCommand: Sendable, Equatable {
     case uploads
     case settings(tab: PreferencesTab?)
     case setManualScrolling(enabled: Bool)
+    case librarySearch(query: String?)
+    case libraryOpen(path: String)
+    case libraryReindex(incremental: Bool)
 }
 
-/// Persisted user preferences covering all 4 Preferences tabs with Jiest defaults (SPEC §13).
+/// Persisted user preferences covering all Preferences tabs with Jiest defaults (SPEC §13).
 public struct AppPreferences: Sendable, Codable, Equatable {
     // MARK: - Tab 1: General
     public var appLanguage: AppLanguage
@@ -370,7 +482,11 @@ public struct AppPreferences: Sendable, Codable, Equatable {
     public var saveFolderPath: String
     public var saveFormat: ImageExportFormat
     public var lossyQuality: Double
-    public var downscaleRetinaTo1x: Bool
+    public var downscaleRetinaPolicy: DownscaleRetinaPolicy
+    public var downscaleRetinaTo1x: Bool {
+        get { downscaleRetinaPolicy == .global }
+        set { downscaleRetinaPolicy = newValue ? .global : .never }
+    }
     public var filenameTemplate: String
     public var s3UploadConfig: S3UploadConfig
 
@@ -401,11 +517,34 @@ public struct AppPreferences: Sendable, Codable, Equatable {
     public var defaultBackdrop: BackdropConfig
     public var sessionHistoryLimit: Int
 
-    // MARK: - M1 Enhancements
+    // MARK: - M1 & Pro Workflow Enhancements
     public var autoRedactionConfig: AutoRedactionConfig
     public var persistPinnedWindows: Bool
     public var enableBackgroundOCRIndexing: Bool
     public var saveEditableSidecar: Bool
+    public var cloudUploadConfig: CloudUploadConfig
+    public var enableSmartElementDetection: Bool
+    public var recordingConfig: RecordingConfig
+    public var areaCaptureConfirmBeforeFinish: Bool
+
+    // MARK: - AI Indexing & Privacy Governance
+    public var ocrIndexPrivacyPolicy: OCRIndexPrivacyPolicy
+    public var excludedIndexBundleIDs: [String]
+    public var enableCoreSpotlightIndexing: Bool
+    public var enableSemanticVisualIndexing: Bool
+    public var customRedactionRules: [CustomRedactionRule]
+    public var libraryAutoCleanupDays: Int
+    public var libraryMaxDiskMB: Int
+
+    // MARK: - Quick Preview, Editor Workflow & Presets
+    public var quickPreviewAutoDismissSeconds: Double
+    public var quickPreviewMaxStackCount: Int
+    public var editorWindowMode: EditorWindowOpenMode
+    public var autoCloseEditorAfterCopy: Bool
+    public var returnToSelectAfterDrawing: Bool
+    public var compactMenuBarMode: Bool
+    public var backdropPresets: [BackdropPreset]
+    public var annotationStylePresets: [AnnotationStylePreset]
 
     // MARK: - Internal Migration Markers
     private let autoCopyDefaultApplied: Bool
@@ -428,7 +567,7 @@ public struct AppPreferences: Sendable, Codable, Equatable {
         case saveFolderPath
         case saveFormat
         case lossyQuality
-        case downscaleRetinaTo1x
+        case downscaleRetinaPolicy
         case filenameTemplate
         case s3UploadConfig
         case hotkeys
@@ -456,8 +595,31 @@ public struct AppPreferences: Sendable, Codable, Equatable {
         case persistPinnedWindows
         case enableBackgroundOCRIndexing
         case saveEditableSidecar
+        case cloudUploadConfig
+        case enableSmartElementDetection
+        case recordingConfig
+        case areaCaptureConfirmBeforeFinish
+        case ocrIndexPrivacyPolicy
+        case excludedIndexBundleIDs
+        case enableCoreSpotlightIndexing
+        case enableSemanticVisualIndexing
+        case customRedactionRules
+        case libraryAutoCleanupDays
+        case libraryMaxDiskMB
+        case quickPreviewAutoDismissSeconds
+        case quickPreviewMaxStackCount
+        case editorWindowMode
+        case autoCloseEditorAfterCopy
+        case returnToSelectAfterDrawing
+        case compactMenuBarMode
+        case backdropPresets
+        case annotationStylePresets
         case autoCopyDefaultApplied
         case jiestFilenameTemplateDefaultApplied
+    }
+
+    private enum LegacyCodingKeys: String, CodingKey {
+        case downscaleRetinaTo1x
     }
 
     public init(
@@ -478,10 +640,11 @@ public struct AppPreferences: Sendable, Codable, Equatable {
         saveFormat: ImageExportFormat = .autoPngJpeg,
         lossyQuality: Double = 0.85,
         downscaleRetinaTo1x: Bool = false,
+        downscaleRetinaPolicy: DownscaleRetinaPolicy? = nil,
         filenameTemplate: String = FilenameTemplateEngine.defaultTemplate,
         s3UploadConfig: S3UploadConfig = S3UploadConfig(),
         hotkeys: [HotkeyAction: KeyCombo] = [:],
-        primaryOCRLanguage: String = "en-US",
+        primaryOCRLanguage: String = "auto",
         ocrRemoveLineBreaks: Bool = false,
         hideMenuBarIcon: Bool = false,
         dontShowSplash: Bool = false,
@@ -504,7 +667,26 @@ public struct AppPreferences: Sendable, Codable, Equatable {
         autoRedactionConfig: AutoRedactionConfig = AutoRedactionConfig(),
         persistPinnedWindows: Bool = true,
         enableBackgroundOCRIndexing: Bool = true,
-        saveEditableSidecar: Bool = true
+        saveEditableSidecar: Bool = true,
+        cloudUploadConfig: CloudUploadConfig? = nil,
+        enableSmartElementDetection: Bool = true,
+        recordingConfig: RecordingConfig = RecordingConfig(),
+        areaCaptureConfirmBeforeFinish: Bool = false,
+        ocrIndexPrivacyPolicy: OCRIndexPrivacyPolicy = .redactHighRisk,
+        excludedIndexBundleIDs: [String] = [],
+        enableCoreSpotlightIndexing: Bool = true,
+        enableSemanticVisualIndexing: Bool = true,
+        customRedactionRules: [CustomRedactionRule] = [],
+        libraryAutoCleanupDays: Int = 0,
+        libraryMaxDiskMB: Int = 0,
+        quickPreviewAutoDismissSeconds: Double = 12.0,
+        quickPreviewMaxStackCount: Int = 4,
+        editorWindowMode: EditorWindowOpenMode = .tabbed,
+        autoCloseEditorAfterCopy: Bool = false,
+        returnToSelectAfterDrawing: Bool = false,
+        compactMenuBarMode: Bool = true,
+        backdropPresets: [BackdropPreset] = BackdropPreset.builtInDefaults,
+        annotationStylePresets: [AnnotationStylePreset] = []
     ) {
         self.appLanguage = appLanguage
         self.launchAtLogin = launchAtLogin
@@ -522,7 +704,7 @@ public struct AppPreferences: Sendable, Codable, Equatable {
         self.saveFolderPath = saveFolderPath
         self.saveFormat = saveFormat
         self.lossyQuality = min(max(lossyQuality, 0.5), 1.0)
-        self.downscaleRetinaTo1x = downscaleRetinaTo1x
+        self.downscaleRetinaPolicy = downscaleRetinaPolicy ?? (downscaleRetinaTo1x ? .global : .never)
         self.filenameTemplate = filenameTemplate
         self.s3UploadConfig = s3UploadConfig
         self.hotkeys = hotkeys
@@ -550,6 +732,25 @@ public struct AppPreferences: Sendable, Codable, Equatable {
         self.persistPinnedWindows = persistPinnedWindows
         self.enableBackgroundOCRIndexing = enableBackgroundOCRIndexing
         self.saveEditableSidecar = saveEditableSidecar
+        self.cloudUploadConfig = cloudUploadConfig ?? CloudUploadConfig(s3Config: s3UploadConfig)
+        self.enableSmartElementDetection = enableSmartElementDetection
+        self.recordingConfig = recordingConfig
+        self.areaCaptureConfirmBeforeFinish = areaCaptureConfirmBeforeFinish
+        self.ocrIndexPrivacyPolicy = ocrIndexPrivacyPolicy
+        self.excludedIndexBundleIDs = excludedIndexBundleIDs
+        self.enableCoreSpotlightIndexing = enableCoreSpotlightIndexing
+        self.enableSemanticVisualIndexing = enableSemanticVisualIndexing
+        self.customRedactionRules = customRedactionRules
+        self.libraryAutoCleanupDays = max(0, libraryAutoCleanupDays)
+        self.libraryMaxDiskMB = max(0, libraryMaxDiskMB)
+        self.quickPreviewAutoDismissSeconds = max(0.0, quickPreviewAutoDismissSeconds)
+        self.quickPreviewMaxStackCount = max(1, quickPreviewMaxStackCount)
+        self.editorWindowMode = editorWindowMode
+        self.autoCloseEditorAfterCopy = autoCloseEditorAfterCopy
+        self.returnToSelectAfterDrawing = returnToSelectAfterDrawing
+        self.compactMenuBarMode = compactMenuBarMode
+        self.backdropPresets = backdropPresets
+        self.annotationStylePresets = annotationStylePresets
         self.autoCopyDefaultApplied = true
         self.jiestFilenameTemplateDefaultApplied = true
     }
@@ -566,6 +767,18 @@ public struct AppPreferences: Sendable, Codable, Equatable {
         var decodedFilenameTemplate = try container.decodeIfPresent(String.self, forKey: .filenameTemplate) ?? defaults.filenameTemplate
         if !hasJiestFilenameTemplateDefaultApplied, decodedFilenameTemplate == FilenameTemplateEngine.legacyDefaultTemplate {
             decodedFilenameTemplate = FilenameTemplateEngine.defaultTemplate
+        }
+        let decodedS3Config = try container.decodeIfPresent(S3UploadConfig.self, forKey: .s3UploadConfig) ?? defaults.s3UploadConfig
+        let decodedCloudConfig = try container.decodeIfPresent(CloudUploadConfig.self, forKey: .cloudUploadConfig)
+            ?? CloudUploadConfig(s3Config: decodedS3Config)
+        let legacyContainer = try decoder.container(keyedBy: LegacyCodingKeys.self)
+        let decodedDownscalePolicy: DownscaleRetinaPolicy
+        if let policy = try container.decodeIfPresent(DownscaleRetinaPolicy.self, forKey: .downscaleRetinaPolicy) {
+            decodedDownscalePolicy = policy
+        } else if let legacyDownscale = try legacyContainer.decodeIfPresent(Bool.self, forKey: .downscaleRetinaTo1x) {
+            decodedDownscalePolicy = legacyDownscale ? .global : .never
+        } else {
+            decodedDownscalePolicy = defaults.downscaleRetinaPolicy
         }
         self.init(
             appLanguage: try container.decodeIfPresent(AppLanguage.self, forKey: .appLanguage) ?? defaults.appLanguage,
@@ -584,9 +797,9 @@ public struct AppPreferences: Sendable, Codable, Equatable {
             saveFolderPath: try container.decodeIfPresent(String.self, forKey: .saveFolderPath) ?? defaults.saveFolderPath,
             saveFormat: try container.decodeIfPresent(ImageExportFormat.self, forKey: .saveFormat) ?? defaults.saveFormat,
             lossyQuality: try container.decodeIfPresent(Double.self, forKey: .lossyQuality) ?? defaults.lossyQuality,
-            downscaleRetinaTo1x: try container.decodeIfPresent(Bool.self, forKey: .downscaleRetinaTo1x) ?? defaults.downscaleRetinaTo1x,
+            downscaleRetinaPolicy: decodedDownscalePolicy,
             filenameTemplate: decodedFilenameTemplate,
-            s3UploadConfig: try container.decodeIfPresent(S3UploadConfig.self, forKey: .s3UploadConfig) ?? defaults.s3UploadConfig,
+            s3UploadConfig: decodedS3Config,
             hotkeys: try container.decodeIfPresent([HotkeyAction: KeyCombo].self, forKey: .hotkeys) ?? defaults.hotkeys,
             primaryOCRLanguage: try container.decodeIfPresent(String.self, forKey: .primaryOCRLanguage) ?? defaults.primaryOCRLanguage,
             ocrRemoveLineBreaks: try container.decodeIfPresent(Bool.self, forKey: .ocrRemoveLineBreaks) ?? defaults.ocrRemoveLineBreaks,
@@ -611,7 +824,26 @@ public struct AppPreferences: Sendable, Codable, Equatable {
             autoRedactionConfig: try container.decodeIfPresent(AutoRedactionConfig.self, forKey: .autoRedactionConfig) ?? defaults.autoRedactionConfig,
             persistPinnedWindows: try container.decodeIfPresent(Bool.self, forKey: .persistPinnedWindows) ?? defaults.persistPinnedWindows,
             enableBackgroundOCRIndexing: try container.decodeIfPresent(Bool.self, forKey: .enableBackgroundOCRIndexing) ?? defaults.enableBackgroundOCRIndexing,
-            saveEditableSidecar: try container.decodeIfPresent(Bool.self, forKey: .saveEditableSidecar) ?? defaults.saveEditableSidecar
+            saveEditableSidecar: try container.decodeIfPresent(Bool.self, forKey: .saveEditableSidecar) ?? defaults.saveEditableSidecar,
+            cloudUploadConfig: decodedCloudConfig,
+            enableSmartElementDetection: try container.decodeIfPresent(Bool.self, forKey: .enableSmartElementDetection) ?? defaults.enableSmartElementDetection,
+            recordingConfig: try container.decodeIfPresent(RecordingConfig.self, forKey: .recordingConfig) ?? defaults.recordingConfig,
+            areaCaptureConfirmBeforeFinish: try container.decodeIfPresent(Bool.self, forKey: .areaCaptureConfirmBeforeFinish) ?? defaults.areaCaptureConfirmBeforeFinish,
+            ocrIndexPrivacyPolicy: try container.decodeIfPresent(OCRIndexPrivacyPolicy.self, forKey: .ocrIndexPrivacyPolicy) ?? defaults.ocrIndexPrivacyPolicy,
+            excludedIndexBundleIDs: try container.decodeIfPresent([String].self, forKey: .excludedIndexBundleIDs) ?? defaults.excludedIndexBundleIDs,
+            enableCoreSpotlightIndexing: try container.decodeIfPresent(Bool.self, forKey: .enableCoreSpotlightIndexing) ?? defaults.enableCoreSpotlightIndexing,
+            enableSemanticVisualIndexing: try container.decodeIfPresent(Bool.self, forKey: .enableSemanticVisualIndexing) ?? defaults.enableSemanticVisualIndexing,
+            customRedactionRules: try container.decodeIfPresent([CustomRedactionRule].self, forKey: .customRedactionRules) ?? defaults.customRedactionRules,
+            libraryAutoCleanupDays: try container.decodeIfPresent(Int.self, forKey: .libraryAutoCleanupDays) ?? defaults.libraryAutoCleanupDays,
+            libraryMaxDiskMB: try container.decodeIfPresent(Int.self, forKey: .libraryMaxDiskMB) ?? defaults.libraryMaxDiskMB,
+            quickPreviewAutoDismissSeconds: try container.decodeIfPresent(Double.self, forKey: .quickPreviewAutoDismissSeconds) ?? defaults.quickPreviewAutoDismissSeconds,
+            quickPreviewMaxStackCount: try container.decodeIfPresent(Int.self, forKey: .quickPreviewMaxStackCount) ?? defaults.quickPreviewMaxStackCount,
+            editorWindowMode: try container.decodeIfPresent(EditorWindowOpenMode.self, forKey: .editorWindowMode) ?? defaults.editorWindowMode,
+            autoCloseEditorAfterCopy: try container.decodeIfPresent(Bool.self, forKey: .autoCloseEditorAfterCopy) ?? defaults.autoCloseEditorAfterCopy,
+            returnToSelectAfterDrawing: try container.decodeIfPresent(Bool.self, forKey: .returnToSelectAfterDrawing) ?? defaults.returnToSelectAfterDrawing,
+            compactMenuBarMode: try container.decodeIfPresent(Bool.self, forKey: .compactMenuBarMode) ?? defaults.compactMenuBarMode,
+            backdropPresets: try container.decodeIfPresent([BackdropPreset].self, forKey: .backdropPresets) ?? defaults.backdropPresets,
+            annotationStylePresets: try container.decodeIfPresent([AnnotationStylePreset].self, forKey: .annotationStylePresets) ?? defaults.annotationStylePresets
         )
     }
 

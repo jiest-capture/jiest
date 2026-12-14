@@ -23,8 +23,18 @@ internal final class WindowPickerOverlayCoordinator {
     private var overlapCycleIndex: Int = 0
     private var lastStackSignature: [CGWindowID] = []
 
+    var currentOverlapCount: Int {
+        lastStackSignature.count
+    }
+
+    var currentOverlapDisplayIndex: Int {
+        guard !lastStackSignature.isEmpty else { return 0 }
+        return (overlapCycleIndex % lastStackSignature.count) + 1
+    }
+
     private let escapeKeyMonitor = EscapeKeyMonitor()
     private var localMonitor: Any?
+    private var focusReassertTask: Task<Void, Never>?
     private var previousFrontmostApp: NSRunningApplication?
     private var didPushCursor: Bool = false
     private var continuation: CheckedContinuation<WindowInfo?, Never>?
@@ -151,6 +161,22 @@ internal final class WindowPickerOverlayCoordinator {
         NSCursor.pointingHand.push()
         didPushCursor = true
         refreshAll()
+
+        focusReassertTask = Task { @MainActor [weak self] in
+            for delayMs in [35, 95] {
+                try? await Task.sleep(for: .milliseconds(delayMs))
+                guard let self, !self.isFinished, !Task.isCancelled else { return }
+                if !CaptureRuntimeEnvironment.isUnitTestHost,
+                   (!NSApp.isActive || !self.layers.contains(where: { $0.window.isKeyWindow })) {
+                    CaptureRuntimeEnvironment.activateAppForInteractiveOverlay()
+                    let target = self.layers.first(where: { $0.display.frame.contains(self.cursorQuartz) }) ?? self.layers.first
+                    if let target {
+                        target.window.makeKeyAndOrderFront(nil)
+                        target.window.makeFirstResponder(target.view)
+                    }
+                }
+            }
+        }
     }
 
     private func installMonitors() {
@@ -190,11 +216,11 @@ internal final class WindowPickerOverlayCoordinator {
             return true
 
         case .keyDown:
-            let code = Int(event.keyCode)
-            if code == kVK_Escape {
+            if EscapeKeyMonitor.isEscapeOrCancelEvent(event) {
                 complete(with: nil)
                 return true
             }
+            let code = Int(event.keyCode)
             if code == kVK_Tab {
                 cycleOverlappingWindows(reverse: event.modifierFlags.contains(.shift))
                 return true
@@ -219,6 +245,8 @@ internal final class WindowPickerOverlayCoordinator {
     private func complete(with window: WindowInfo?) {
         guard !isFinished else { return }
         isFinished = true
+        focusReassertTask?.cancel()
+        focusReassertTask = nil
         let prevApp = previousFrontmostApp
         previousFrontmostApp = nil
         escapeKeyMonitor.stop()
@@ -322,12 +350,17 @@ internal final class WindowPickerOverlayView: NSView {
                 context.strokePath()
                 context.restoreGState()
 
-                let titleText = hovered.title.isEmpty
-                    ? hovered.ownerName
-                    : "\(hovered.ownerName) — \(hovered.title)"
+                let ownerText = Self.truncatedTitle(hovered.ownerName, maxLength: 32)
+                let windowTitle = Self.truncatedTitle(hovered.title, maxLength: 48)
+                let titleText = windowTitle.isEmpty
+                    ? ownerText
+                    : "\(ownerText) — \(windowTitle)"
                 let dims = "\(Int(hovered.frame.width.rounded())) × \(Int(hovered.frame.height.rounded()))"
+                let overlapSuffix = coord.currentOverlapCount > 1
+                    ? "  [\(coord.currentOverlapDisplayIndex)/\(coord.currentOverlapCount) · Tab]"
+                    : ""
                 _ = OverlayDrawingHelpers.drawPillBadge(
-                    text: "\(titleText)  (\(dims))",
+                    text: "\(titleText)  (\(dims))\(overlapSuffix)",
                     at: CGPoint(x: localRect.minX + 12, y: localRect.minY + 12),
                     in: context,
                     fontSize: 12,
@@ -339,13 +372,20 @@ internal final class WindowPickerOverlayView: NSView {
         if display.frame.contains(coord.cursorQuartz) {
             let hint = L10n.tr("capture_hud.window_picker.hint")
             let pillWidth = OverlayDrawingHelpers.measurePillBadgeSize(text: hint, fontSize: 11.5).width
+            let cursorLocalY = coord.cursorQuartz.y - display.frame.minY
+            let hintY = (cursorLocalY > bounds.height - 84) ? 18 : (bounds.height - 46)
             _ = OverlayDrawingHelpers.drawPillBadge(
                 text: hint,
-                at: CGPoint(x: max(16, (bounds.width - pillWidth) / 2), y: bounds.height - 46),
+                at: CGPoint(x: max(16, (bounds.width - pillWidth) / 2), y: hintY),
                 in: context,
                 fontSize: 11.5,
                 clampBounds: bounds
             )
         }
+    }
+
+    private static func truncatedTitle(_ text: String, maxLength: Int) -> String {
+        guard maxLength > 1, text.count > maxLength else { return text }
+        return String(text.prefix(maxLength - 1)) + "…"
     }
 }

@@ -31,6 +31,9 @@ public protocol ScreenCaptureServicing: AnyObject {
     /// Immediately captures the frontmost non-Jiest application window with configured `WindowBackgroundStyle`.
     func captureActiveWindow(options: CaptureOptions) async throws -> CaptureResult
 
+    /// Interactive window hover picker. Returns the selected window without capturing an image.
+    func pickWindow(options: CaptureOptions) async throws -> WindowInfo
+
     /// Interactive window hover highlight capture (or direct `windowID`) with configured `WindowBackgroundStyle`.
     func captureAnyWindow(
         windowID: CGWindowID?,
@@ -68,6 +71,13 @@ public protocol ScreenUtilityServicing: AnyObject {
     func startColorPicker(format: ColorCopyFormat) async throws -> ColorSample?
     func startPixelRuler(unit: MeasurementUnit) async throws -> PixelMeasurement?
     func sampleColor(at screenPoint: CGPoint) async throws -> BSColor
+}
+
+public extension ScreenCaptureServicing {
+    func pickWindow(options: CaptureOptions) async throws -> WindowInfo {
+        _ = options
+        throw JiestError.noWindowAvailable
+    }
 }
 
 /// Dependency container returned by `CaptureModule.makeServices(...)` in `Sources/Capture/`.

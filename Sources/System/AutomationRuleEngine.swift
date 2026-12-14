@@ -73,12 +73,15 @@ public final class AutomationRuleEngine {
             for action in rule.actions {
                 switch action {
                 case .autoRedact:
+                    let customPatterns = prefs.customRedactionRules.filter { $0.isEnabled }.map { $0.pattern }
                     if let regions = try? await coordinator.toolsServices.ocr.detectSensitiveRegions(
                         in: workingImage,
                         config: prefs.autoRedactionConfig,
-                        primaryLanguage: prefs.primaryOCRLanguage
+                        primaryLanguage: prefs.primaryOCRLanguage,
+                        customRegexPatterns: customPatterns,
+                        customKeywords: []
                     ), !regions.isEmpty {
-                        let boxes = regions.map(\.imageBoundingBox)
+                        let boxes = regions.map { $0.imageBoundingBox }
                         if let redacted = try? coordinator.toolsServices.imageProcessing.applyTextConceal(
                             to: workingImage,
                             textBoxes: boxes,

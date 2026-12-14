@@ -29,7 +29,7 @@ final class PreferencesWindowController: NSWindowController {
         self.viewModel = vm
 
         let contentRect = NSRect(origin: .zero, size: Self.defaultContentSize)
-        let window = NSWindow(
+        let window = PreferencesWindow(
             contentRect: contentRect,
             styleMask: [.titled, .closable, .miniaturizable, .resizable],
             backing: .buffered,
@@ -75,6 +75,7 @@ final class PreferencesWindowController: NSWindowController {
         }
         updateLocalizedWindowTitle()
         viewModel.loadS3SecretFromKeychain()
+        viewModel.loadGitHubTokenFromKeychain()
         viewModel.refreshHotkeyDiagnostics()
         guard !UIRuntimeEnvironment.isUnitTestHost else { return }
         NSApp.activate(ignoringOtherApps: true)
@@ -82,58 +83,159 @@ final class PreferencesWindowController: NSWindowController {
     }
 }
 
-// MARK: - Root 4-Tab View
+extension Notification.Name {
+    static let jiestPreferencesDidResignTextFocus = Notification.Name("com.jiest.preferences.didResignTextFocus")
+}
+
+/// Custom NSWindow for Preferences that resigns text-input focus when clicking outside editable text fields.
+@MainActor
+final class PreferencesWindow: NSWindow {
+    override func sendEvent(_ event: NSEvent) {
+        var shouldResignAfterEvent = false
+        if event.type == .leftMouseDown {
+            let clickedTextInput = isClickInsideEditableTextInput(event)
+            if !clickedTextInput {
+                if isTextInputResponder(firstResponder) {
+                    resignTextInputFocus()
+                }
+                shouldResignAfterEvent = true
+            }
+        }
+        super.sendEvent(event)
+        if shouldResignAfterEvent, isTextInputResponder(firstResponder) {
+            resignTextInputFocus()
+        }
+    }
+
+    private func resignTextInputFocus() {
+        if !makeFirstResponder(nil) {
+            endEditing(for: nil)
+            _ = makeFirstResponder(nil)
+        }
+        NotificationCenter.default.post(name: .jiestPreferencesDidResignTextFocus, object: self)
+    }
+
+    private func isClickInsideEditableTextInput(_ event: NSEvent) -> Bool {
+        let pointInContentSuperview = contentView?.superview?.convert(event.locationInWindow, from: nil)
+            ?? event.locationInWindow
+        let hitView = contentView?.hitTest(pointInContentSuperview)
+        return isEditableTextInputView(hitView)
+    }
+
+    private func isTextInputResponder(_ responder: NSResponder?) -> Bool {
+        if responder is NSText {
+            return true
+        }
+        if let textField = responder as? NSTextField {
+            return textField.isEditable
+        }
+        return false
+    }
+
+    private func isEditableTextInputView(_ view: NSView?) -> Bool {
+        var current = view
+        while let v = current {
+            if let textView = v as? NSTextView, textView.isEditable || textView.isFieldEditor {
+                return true
+            }
+            if let textField = v as? NSTextField, textField.isEditable {
+                return true
+            }
+            current = v.superview
+        }
+        return false
+    }
+}
+
+// MARK: - Root Sidebar Navigation View
 
 struct PreferencesRootView: View {
     @ObservedObject var viewModel: PreferencesViewModel
     @ObservedObject private var localization = LocalizationManager.shared
 
     var body: some View {
+        PreferencesSearchBar(viewModel: viewModel) {
         VStack(spacing: 0) {
-            // Crisp Native-Style Top Tab Bar (4 Exact Tabs)
-            HStack(spacing: 6) {
-                ForEach(PreferencesTab.allCases, id: \.self) { tab in
-                    PreferencesTabButton(
-                        tab: tab,
-                        isSelected: viewModel.selectedTab == tab
-                    ) {
-                        viewModel.selectedTab = tab
-                    }
-                }
-            }
-            .padding(.top, 10)
-            .padding(.bottom, 10)
-            .frame(maxWidth: .infinity)
-            .background(BSVisualEffectView(material: .headerView, blendingMode: .withinWindow))
-
             Divider()
 
-            ScrollView {
-                Group {
-                    switch viewModel.selectedTab {
-                    case .general:
-                        GeneralPreferencesTab(viewModel: viewModel)
-                    case .saveAndExport:
-                        SaveAndExportPreferencesTab(viewModel: viewModel)
-                    case .hotkeys:
-                        HotkeysPreferencesTab(viewModel: viewModel)
-                    case .advanced:
-                        AdvancedPreferencesTab(viewModel: viewModel)
+            HStack(spacing: 0) {
+                VStack(spacing: 3) {
+                    ForEach(PreferencesTab.allCases, id: \.self) { tab in
+                        PreferencesTabButton(
+                            tab: tab,
+                            isSelected: viewModel.selectedTab == tab
+                        ) {
+                            viewModel.selectedTab = tab
+                        }
+                    }
+                    Spacer()
+                }
+                .padding(.horizontal, 8)
+                .padding(.top, 10)
+                .frame(width: 172)
+                .background(BSVisualEffectView(material: .sidebar, blendingMode: .withinWindow))
+
+                Divider()
+
+                ScrollViewReader { proxy in
+                    ScrollView {
+                        Group {
+                            switch viewModel.selectedTab {
+                            case .general:
+                                GeneralPreferencesTab(viewModel: viewModel, focus: .general)
+                            case .capture:
+                                GeneralPreferencesTab(viewModel: viewModel, focus: .capture)
+                            case .recording:
+                                GeneralPreferencesTab(viewModel: viewModel, focus: .recording)
+                            case .editor:
+                                GeneralPreferencesTab(viewModel: viewModel, focus: .editor)
+                            case .saveAndExport:
+                                SaveAndExportPreferencesTab(viewModel: viewModel)
+                            case .hotkeys:
+                                HotkeysPreferencesTab(viewModel: viewModel)
+                            case .advanced:
+                                AdvancedPreferencesTab(viewModel: viewModel)
+                            }
+                        }
+                        .padding(20)
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .onChange(of: viewModel.preferenceFocusGeneration) { _, _ in
+                        scrollToFocusedPreference(proxy)
                     }
                 }
-                .padding(20)
             }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
         .environment(\.locale, localization.resolvedLanguage.locale)
         .sheet(item: $viewModel.activeConflictGuide) { context in
             HotkeyConflictGuideView(viewModel: viewModel, context: context)
         }
     }
+
+    private func scrollToFocusedPreference(_ proxy: ScrollViewProxy) {
+        let generation = viewModel.preferenceFocusGeneration
+        let itemID = viewModel.focusedPreferenceID
+        let sectionID = viewModel.focusedSectionID
+        Task { @MainActor in
+            for delay in [UInt64(40_000_000), UInt64(160_000_000)] {
+                try? await Task.sleep(nanoseconds: delay)
+                guard viewModel.preferenceFocusGeneration == generation else { return }
+                withAnimation(.easeInOut(duration: 0.25)) {
+                    if let sectionID {
+                        proxy.scrollTo(sectionID, anchor: .top)
+                    }
+                    if let itemID, itemID != sectionID {
+                        proxy.scrollTo(itemID, anchor: .center)
+                    }
+                }
+            }
+        }
+    }
 }
 
-// MARK: - Top Preferences Tab Tile Button
+// MARK: - Sidebar Preferences Tab Row Button
 
 private struct PreferencesTabButton: View {
     let tab: PreferencesTab
@@ -146,15 +248,17 @@ private struct PreferencesTabButton: View {
 
     var body: some View {
         Button(action: action) {
-            VStack(spacing: 4) {
+            HStack(spacing: 8) {
                 Image(systemName: tab.systemImageName)
-                    .font(.system(size: 16, weight: isSelected ? .semibold : .regular))
+                    .font(.system(size: 13.5, weight: isSelected ? .semibold : .regular))
+                    .frame(width: 18)
                 Text(tab.displayName)
-                    .font(.system(size: 11, weight: isSelected ? .semibold : .regular))
+                    .font(.system(size: 12.5, weight: isSelected ? .semibold : .regular))
                     .lineLimit(1)
+                Spacer()
             }
-            .padding(.horizontal, 8)
-            .frame(minWidth: 104, minHeight: 50, maxHeight: 50)
+            .padding(.horizontal, 10)
+            .frame(maxWidth: .infinity, minHeight: 32, maxHeight: 32, alignment: .leading)
             .contentShape(tabShape)
         }
         .buttonStyle(PreferencesTabButtonStyle(isSelected: isSelected, shape: tabShape))
@@ -223,13 +327,33 @@ private struct PreferencesTabButtonBody: View {
 
 // MARK: - Tab 1: General
 
+private enum PreferencesPaneFocus {
+    case general
+    case capture
+    case recording
+    case editor
+}
+
 private struct GeneralPreferencesTab: View {
     @ObservedObject var viewModel: PreferencesViewModel
+    var focus: PreferencesPaneFocus = .general
     @ObservedObject private var localization = LocalizationManager.shared
+
+    private func row<Content: View>(_ id: String, @ViewBuilder content: () -> Content) -> some View {
+        content().preferenceSearchAnchor(id, isFocused: viewModel.focusedPreferenceID == id)
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 18) {
-            sectionCard(title: L10n.tr("preferences.general.section.startup_capture")) {
+            if focus == .recording {
+                recordingWorkflowSection
+            }
+            if focus == .editor {
+                editorWorkflowSection
+            }
+            if focus == .general || focus == .capture {
+            sectionCard(id: "general.startup", title: L10n.tr("preferences.general.section.startup_capture"), focusedID: viewModel.focusedPreferenceID) {
+                row("general.language") {
                 VStack(alignment: .leading, spacing: 4) {
                     HStack {
                         Label(L10n.tr("preferences.general.language"), systemImage: "globe")
@@ -253,19 +377,30 @@ private struct GeneralPreferencesTab: View {
                         .font(.system(size: 11))
                         .foregroundStyle(.secondary)
                 }
+                }
 
                 Divider().opacity(0.5)
 
-                Toggle(
-                    L10n.tr("preferences.general.launch_at_login"),
-                    isOn: Binding(
-                        get: { viewModel.preferences.launchAtLogin },
-                        set: { viewModel.setLaunchAtLogin($0) }
+                row("general.launch_at_login") {
+                VStack(alignment: .leading, spacing: 4) {
+                    Toggle(
+                        L10n.tr("preferences.general.launch_at_login"),
+                        isOn: Binding(
+                            get: { viewModel.preferences.launchAtLogin },
+                            set: { viewModel.setLaunchAtLogin($0) }
+                        )
                     )
-                )
+                    if let loginError = viewModel.launchAtLoginError {
+                        Text(loginError)
+                            .font(.system(size: 11))
+                            .foregroundStyle(.red)
+                    }
+                }
+                }
 
                 Divider().opacity(0.5)
 
+                row("capture.area_mode") {
                 HStack {
                     Text(L10n.tr("preferences.general.area_capture_mode"))
                     Spacer()
@@ -284,7 +419,9 @@ private struct GeneralPreferencesTab: View {
                     .frame(width: 240)
                     .id(localization.revision)
                 }
+                }
 
+                row("capture.include_cursor") {
                 Toggle(
                     L10n.tr("preferences.general.include_cursor"),
                     isOn: Binding(
@@ -292,7 +429,39 @@ private struct GeneralPreferencesTab: View {
                         set: { v in viewModel.mutate { $0.includeCursor = v } }
                     )
                 )
+                }
 
+                row("capture.smart_element") {
+                Toggle(
+                    "区域截图智能识别窗口与 UI 元素",
+                    isOn: Binding(
+                        get: { viewModel.preferences.enableSmartElementDetection },
+                        set: { v in viewModel.mutate { $0.enableSmartElementDetection = v } }
+                    )
+                )
+                }
+
+                row("capture.confirm_before_finish") {
+                Toggle(
+                    "选区松手后等待回车确认（支持微调）",
+                    isOn: Binding(
+                        get: { viewModel.preferences.areaCaptureConfirmBeforeFinish },
+                        set: { v in viewModel.mutate { $0.areaCaptureConfirmBeforeFinish = v } }
+                    )
+                )
+                }
+
+                row("general.persist_pinned") {
+                Toggle(
+                    "重启后自动恢复上次贴图窗口",
+                    isOn: Binding(
+                        get: { viewModel.preferences.persistPinnedWindows },
+                        set: { v in viewModel.mutate { $0.persistPinnedWindows = v } }
+                    )
+                )
+                }
+
+                row("capture.delay") {
                 HStack {
                     Text(L10n.tr("preferences.general.default_delay_timer"))
                     Spacer()
@@ -307,9 +476,62 @@ private struct GeneralPreferencesTab: View {
                             .font(.system(size: 12, design: .monospaced))
                     }
                 }
+                }
+
+                Divider().opacity(0.5)
+
+                row("recording.fps") {
+                HStack {
+                    Text("录屏默认帧率")
+                    Spacer()
+                    Picker(
+                        "录屏默认帧率",
+                        selection: Binding(
+                            get: { viewModel.preferences.recordingConfig.fps },
+                            set: { v in viewModel.mutate { $0.recordingConfig.fps = v } }
+                        )
+                    ) {
+                        Text("15 FPS").tag(15)
+                        Text("24 FPS").tag(24)
+                        Text("30 FPS").tag(30)
+                        Text("60 FPS").tag(60)
+                    }
+                    .labelsHidden()
+                    .frame(width: 140)
+                }
+                }
+
+                row("recording.system_audio") {
+                Toggle(
+                    "录屏默认采集系统音频 (MP4)",
+                    isOn: Binding(
+                        get: { viewModel.preferences.recordingConfig.captureSystemAudio },
+                        set: { v in viewModel.mutate { $0.recordingConfig.captureSystemAudio = v } }
+                    )
+                )
+                }
+
+                row("recording.max_duration") {
+                HStack {
+                    Text("录屏最长时长")
+                    Spacer()
+                    Stepper(
+                        value: Binding(
+                            get: { viewModel.preferences.recordingConfig.maxDurationSeconds },
+                            set: { v in viewModel.mutate { $0.recordingConfig.maxDurationSeconds = max(10, min(600, v)) } }
+                        ),
+                        in: 10...600,
+                        step: 10
+                    ) {
+                        Text("\(viewModel.preferences.recordingConfig.maxDurationSeconds)s")
+                            .font(.system(size: 12, design: .monospaced))
+                    }
+                }
+                }
             }
 
-            sectionCard(title: L10n.tr("preferences.general.section.after_capture")) {
+            sectionCard(id: "general.after_capture", title: L10n.tr("preferences.general.section.after_capture"), focusedID: viewModel.focusedPreferenceID) {
+                row("capture.auto_copy") {
                 Toggle(
                     L10n.tr("preferences.general.auto_copy_after_capture"),
                     isOn: Binding(
@@ -317,12 +539,14 @@ private struct GeneralPreferencesTab: View {
                         set: { viewModel.setAfterCaptureFlag(.copy, enabled: $0) }
                     )
                 )
+                }
 
                 Divider().opacity(0.5)
 
                 HStack(alignment: .center, spacing: 16) {
                     Text(L10n.tr("preferences.general.after_screenshot"))
                     Spacer()
+                    row("capture.after_show") {
                     Toggle(
                         L10n.tr("preferences.general.after_show"),
                         isOn: Binding(
@@ -330,6 +554,8 @@ private struct GeneralPreferencesTab: View {
                             set: { viewModel.setAfterCaptureFlag(.show, enabled: $0) }
                         )
                     )
+                    }
+                    row("capture.after_save") {
                     Toggle(
                         L10n.tr("preferences.general.after_save"),
                         isOn: Binding(
@@ -337,8 +563,20 @@ private struct GeneralPreferencesTab: View {
                             set: { viewModel.setAfterCaptureFlag(.save, enabled: $0) }
                         )
                     )
+                    }
                 }
 
+                row("capture.after_auto_redact") {
+                Toggle(
+                    "截图后自动打码敏感信息",
+                    isOn: Binding(
+                        get: { viewModel.preferences.autoRedactionConfig.autoRedactOnCapture },
+                        set: { enabled in viewModel.mutate { $0.autoRedactionConfig.autoRedactOnCapture = enabled } }
+                    )
+                )
+                }
+
+                row("capture.area_post_action") {
                 HStack {
                     Text(L10n.tr("preferences.general.after_area_crop_show"))
                     Spacer()
@@ -358,7 +596,9 @@ private struct GeneralPreferencesTab: View {
                     .frame(width: 280)
                     .id(localization.revision)
                 }
+                }
 
+                row("capture.thumbnail_closing") {
                 HStack {
                     Text(L10n.tr("preferences.general.hide_preview_thumbnail"))
                     Spacer()
@@ -377,12 +617,14 @@ private struct GeneralPreferencesTab: View {
                     .frame(width: 240)
                     .id(localization.revision)
                 }
+                }
 
                 Divider().opacity(0.5)
 
                 HStack(spacing: 16) {
                     Text(L10n.tr("preferences.general.esc_action"))
                     Spacer()
+                    row("capture.esc_copy") {
                     Toggle(
                         L10n.tr("preferences.general.copy_image"),
                         isOn: Binding(
@@ -390,6 +632,8 @@ private struct GeneralPreferencesTab: View {
                             set: { v in viewModel.mutate { $0.escHideCopyImage = v } }
                         )
                     )
+                    }
+                    row("capture.esc_save") {
                     Toggle(
                         L10n.tr("preferences.general.save_image"),
                         isOn: Binding(
@@ -397,8 +641,10 @@ private struct GeneralPreferencesTab: View {
                             set: { v in viewModel.mutate { $0.escHideSaveImage = v } }
                         )
                     )
+                    }
                 }
 
+                row("capture.confirmation") {
                 HStack {
                     Text(L10n.tr("preferences.general.confirmation_notification"))
                     Spacer()
@@ -417,9 +663,13 @@ private struct GeneralPreferencesTab: View {
                     .frame(width: 210)
                     .id(localization.revision)
                 }
+                }
+            }
             }
 
-            sectionCard(title: L10n.tr("preferences.general.section.editor_appearance")) {
+            if focus == .general || focus == .editor {
+            sectionCard(id: "general.appearance", title: L10n.tr("preferences.general.section.editor_appearance"), focusedID: viewModel.focusedPreferenceID) {
+                row("editor.appearance") {
                 HStack {
                     Text(L10n.tr("preferences.general.appearance"))
                     Spacer()
@@ -439,7 +689,9 @@ private struct GeneralPreferencesTab: View {
                     .frame(width: 220)
                     .id(localization.revision)
                 }
+                }
 
+                row("editor.measurement_unit") {
                 HStack {
                     Text(L10n.tr("preferences.general.measurement_unit"))
                     Spacer()
@@ -458,7 +710,9 @@ private struct GeneralPreferencesTab: View {
                     .frame(width: 250)
                     .id(localization.revision)
                 }
+                }
 
+                row("editor.color_format") {
                 HStack {
                     Text(L10n.tr("preferences.general.color_copy_format"))
                     Spacer()
@@ -477,7 +731,9 @@ private struct GeneralPreferencesTab: View {
                     .frame(width: 170)
                     .id(localization.revision)
                 }
+                }
 
+                row("editor.contrast") {
                 HStack {
                     Text(L10n.tr("preferences.general.contrast_standard"))
                     Spacer()
@@ -497,7 +753,9 @@ private struct GeneralPreferencesTab: View {
                     .frame(width: 180)
                     .id(localization.revision)
                 }
+                }
 
+                row("editor.snap") {
                 Toggle(
                     L10n.tr("preferences.general.snap_to_objects"),
                     isOn: Binding(
@@ -505,7 +763,9 @@ private struct GeneralPreferencesTab: View {
                         set: { v in viewModel.mutate { $0.snapToObjects = v } }
                     )
                 )
+                }
 
+                row("editor.always_on_top") {
                 Toggle(
                     L10n.tr("preferences.general.always_on_top"),
                     isOn: Binding(
@@ -513,7 +773,9 @@ private struct GeneralPreferencesTab: View {
                         set: { v in viewModel.mutate { $0.mainWindowAlwaysOnTop = v } }
                     )
                 )
+                }
 
+                row("editor.larger_window") {
                 Toggle(
                     L10n.tr("preferences.general.larger_default_window"),
                     isOn: Binding(
@@ -521,7 +783,9 @@ private struct GeneralPreferencesTab: View {
                         set: { v in viewModel.mutate { $0.largerDefaultWindow = v } }
                     )
                 )
+                }
 
+                row("general.hide_menu_bar") {
                 Toggle(
                     L10n.tr("preferences.general.hide_menu_bar_icon"),
                     isOn: Binding(
@@ -529,7 +793,9 @@ private struct GeneralPreferencesTab: View {
                         set: { v in viewModel.mutate { $0.hideMenuBarIcon = v } }
                     )
                 )
+                }
 
+                row("editor.reverse_zoom") {
                 Toggle(
                     L10n.tr("preferences.general.reverse_wheel_zoom"),
                     isOn: Binding(
@@ -537,9 +803,13 @@ private struct GeneralPreferencesTab: View {
                         set: { v in viewModel.mutate { $0.reverseMouseWheelZoom = v } }
                     )
                 )
+                }
+            }
             }
 
-            sectionCard(title: L10n.tr("preferences.general.section.ocr")) {
+            if focus == .general {
+            sectionCard(id: "general.ocr", title: L10n.tr("preferences.general.section.ocr"), focusedID: viewModel.focusedPreferenceID) {
+                row("general.ocr_language") {
                 HStack {
                     Text(L10n.tr("preferences.general.primary_ocr_language"))
                     Spacer()
@@ -558,7 +828,9 @@ private struct GeneralPreferencesTab: View {
                     .frame(width: 250)
                     .id(localization.revision)
                 }
+                }
 
+                row("general.ocr_line_breaks") {
                 Toggle(
                     L10n.tr("preferences.general.ocr_remove_line_breaks"),
                     isOn: Binding(
@@ -566,9 +838,75 @@ private struct GeneralPreferencesTab: View {
                         set: { v in viewModel.mutate { $0.ocrRemoveLineBreaks = v } }
                     )
                 )
+                }
+            }
             }
         }
     }
+
+    private var recordingWorkflowSection: some View {
+        sectionCard(id: "recording.workflow", title: L10n.tr("preferences.recording.section.workflow"), focusedID: viewModel.focusedPreferenceID) {
+            Toggle(L10n.tr("preferences.recording.webcam"), isOn: Binding(
+                get: { viewModel.preferences.recordingConfig.enableWebcamPiP },
+                set: { value in viewModel.mutate { $0.recordingConfig.enableWebcamPiP = value } }
+            ))
+            Toggle(L10n.tr("preferences.recording.live_annotation"), isOn: Binding(
+                get: { viewModel.preferences.recordingConfig.enableLiveAnnotation },
+                set: { value in viewModel.mutate { $0.recordingConfig.enableLiveAnnotation = value } }
+            ))
+        }
+    }
+
+    private var editorWorkflowSection: some View {
+        sectionCard(id: "editor.workflow", title: L10n.tr("preferences.editor.section.workflow"), focusedID: viewModel.focusedPreferenceID) {
+            Picker(L10n.tr("preferences.editor.window_mode"), selection: Binding<EditorWindowOpenMode>(
+                get: { viewModel.preferences.editorWindowMode },
+                set: { value in viewModel.mutate { $0.editorWindowMode = value } }
+            )) {
+                ForEach(EditorWindowOpenMode.allCases, id: \.self) { mode in
+                    Text(mode.displayName).tag(mode)
+                }
+            }
+            Stepper(
+                L10n.tr("preferences.editor.preview_dismiss", Int(viewModel.preferences.quickPreviewAutoDismissSeconds)),
+                value: Binding(
+                    get: { viewModel.preferences.quickPreviewAutoDismissSeconds },
+                    set: { value in viewModel.mutate { $0.quickPreviewAutoDismissSeconds = value } }
+                ),
+                in: 3...60
+            )
+            Toggle(L10n.tr("preferences.editor.return_to_select"), isOn: Binding(
+                get: { viewModel.preferences.returnToSelectAfterDrawing },
+                set: { value in viewModel.mutate { $0.returnToSelectAfterDrawing = value } }
+            ))
+            Toggle(L10n.tr("preferences.editor.compact_menu"), isOn: Binding(
+                get: { viewModel.preferences.compactMenuBarMode },
+                set: { value in viewModel.mutate { $0.compactMenuBarMode = value } }
+            ))
+            Button(L10n.tr("preferences.portability.export")) { exportPreferencesJSON(viewModel) }
+            Button(L10n.tr("preferences.portability.import")) { importPreferencesJSON(viewModel) }
+        }
+    }
+}
+
+@MainActor
+private func exportPreferencesJSON(_ viewModel: PreferencesViewModel) {
+    let panel = NSSavePanel()
+    panel.allowedContentTypes = [.json]
+    panel.nameFieldStringValue = "Jiest-Preferences.json"
+    guard panel.runModal() == .OK, let url = panel.url else { return }
+    guard let data = try? PreferencesPortability.exportData(from: viewModel.preferences) else { return }
+    try? data.write(to: url)
+}
+
+@MainActor
+private func importPreferencesJSON(_ viewModel: PreferencesViewModel) {
+    let panel = NSOpenPanel()
+    panel.allowedContentTypes = [.json]
+    panel.allowsMultipleSelection = false
+    guard panel.runModal() == .OK, let url = panel.url, let data = try? Data(contentsOf: url) else { return }
+    guard let imported = try? PreferencesPortability.importPreferences(from: data, mergingInto: viewModel.preferences) else { return }
+    viewModel.mutate { $0 = imported }
 }
 
 // MARK: - Tab 2: Save & Export
@@ -576,10 +914,16 @@ private struct GeneralPreferencesTab: View {
 private struct SaveAndExportPreferencesTab: View {
     @ObservedObject var viewModel: PreferencesViewModel
     @ObservedObject private var localization = LocalizationManager.shared
+    @FocusState private var isFilenameTemplateFocused: Bool
+
+    private func row<Content: View>(_ id: String, @ViewBuilder content: () -> Content) -> some View {
+        content().preferenceSearchAnchor(id, isFocused: viewModel.focusedPreferenceID == id)
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 18) {
-            sectionCard(title: L10n.tr("preferences.save.section.destination")) {
+            sectionCard(id: "save.destination", title: L10n.tr("preferences.save.section.destination"), focusedID: viewModel.focusedPreferenceID) {
+                row("save.folder") {
                 HStack(spacing: 8) {
                     Text(L10n.tr("preferences.save.screenshots_folder"))
                     Spacer()
@@ -600,9 +944,11 @@ private struct SaveAndExportPreferencesTab: View {
                     .controlSize(.small)
                     .help(L10n.tr("preferences.save.reveal_in_finder"))
                 }
+                }
 
                 Divider().opacity(0.5)
 
+                row("save.filename_template") {
                 VStack(alignment: .leading, spacing: 8) {
                     HStack {
                         Text(L10n.tr("preferences.save.filename_template"))
@@ -624,6 +970,10 @@ private struct SaveAndExportPreferencesTab: View {
                     )
                     .textFieldStyle(.roundedBorder)
                     .font(.system(size: 12, design: .monospaced))
+                    .focused($isFilenameTemplateFocused)
+                    .onReceive(NotificationCenter.default.publisher(for: .jiestPreferencesDidResignTextFocus)) { _ in
+                        isFilenameTemplateFocused = false
+                    }
 
                     HStack(spacing: 6) {
                         Text(L10n.tr("preferences.save.preview"))
@@ -663,9 +1013,11 @@ private struct SaveAndExportPreferencesTab: View {
                         }
                     }
                 }
+                }
             }
 
-            sectionCard(title: L10n.tr("preferences.save.section.format")) {
+            sectionCard(id: "save.format", title: L10n.tr("preferences.save.section.format"), focusedID: viewModel.focusedPreferenceID) {
+                row("save.format") {
                 HStack {
                     Text(L10n.tr("preferences.save.image_format"))
                     Spacer()
@@ -684,8 +1036,10 @@ private struct SaveAndExportPreferencesTab: View {
                     .frame(width: 190)
                     .id(localization.revision)
                 }
+                }
 
                 if viewModel.preferences.saveFormat.supportsLossyQuality {
+                    row("save.quality") {
                     HStack {
                         Text(L10n.tr("preferences.save.lossy_quality"))
                         Spacer()
@@ -702,8 +1056,10 @@ private struct SaveAndExportPreferencesTab: View {
                             .font(.system(size: 11, design: .monospaced))
                             .frame(width: 38, alignment: .trailing)
                     }
+                    }
                 }
 
+                row("save.downscale") {
                 Toggle(
                     L10n.tr("preferences.save.downscale_retina"),
                     isOn: Binding(
@@ -711,121 +1067,505 @@ private struct SaveAndExportPreferencesTab: View {
                         set: { v in viewModel.mutate { $0.downscaleRetinaTo1x = v } }
                     )
                 )
-            }
+                }
 
-            sectionCard(title: L10n.tr("preferences.save.section.s3")) {
+                Divider().opacity(0.5)
+
+                row("save.sidecar") {
                 Toggle(
-                    L10n.tr("preferences.save.s3_enable"),
+                    L10n.tr("preferences.index.save_sidecar"),
                     isOn: Binding(
-                        get: { viewModel.preferences.s3UploadConfig.isEnabled },
-                        set: { v in viewModel.mutate { $0.s3UploadConfig.isEnabled = v } }
+                        get: { viewModel.preferences.saveEditableSidecar },
+                        set: { v in viewModel.mutate { $0.saveEditableSidecar = v } }
                     )
                 )
+                }
+            }
 
-                Group {
-                    labeledTextField(
-                        L10n.tr("preferences.save.s3_endpoint"),
-                        placeholder: "https://s3.amazonaws.com",
-                        text: Binding(
-                            get: { viewModel.preferences.s3UploadConfig.endpointURL },
-                            set: { v in viewModel.mutate { $0.s3UploadConfig.endpointURL = v } }
-                        )
+            sectionCard(id: "save.index", title: L10n.tr("preferences.index.section.title"), focusedID: viewModel.focusedPreferenceID) {
+                row("save.index.background") {
+                Toggle(
+                    L10n.tr("preferences.index.enable_background"),
+                    isOn: Binding(
+                        get: { viewModel.preferences.enableBackgroundOCRIndexing },
+                        set: { v in viewModel.mutate { $0.enableBackgroundOCRIndexing = v } }
                     )
-                    labeledTextField(
-                        L10n.tr("preferences.save.s3_region"),
-                        placeholder: "us-east-1",
-                        text: Binding(
-                            get: { viewModel.preferences.s3UploadConfig.region },
-                            set: { v in viewModel.mutate { $0.s3UploadConfig.region = v } }
-                        )
-                    )
-                    labeledTextField(
-                        L10n.tr("preferences.save.s3_bucket"),
-                        placeholder: "my-screenshots",
-                        text: Binding(
-                            get: { viewModel.preferences.s3UploadConfig.bucket },
-                            set: { v in viewModel.mutate { $0.s3UploadConfig.bucket = v } }
-                        )
-                    )
-                    labeledTextField(
-                        L10n.tr("preferences.save.s3_access_key"),
-                        placeholder: "AKIA...",
-                        text: Binding(
-                            get: { viewModel.preferences.s3UploadConfig.accessKeyID },
-                            set: { v in viewModel.mutate { $0.s3UploadConfig.accessKeyID = v } }
-                        )
-                    )
+                )
+                }
 
+                row("save.index.semantic") {
+                Toggle(
+                    L10n.tr("preferences.index.enable_semantic_visual"),
+                    isOn: Binding(
+                        get: { viewModel.preferences.enableSemanticVisualIndexing },
+                        set: { v in viewModel.mutate { $0.enableSemanticVisualIndexing = v } }
+                    )
+                )
+                }
+
+                row("save.index.spotlight") {
+                Toggle(
+                    L10n.tr("preferences.index.enable_spotlight"),
+                    isOn: Binding(
+                        get: { viewModel.preferences.enableCoreSpotlightIndexing },
+                        set: { v in viewModel.mutate { $0.enableCoreSpotlightIndexing = v } }
+                    )
+                )
+                }
+
+                row("save.index.privacy") {
+                HStack {
+                    Text(L10n.tr("preferences.index.privacy_policy"))
+                    Spacer()
+                    Picker(
+                        L10n.tr("preferences.index.privacy_policy"),
+                        selection: Binding(
+                            get: { viewModel.preferences.ocrIndexPrivacyPolicy },
+                            set: { policy in viewModel.mutate { $0.ocrIndexPrivacyPolicy = policy } }
+                        )
+                    ) {
+                        ForEach(OCRIndexPrivacyPolicy.allCases, id: \.self) { policy in
+                            Text(policy.displayName).tag(policy)
+                        }
+                    }
+                    .labelsHidden()
+                    .frame(width: 220)
+                    .id(localization.revision)
+                }
+                }
+
+                labeledTextField(
+                    L10n.tr("preferences.index.excluded_bundles"),
+                    placeholder: "com.1password.1password, com.apple.Passwords",
+                    text: Binding(
+                        get: { viewModel.excludedBundleIDsText },
+                        set: { viewModel.excludedBundleIDsText = $0 }
+                    ),
+                    anchorID: "save.index.excluded_bundles"
+                )
+
+                Divider().opacity(0.5)
+
+                let stats = viewModel.libraryIndexStats
+                VStack(alignment: .leading, spacing: 3) {
+                    HStack(spacing: 12) {
+                        Text(L10n.tr("preferences.index.stats_summary", stats.indexedCount, stats.totalRecords, stats.vectorCount))
+                            .font(.system(size: 11, design: .monospaced))
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                        Text(ByteCountFormatter.string(fromByteCount: stats.databaseSizeBytes, countStyle: .file))
+                            .font(.system(size: 10.5, design: .monospaced))
+                            .foregroundStyle(.tertiary)
+                    }
+                    if stats.pendingCount > 0 || stats.failedCount > 0 || stats.skippedPrivacyCount > 0 {
+                        Text("排队: \(stats.pendingCount) · 隐私跳过: \(stats.skippedPrivacyCount) · 失败: \(stats.failedCount)")
+                            .font(.system(size: 10, design: .monospaced))
+                            .foregroundStyle(stats.failedCount > 0 ? Color.orange : Color.secondary)
+                    }
+                }
+
+                HStack(spacing: 8) {
+                    row("save.index.rebuild_incremental") {
+                    Button {
+                        viewModel.rebuildOCRIndex(incremental: true)
+                    } label: {
+                        HStack(spacing: 5) {
+                            if viewModel.isRebuildingOCRIndex {
+                                ProgressView().controlSize(.small).scaleEffect(0.75)
+                            }
+                            Text(L10n.tr("preferences.index.rebuild_incremental"))
+                        }
+                    }
+                    .disabled(viewModel.isRebuildingOCRIndex)
+                    .controlSize(.small)
+                    .fixedSize()
+                    }
+
+                    row("save.index.rebuild_full") {
+                    Button(L10n.tr("preferences.index.rebuild_full")) {
+                        viewModel.rebuildOCRIndex(incremental: false)
+                    }
+                    .disabled(viewModel.isRebuildingOCRIndex)
+                    .controlSize(.small)
+                    .fixedSize()
+                    }
+
+                    if viewModel.isRebuildingOCRIndex {
+                        Button(L10n.tr("common.cancel")) {
+                            viewModel.cancelOCRRebuild()
+                        }
+                        .controlSize(.small)
+                        .fixedSize()
+                    } else {
+                        row("save.index.clear") {
+                        Button(L10n.tr("preferences.index.clear"), role: .destructive) {
+                            let alert = NSAlert()
+                            alert.alertStyle = .warning
+                            alert.messageText = L10n.tr("preferences.index.clear")
+                            alert.informativeText = L10n.tr("preferences.index.stats_summary", stats.indexedCount, stats.totalRecords, stats.vectorCount)
+                            let confirmButton = alert.addButton(withTitle: L10n.tr("preferences.index.clear"))
+                            confirmButton.hasDestructiveAction = true
+                            alert.addButton(withTitle: L10n.tr("common.cancel"))
+                            if alert.runModal() == .alertFirstButtonReturn {
+                                viewModel.clearLibraryIndex()
+                            }
+                        }
+                        .controlSize(.small)
+                        .fixedSize()
+                        }
+                    }
+
+                    if let progress = viewModel.ocrRebuildProgressText {
+                        Text(progress)
+                            .font(.system(size: 11))
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    }
+                    Spacer()
+                }
+            }
+
+            sectionCard(id: "cloud.upload", title: "云上传与图床服务", focusedID: viewModel.focusedPreferenceID) {
+                row("cloud.provider") {
+                HStack {
+                    Text("上传服务商")
+                    Spacer()
+                    Picker(
+                        "上传服务商",
+                        selection: Binding(
+                            get: { viewModel.preferences.cloudUploadConfig.activeProvider },
+                            set: { provider in
+                                viewModel.mutate { $0.cloudUploadConfig.activeProvider = provider }
+                            }
+                        )
+                    ) {
+                        ForEach(UploadProviderKind.allCases, id: \.self) { provider in
+                            Text(provider.displayName).tag(provider)
+                        }
+                    }
+                    .labelsHidden()
+                    .frame(width: 220)
+                }
+                }
+
+                row("cloud.copy_template") {
+                HStack {
+                    Text("上传后复制格式")
+                    Spacer()
+                    Picker(
+                        "上传后复制格式",
+                        selection: Binding(
+                            get: { viewModel.preferences.cloudUploadConfig.copyTemplate },
+                            set: { tpl in viewModel.mutate { $0.cloudUploadConfig.copyTemplate = tpl } }
+                        )
+                    ) {
+                        ForEach(UploadCopyTemplate.allCases, id: \.self) { tpl in
+                            Text(tpl.displayName).tag(tpl)
+                        }
+                    }
+                    .labelsHidden()
+                    .frame(width: 220)
+                }
+                }
+
+                if viewModel.preferences.cloudUploadConfig.copyTemplate == .custom {
+                    labeledTextField(
+                        "自定义复制模板",
+                        placeholder: "![{alt}]({url})",
+                        text: Binding(
+                            get: { viewModel.preferences.cloudUploadConfig.customCopyTemplate },
+                            set: { v in viewModel.mutate { $0.cloudUploadConfig.customCopyTemplate = v } }
+                        ),
+                        anchorID: "cloud.custom_template"
+                    )
+                }
+
+                Divider().opacity(0.5)
+
+                switch viewModel.preferences.cloudUploadConfig.activeProvider {
+                case .s3Compatible, .cloudflareR2:
+                    row("cloud.s3.enable") {
+                    Toggle(
+                        L10n.tr("preferences.save.s3_enable"),
+                        isOn: Binding(
+                            get: { viewModel.preferences.s3UploadConfig.isEnabled },
+                            set: { v in
+                                viewModel.mutate {
+                                    $0.s3UploadConfig.isEnabled = v
+                                    $0.cloudUploadConfig.s3Config.isEnabled = v
+                                }
+                            }
+                        )
+                    )
+                    }
+
+                    Group {
+                        labeledTextField(
+                            L10n.tr("preferences.save.s3_endpoint"),
+                            placeholder: "https://s3.amazonaws.com",
+                            text: Binding(
+                                get: { viewModel.preferences.s3UploadConfig.endpointURL },
+                                set: { v in
+                                    viewModel.mutate {
+                                        $0.s3UploadConfig.endpointURL = v
+                                        $0.cloudUploadConfig.s3Config.endpointURL = v
+                                    }
+                                }
+                            ),
+                            anchorID: "cloud.s3.endpoint"
+                        )
+                        labeledTextField(
+                            L10n.tr("preferences.save.s3_region"),
+                            placeholder: "us-east-1",
+                            text: Binding(
+                                get: { viewModel.preferences.s3UploadConfig.region },
+                                set: { v in
+                                    viewModel.mutate {
+                                        $0.s3UploadConfig.region = v
+                                        $0.cloudUploadConfig.s3Config.region = v
+                                    }
+                                }
+                            ),
+                            anchorID: "cloud.s3.region"
+                        )
+                        labeledTextField(
+                            L10n.tr("preferences.save.s3_bucket"),
+                            placeholder: "my-screenshots",
+                            text: Binding(
+                                get: { viewModel.preferences.s3UploadConfig.bucket },
+                                set: { v in
+                                    viewModel.mutate {
+                                        $0.s3UploadConfig.bucket = v
+                                        $0.cloudUploadConfig.s3Config.bucket = v
+                                    }
+                                }
+                            ),
+                            anchorID: "cloud.s3.bucket"
+                        )
+                        labeledTextField(
+                            L10n.tr("preferences.save.s3_access_key"),
+                            placeholder: "AKIA...",
+                            text: Binding(
+                                get: { viewModel.preferences.s3UploadConfig.accessKeyID },
+                                set: { v in
+                                    viewModel.mutate {
+                                        $0.s3UploadConfig.accessKeyID = v
+                                        $0.cloudUploadConfig.s3Config.accessKeyID = v
+                                    }
+                                }
+                            ),
+                            anchorID: "cloud.s3.access_key"
+                        )
+
+                        row("cloud.s3.secret") {
+                        HStack {
+                            Text(L10n.tr("preferences.save.s3_secret_key"))
+                                .frame(width: 145, alignment: .leading)
+                            SecureField(L10n.tr("preferences.save.s3_secret_placeholder"), text: $viewModel.s3SecretAccessKey)
+                                .textFieldStyle(.roundedBorder)
+                                .onSubmit { viewModel.saveS3SecretToKeychain() }
+                            Button(L10n.tr("common.save")) {
+                                viewModel.saveS3SecretToKeychain()
+                            }
+                            .controlSize(.small)
+                            .fixedSize()
+                        }
+                        }
+
+                        labeledTextField(
+                            L10n.tr("preferences.save.s3_key_prefix"),
+                            placeholder: "captures/",
+                            text: Binding(
+                                get: { viewModel.preferences.s3UploadConfig.keyPrefix },
+                                set: { v in
+                                    viewModel.mutate {
+                                        $0.s3UploadConfig.keyPrefix = v
+                                        $0.cloudUploadConfig.s3Config.keyPrefix = v
+                                    }
+                                }
+                            ),
+                            anchorID: "cloud.s3.prefix"
+                        )
+                        labeledTextField(
+                            L10n.tr("preferences.save.s3_public_base_url"),
+                            placeholder: "https://cdn.example.com",
+                            text: Binding(
+                                get: { viewModel.preferences.s3UploadConfig.customPublicBaseURL },
+                                set: { v in
+                                    viewModel.mutate {
+                                        $0.s3UploadConfig.customPublicBaseURL = v
+                                        $0.cloudUploadConfig.s3Config.customPublicBaseURL = v
+                                    }
+                                }
+                            ),
+                            anchorID: "cloud.s3.public_url"
+                        )
+                    }
+                    .disabled(!viewModel.preferences.s3UploadConfig.isEnabled)
+                    .opacity(viewModel.preferences.s3UploadConfig.isEnabled ? 1.0 : 0.55)
+
+                    row("cloud.s3.test") {
                     HStack {
-                        Text(L10n.tr("preferences.save.s3_secret_key"))
+                        Button {
+                            viewModel.testS3Connection()
+                        } label: {
+                            HStack(spacing: 6) {
+                                if viewModel.isTestingS3 {
+                                    ProgressView().controlSize(.small).scaleEffect(0.75)
+                                }
+                                Text(L10n.tr("preferences.save.s3_test_connection"))
+                            }
+                        }
+                        .disabled(!viewModel.preferences.s3UploadConfig.isEnabled || viewModel.isTestingS3)
+                        .controlSize(.small)
+                        .fixedSize()
+
+                        if let status = viewModel.s3StatusMessage {
+                            Text(status)
+                                .font(.system(size: 11))
+                                .foregroundStyle(viewModel.s3StatusIsError ? Color.red : Color.green)
+                                .lineLimit(2)
+                        }
+                        Spacer()
+                    }
+                    }
+
+                case .githubRepo:
+                    labeledTextField(
+                        "GitHub Owner",
+                        placeholder: "username-or-org",
+                        text: Binding(
+                            get: { viewModel.preferences.cloudUploadConfig.githubConfig.owner },
+                            set: { v in viewModel.mutate { $0.cloudUploadConfig.githubConfig.owner = v } }
+                        ),
+                        anchorID: "cloud.github.owner"
+                    )
+                    labeledTextField(
+                        "Repository",
+                        placeholder: "screenshots",
+                        text: Binding(
+                            get: { viewModel.preferences.cloudUploadConfig.githubConfig.repository },
+                            set: { v in viewModel.mutate { $0.cloudUploadConfig.githubConfig.repository = v } }
+                        ),
+                        anchorID: "cloud.github.repository"
+                    )
+                    labeledTextField(
+                        "Branch",
+                        placeholder: "main",
+                        text: Binding(
+                            get: { viewModel.preferences.cloudUploadConfig.githubConfig.branch },
+                            set: { v in viewModel.mutate { $0.cloudUploadConfig.githubConfig.branch = v } }
+                        ),
+                        anchorID: "cloud.github.branch"
+                    )
+                    labeledTextField(
+                        "目录前缀",
+                        placeholder: "screenshots/",
+                        text: Binding(
+                            get: { viewModel.preferences.cloudUploadConfig.githubConfig.pathPrefix },
+                            set: { v in viewModel.mutate { $0.cloudUploadConfig.githubConfig.pathPrefix = v } }
+                        ),
+                        anchorID: "cloud.github.prefix"
+                    )
+                    labeledTextField(
+                        "自定义 CDN 前缀",
+                        placeholder: "https://cdn.jsdelivr.net/gh/...",
+                        text: Binding(
+                            get: { viewModel.preferences.cloudUploadConfig.githubConfig.customCDNBaseURL },
+                            set: { v in viewModel.mutate { $0.cloudUploadConfig.githubConfig.customCDNBaseURL = v } }
+                        ),
+                        anchorID: "cloud.github.cdn"
+                    )
+                    row("cloud.github.token") {
+                    HStack {
+                        Text("Personal Access Token")
                             .frame(width: 145, alignment: .leading)
-                        SecureField(L10n.tr("preferences.save.s3_secret_placeholder"), text: $viewModel.s3SecretAccessKey)
+                        SecureField("ghp_...", text: $viewModel.githubToken)
                             .textFieldStyle(.roundedBorder)
-                            .onSubmit { viewModel.saveS3SecretToKeychain() }
+                            .onSubmit { viewModel.saveGitHubToken() }
                         Button(L10n.tr("common.save")) {
-                            viewModel.saveS3SecretToKeychain()
+                            viewModel.saveGitHubToken()
                         }
                         .controlSize(.small)
                         .fixedSize()
                     }
-
-                    labeledTextField(
-                        L10n.tr("preferences.save.s3_key_prefix"),
-                        placeholder: "captures/",
-                        text: Binding(
-                            get: { viewModel.preferences.s3UploadConfig.keyPrefix },
-                            set: { v in viewModel.mutate { $0.s3UploadConfig.keyPrefix = v } }
-                        )
-                    )
-                    labeledTextField(
-                        L10n.tr("preferences.save.s3_public_base_url"),
-                        placeholder: "https://cdn.example.com",
-                        text: Binding(
-                            get: { viewModel.preferences.s3UploadConfig.customPublicBaseURL },
-                            set: { v in viewModel.mutate { $0.s3UploadConfig.customPublicBaseURL = v } }
-                        )
-                    )
-                }
-                .disabled(!viewModel.preferences.s3UploadConfig.isEnabled)
-                .opacity(viewModel.preferences.s3UploadConfig.isEnabled ? 1.0 : 0.55)
-
-                HStack {
-                    Button {
-                        viewModel.testS3Connection()
-                    } label: {
-                        HStack(spacing: 6) {
-                            if viewModel.isTestingS3 {
-                                ProgressView().controlSize(.small).scaleEffect(0.75)
-                            }
-                            Text(L10n.tr("preferences.save.s3_test_connection"))
-                        }
                     }
-                    .disabled(!viewModel.preferences.s3UploadConfig.isEnabled || viewModel.isTestingS3)
-                    .controlSize(.small)
-                    .fixedSize()
-
                     if let status = viewModel.s3StatusMessage {
                         Text(status)
                             .font(.system(size: 11))
                             .foregroundStyle(viewModel.s3StatusIsError ? Color.red : Color.green)
                             .lineLimit(2)
                     }
-                    Spacer()
+
+                case .customWebhook:
+                    labeledTextField(
+                        "Endpoint URL",
+                        placeholder: "https://api.example.com/upload",
+                        text: Binding(
+                            get: { viewModel.preferences.cloudUploadConfig.webhookConfig.endpointURL },
+                            set: { v in viewModel.mutate { $0.cloudUploadConfig.webhookConfig.endpointURL = v } }
+                        ),
+                        anchorID: "cloud.webhook.endpoint"
+                    )
+                    labeledTextField(
+                        "HTTP Method",
+                        placeholder: "POST",
+                        text: Binding(
+                            get: { viewModel.preferences.cloudUploadConfig.webhookConfig.httpMethod },
+                            set: { v in viewModel.mutate { $0.cloudUploadConfig.webhookConfig.httpMethod = v } }
+                        ),
+                        anchorID: "cloud.webhook.method"
+                    )
+                    labeledTextField(
+                        "文件字段名",
+                        placeholder: "file",
+                        text: Binding(
+                            get: { viewModel.preferences.cloudUploadConfig.webhookConfig.fileFieldName },
+                            set: { v in viewModel.mutate { $0.cloudUploadConfig.webhookConfig.fileFieldName = v } }
+                        ),
+                        anchorID: "cloud.webhook.field"
+                    )
+                    labeledTextField(
+                        "Authorization Header",
+                        placeholder: "Bearer ...",
+                        text: Binding(
+                            get: { viewModel.preferences.cloudUploadConfig.webhookConfig.authorizationHeader },
+                            set: { v in viewModel.mutate { $0.cloudUploadConfig.webhookConfig.authorizationHeader = v } }
+                        ),
+                        anchorID: "cloud.webhook.authorization"
+                    )
+                    labeledTextField(
+                        "响应 URL JSON 路径",
+                        placeholder: "data.url",
+                        text: Binding(
+                            get: { viewModel.preferences.cloudUploadConfig.webhookConfig.responseURLJSONPath },
+                            set: { v in viewModel.mutate { $0.cloudUploadConfig.webhookConfig.responseURLJSONPath = v } }
+                        ),
+                        anchorID: "cloud.webhook.json_path"
+                    )
                 }
             }
         }
         .onAppear {
             viewModel.loadS3SecretFromKeychain()
+        viewModel.loadGitHubTokenFromKeychain()
+            viewModel.refreshIndexStats()
         }
     }
 
-    private func labeledTextField(_ label: String, placeholder: String, text: Binding<String>) -> some View {
+    private func labeledTextField(
+        _ label: String,
+        placeholder: String,
+        text: Binding<String>,
+        anchorID: String
+    ) -> some View {
         HStack {
             Text(label)
                 .frame(width: 145, alignment: .leading)
             TextField(placeholder, text: text)
                 .textFieldStyle(.roundedBorder)
         }
+        .preferenceSearchAnchor(anchorID, isFocused: viewModel.focusedPreferenceID == anchorID)
     }
 }
 
@@ -843,7 +1583,7 @@ private struct HotkeysPreferencesTab: View {
 
             macOSScreenshotTakeoverCard
 
-            sectionCard(title: L10n.tr("preferences.hotkeys.section.global")) {
+            sectionCard(id: "hotkeys.global", title: L10n.tr("preferences.hotkeys.section.global"), focusedID: viewModel.focusedPreferenceID) {
                 VStack(spacing: 10) {
                     ForEach(HotkeyAction.allCases, id: \.self) { action in
                         hotkeyActionRow(for: action)
@@ -862,14 +1602,23 @@ private struct HotkeysPreferencesTab: View {
                     }
                     .controlSize(.small)
                     .fixedSize()
+                    .preferenceSearchAnchor("hotkeys.reregister", isFocused: viewModel.focusedPreferenceID == "hotkeys.reregister")
 
                     Spacer()
+
+                    Button("恢复默认快捷键") {
+                        viewModel.restoreDefaultHotkeys()
+                    }
+                    .controlSize(.small)
+                    .fixedSize()
+                    .preferenceSearchAnchor("hotkeys.restore_defaults", isFocused: viewModel.focusedPreferenceID == "hotkeys.restore_defaults")
 
                     Button(L10n.tr("preferences.hotkeys.clear_all")) {
                         viewModel.resetAllHotkeys()
                     }
                     .controlSize(.small)
                     .fixedSize()
+                    .preferenceSearchAnchor("hotkeys.clear_all", isFocused: viewModel.focusedPreferenceID == "hotkeys.clear_all")
                 }
                 .padding(.top, 4)
             }
@@ -938,7 +1687,7 @@ private struct HotkeysPreferencesTab: View {
     // MARK: - Quick Takeover Card for macOS Default Screenshot Shortcuts
 
     private var macOSScreenshotTakeoverCard: some View {
-        sectionCard(title: L10n.tr("preferences.hotkeys.takeover.title")) {
+        sectionCard(id: "hotkeys.takeover", title: L10n.tr("preferences.hotkeys.takeover.title"), focusedID: viewModel.focusedPreferenceID) {
             HStack(alignment: .center, spacing: 8) {
                 Text(L10n.tr("preferences.hotkeys.takeover.description"))
                     .font(.system(size: 11))
@@ -1102,6 +1851,7 @@ private struct HotkeysPreferencesTab: View {
                 inlineFailureCallout(for: action, message: failureMessage)
             }
         }
+        .preferenceSearchAnchor("hotkey.\(action.rawValue)", isFocused: viewModel.focusedPreferenceID == "hotkey.\(action.rawValue)")
     }
 
     private func inlineConflictCallout(
@@ -1278,9 +2028,14 @@ private struct AdvancedPreferencesTab: View {
     @ObservedObject var viewModel: PreferencesViewModel
     @ObservedObject private var localization = LocalizationManager.shared
 
+    private func row<Content: View>(_ id: String, @ViewBuilder content: () -> Content) -> some View {
+        content().preferenceSearchAnchor(id, isFocused: viewModel.focusedPreferenceID == id)
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 18) {
-            sectionCard(title: L10n.tr("preferences.advanced.section.scrolling")) {
+            sectionCard(id: "advanced.scrolling", title: L10n.tr("preferences.advanced.section.scrolling"), focusedID: viewModel.focusedPreferenceID) {
+                row("advanced.scroll.speed") {
                 HStack {
                     Text(L10n.tr("preferences.advanced.scrolling_speed"))
                     Spacer()
@@ -1298,7 +2053,9 @@ private struct AdvancedPreferencesTab: View {
                         .foregroundStyle(.secondary)
                         .frame(minWidth: 64, alignment: .trailing)
                 }
+                }
 
+                row("advanced.scroll.max_height") {
                 HStack {
                     Text(L10n.tr("preferences.advanced.max_height"))
                     Spacer()
@@ -1314,7 +2071,9 @@ private struct AdvancedPreferencesTab: View {
                     .frame(width: 100)
                     .font(.system(size: 12, design: .monospaced))
                 }
+                }
 
+                row("advanced.scroll.manual") {
                 Toggle(
                     L10n.tr("preferences.advanced.manual_scrolling"),
                     isOn: Binding(
@@ -1322,7 +2081,9 @@ private struct AdvancedPreferencesTab: View {
                         set: { v in viewModel.mutate { $0.manualScrollingMode = v } }
                     )
                 )
+                }
 
+                row("advanced.scroll.reverse") {
                 Toggle(
                     L10n.tr("preferences.advanced.reverse_scrolling_direction"),
                     isOn: Binding(
@@ -1330,9 +2091,10 @@ private struct AdvancedPreferencesTab: View {
                         set: { v in viewModel.mutate { $0.reverseScrollingCaptureDirection = v } }
                     )
                 )
+                }
             }
 
-            sectionCard(title: L10n.tr("preferences.advanced.section.window_bg")) {
+            sectionCard(id: "advanced.window_bg", title: L10n.tr("preferences.advanced.section.window_bg"), focusedID: viewModel.focusedPreferenceID) {
                 HStack(spacing: 8) {
                     ForEach(PreferencesViewModel.WindowBackgroundKind.allCases) { kind in
                         let isSelected = viewModel.selectedWindowBackgroundKind == kind
@@ -1359,10 +2121,15 @@ private struct AdvancedPreferencesTab: View {
                             .contentShape(RoundedRectangle(cornerRadius: BSTheme.cornerRadiusSmall + 2, style: .continuous))
                         }
                         .buttonStyle(.plain)
+                        .preferenceSearchAnchor(
+                            "advanced.window_bg.\(kind.rawValue)",
+                            isFocused: viewModel.focusedPreferenceID == "advanced.window_bg.\(kind.rawValue)"
+                        )
                     }
                 }
 
                 if viewModel.selectedWindowBackgroundKind == .solidColor {
+                    row("advanced.window_bg.hex") {
                     HStack(spacing: 8) {
                         Text(L10n.tr("preferences.advanced.solid_hex"))
                         Spacer()
@@ -1382,10 +2149,12 @@ private struct AdvancedPreferencesTab: View {
                         .frame(width: 105)
                     }
                     .padding(.top, 4)
+                    }
                 }
             }
 
-            sectionCard(title: L10n.tr("preferences.advanced.section.url_api")) {
+            sectionCard(id: "advanced.url_api", title: L10n.tr("preferences.advanced.section.url_api"), focusedID: viewModel.focusedPreferenceID) {
+                row("advanced.deeplink.enable") {
                 Toggle(
                     L10n.tr("preferences.advanced.enable_deeplinks"),
                     isOn: Binding(
@@ -1393,6 +2162,7 @@ private struct AdvancedPreferencesTab: View {
                         set: { v in viewModel.mutate { $0.enableDeeplinks = v } }
                     )
                 )
+                }
 
                 VStack(alignment: .leading, spacing: 5) {
                     ForEach(PreferencesViewModel.deeplinkExamples, id: \.url) { item in
@@ -1418,6 +2188,10 @@ private struct AdvancedPreferencesTab: View {
                             .buttonStyle(.plain)
                             .help(L10n.tr("preferences.advanced.copy_url_help"))
                         }
+                        .preferenceSearchAnchor(
+                            PreferencesSearchCatalog.deeplinkAnchorID(for: item.url),
+                            isFocused: viewModel.focusedPreferenceID == PreferencesSearchCatalog.deeplinkAnchorID(for: item.url)
+                        )
                     }
                 }
                 .padding(8)
@@ -1427,7 +2201,130 @@ private struct AdvancedPreferencesTab: View {
                 )
             }
 
-            sectionCard(title: L10n.tr("preferences.advanced.section.history_reset")) {
+            sectionCard(id: "advanced.redaction", title: "智能隐私脱敏默认配置", focusedID: viewModel.focusedPreferenceID) {
+                row("advanced.redaction.auto_on_capture") {
+                VStack(alignment: .leading, spacing: 3) {
+                    Toggle(
+                        "截图后自动打码",
+                        isOn: Binding(
+                            get: { viewModel.preferences.autoRedactionConfig.autoRedactOnCapture },
+                            set: { enabled in viewModel.mutate { $0.autoRedactionConfig.autoRedactOnCapture = enabled } }
+                        )
+                    )
+                    Text("截图完成时自动识别并打码下方勾选的敏感信息")
+                        .font(.system(size: 11))
+                        .foregroundStyle(.secondary)
+                }
+                }
+
+                Divider().opacity(0.5)
+
+                row("advanced.redaction.mode") {
+                HStack {
+                    Text("默认脱敏遮罩方式")
+                    Spacer()
+                    Picker(
+                        "默认脱敏遮罩方式",
+                        selection: Binding(
+                            get: { viewModel.preferences.autoRedactionConfig.concealMode },
+                            set: { mode in viewModel.mutate { $0.autoRedactionConfig.concealMode = mode } }
+                        )
+                    ) {
+                        Text("马赛克").tag(ConcealMode.mosaic)
+                        Text("模糊").tag(ConcealMode.blur)
+                        Text("擦除").tag(ConcealMode.erase)
+                    }
+                    .labelsHidden()
+                    .pickerStyle(.segmented)
+                    .frame(width: 220)
+                }
+                }
+
+                LazyVGrid(columns: [GridItem(.adaptive(minimum: 150), spacing: 8)], alignment: .leading, spacing: 6) {
+                    ForEach(SensitiveEntityKind.allCases, id: \.self) { kind in
+                        Toggle(
+                            kind.displayName,
+                            isOn: Binding(
+                                get: { viewModel.preferences.autoRedactionConfig.enabledKinds.contains(kind) },
+                                set: { enabled in
+                                    viewModel.mutate {
+                                        if enabled {
+                                            $0.autoRedactionConfig.enabledKinds.insert(kind)
+                                        } else {
+                                            $0.autoRedactionConfig.enabledKinds.remove(kind)
+                                        }
+                                    }
+                                }
+                            )
+                        )
+                        .preferenceSearchAnchor(
+                            "advanced.redaction.\(kind.rawValue)",
+                            isFocused: viewModel.focusedPreferenceID == "advanced.redaction.\(kind.rawValue)"
+                        )
+                    }
+                }
+            }
+
+            sectionCard(id: "advanced.automation", title: "截图后自动化规则", focusedID: viewModel.focusedPreferenceID) {
+                HStack {
+                    Text("按来源应用或窗口标题自动触发脱敏、保存、贴图或上传")
+                        .font(.system(size: 11))
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    Button("+ 添加示例规则") {
+                        viewModel.addDefaultAutomationRule()
+                    }
+                    .controlSize(.small)
+                    .fixedSize()
+                }
+
+                if viewModel.automationRules.isEmpty {
+                    Text("暂无自动化规则")
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(.secondary)
+                        .padding(.vertical, 4)
+                } else {
+                    VStack(spacing: 6) {
+                        ForEach(viewModel.automationRules) { rule in
+                            HStack(spacing: 8) {
+                                Toggle(
+                                    "",
+                                    isOn: Binding(
+                                        get: { rule.isEnabled },
+                                        set: { _ in viewModel.toggleAutomationRule(id: rule.id) }
+                                    )
+                                )
+                                .labelsHidden()
+                                .toggleStyle(.switch)
+                                .controlSize(.mini)
+
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(rule.name)
+                                        .font(.system(size: 12, weight: .medium))
+                                    Text("动作数：\(rule.actions.count)")
+                                        .font(.system(size: 10.5))
+                                        .foregroundStyle(.secondary)
+                                }
+
+                                Spacer()
+
+                                Button(role: .destructive) {
+                                    viewModel.deleteAutomationRule(id: rule.id)
+                                } label: {
+                                    Image(systemName: "trash")
+                                        .font(.system(size: 11))
+                                }
+                                .buttonStyle(.plain)
+                                .foregroundStyle(.secondary)
+                            }
+                            .padding(.vertical, 3)
+                        }
+                    }
+                }
+            }
+
+            sectionCard(id: "advanced.history", title: L10n.tr("preferences.advanced.section.history_reset"), focusedID: viewModel.focusedPreferenceID) {
+                row("advanced.history_limit") {
                 HStack {
                     Text(L10n.tr("preferences.advanced.history_limit"))
                     Spacer()
@@ -1443,7 +2340,9 @@ private struct AdvancedPreferencesTab: View {
                             .font(.system(size: 12, design: .monospaced))
                     }
                 }
+                }
 
+                row("advanced.splash") {
                 Toggle(
                     L10n.tr("preferences.advanced.dont_show_splash"),
                     isOn: Binding(
@@ -1451,9 +2350,11 @@ private struct AdvancedPreferencesTab: View {
                         set: { v in viewModel.mutate { $0.dontShowSplash = v } }
                     )
                 )
+                }
 
                 Divider().opacity(0.5)
 
+                row("advanced.reset") {
                 HStack {
                     if viewModel.isConfirmingReset {
                         Text(L10n.tr("preferences.advanced.reset_confirm_prompt"))
@@ -1484,6 +2385,7 @@ private struct AdvancedPreferencesTab: View {
                         .fixedSize()
                     }
                 }
+                }
             }
         }
     }
@@ -1500,8 +2402,14 @@ private struct AdvancedPreferencesTab: View {
 
 // MARK: - Shared Card Section Container
 
-private func sectionCard<Content: View>(title: String, @ViewBuilder content: () -> Content) -> some View {
-    VStack(alignment: .leading, spacing: 10) {
+private func sectionCard<Content: View>(
+    id: String,
+    title: String,
+    focusedID: String?,
+    @ViewBuilder content: () -> Content
+) -> some View {
+    let isFocused = focusedID == id
+    return VStack(alignment: .leading, spacing: 10) {
         Text(title)
             .font(.system(size: 12, weight: .semibold))
             .foregroundStyle(.secondary)
@@ -1512,11 +2420,12 @@ private func sectionCard<Content: View>(title: String, @ViewBuilder content: () 
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(
             RoundedRectangle(cornerRadius: BSTheme.cornerRadiusMedium, style: .continuous)
-                .fill(Color.primary.opacity(0.04))
+                .fill(isFocused ? Color.accentColor.opacity(0.10) : Color.primary.opacity(0.04))
         )
         .overlay(
             RoundedRectangle(cornerRadius: BSTheme.cornerRadiusMedium, style: .continuous)
-                .strokeBorder(Color.primary.opacity(0.09), lineWidth: 1)
+                .strokeBorder(isFocused ? Color.accentColor.opacity(0.85) : Color.primary.opacity(0.09), lineWidth: isFocused ? 1.5 : 1)
         )
     }
+    .id(id)
 }

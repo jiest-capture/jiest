@@ -265,3 +265,43 @@ struct MultiFormatImageEncodingService: ImageEncodingServicing {
         return 1.0
     }
 }
+
+// MARK: - Scene-Based 1x Override Extensions
+
+public extension ImageEncodingServicing {
+    /// Encodes an image with an optional explicit 1x downscale override (`forceDownscaleTo1x`).
+    func encode(
+        _ image: CGImage,
+        format: ImageExportFormat,
+        quality: Double,
+        scaleFactor: CGFloat,
+        downscaleTo1x: Bool,
+        forceDownscaleTo1x: Bool?
+    ) throws -> (data: Data, resolvedFormat: ImageExportFormat) {
+        try encode(
+            image,
+            format: format,
+            quality: quality,
+            scaleFactor: scaleFactor,
+            downscaleTo1x: forceDownscaleTo1x ?? downscaleTo1x
+        )
+    }
+
+    /// Encodes a Base64 Data URI with an optional explicit 1x downscale override (`forceDownscaleTo1x`).
+    func encodeBase64DataURI(
+        _ image: CGImage,
+        format: ImageExportFormat,
+        quality: Double,
+        scaleFactor: CGFloat,
+        downscaleTo1x: Bool,
+        forceDownscaleTo1x: Bool?
+    ) throws -> String {
+        try encodeBase64DataURI(
+            image,
+            format: format,
+            quality: quality,
+            scaleFactor: scaleFactor,
+            downscaleTo1x: forceDownscaleTo1x ?? downscaleTo1x
+        )
+    }
+}

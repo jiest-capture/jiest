@@ -1,6 +1,10 @@
 import AppKit
+import AVFoundation
 import Carbon.HIToolbox
 import CoreGraphics
+import CoreVideo
+import ImageIO
+import UniformTypeIdentifiers
 import XCTest
 @testable import Jiest
 
@@ -472,6 +476,288 @@ final class CaptureCoordinateAndServiceTests: XCTestCase {
             area.options.contains(.mouseMoved) && area.options.contains(.activeAlways)
         }
         XCTAssertTrue(hasActiveAlwaysMouseMoved)
+    }
+
+    func testRecordingRegionMapsQuartzSelectionOntoAppKitRedBoxAndTopLeftSourceRect() {
+        let primaryHeight: CGFloat = 900
+        let primary = CGRect(x: 0, y: 0, width: 1440, height: 900)
+        // 40pt below the top edge of the primary display.
+        let quartzSelection = CGRect(x: 100, y: 40, width: 400, height: 200)
+        let appKit = RecordingRegionGeometry.appKitRecordingRegion(
+            fromQuartzCaptureRect: quartzSelection,
+            primaryDisplayHeight: primaryHeight
+        )
+        XCTAssertEqual(appKit, CGRect(x: 100, y: 660, width: 400, height: 200))
+        XCTAssertEqual(
+            RecordingRegionGeometry.displayLocalSourceRect(appKitRegion: appKit, displayFrame: primary),
+            CGRect(x: 100, y: 40, width: 400, height: 200)
+        )
+
+        let upperDisplay = CGRect(x: 0, y: 900, width: 1920, height: 1080)
+        let upperQuartz = CGRect(x: 80, y: -1000, width: 300, height: 120)
+        let upperAppKit = RecordingRegionGeometry.appKitRecordingRegion(
+            fromQuartzCaptureRect: upperQuartz,
+            primaryDisplayHeight: primaryHeight
+        )
+        XCTAssertEqual(upperAppKit, CGRect(x: 80, y: 1780, width: 300, height: 120))
+        XCTAssertEqual(
+            RecordingRegionGeometry.displayLocalSourceRect(appKitRegion: upperAppKit, displayFrame: upperDisplay),
+            CGRect(x: 80, y: 80, width: 300, height: 120)
+        )
+    }
+
+    func testGIFDestinationWithSpareCapacityKeepsEveryAddedFrame() throws {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("\(UUID().uuidString).gif")
+        defer { try? FileManager.default.removeItem(at: url) }
+        guard let destination = CGImageDestinationCreateWithURL(url as CFURL, UTType.gif.identifier as CFString, 30, nil) else {
+            XCTFail("Failed to create GIF destination")
+            return
+        }
+        let fileProps = [kCGImagePropertyGIFDictionary: [kCGImagePropertyGIFLoopCount: 0]] as CFDictionary
+        CGImageDestinationSetProperties(destination, fileProps)
+        let image = CaptureTestFixtures.makeSolidImage(width: 16, height: 16, color: .annotationRed)
+        let frameProps = [kCGImagePropertyGIFDictionary: [kCGImagePropertyGIFDelayTime: 0.1]] as CFDictionary
+        CGImageDestinationAddImage(destination, image, frameProps)
+        CGImageDestinationAddImage(destination, image, frameProps)
+        XCTAssertTrue(CGImageDestinationFinalize(destination))
+        let source = try XCTUnwrap(CGImageSourceCreateWithURL(url as CFURL, nil))
+        XCTAssertEqual(CGImageSourceGetCount(source), 2)
+    }
+
+    func testH264PixelBufferWriterProducesPlayableMovie() async throws {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("\(UUID().uuidString).mp4")
+        defer { try? FileManager.default.removeItem(at: url) }
+        let width = 64
+        let height = 64
+        let writer = try AVAssetWriter(outputURL: url, fileType: .mp4)
+        let settings: [String: Any] = [
+            AVVideoCodecKey: AVVideoCodecType.h264,
+            AVVideoWidthKey: width,
+            AVVideoHeightKey: height,
+            AVVideoColorPropertiesKey: [
+                AVVideoColorPrimariesKey: AVVideoColorPrimaries_ITU_R_709_2,
+                AVVideoTransferFunctionKey: AVVideoTransferFunction_ITU_R_709_2,
+                AVVideoYCbCrMatrixKey: AVVideoYCbCrMatrix_ITU_R_709_2
+            ],
+            AVVideoCompressionPropertiesKey: [
+                AVVideoAverageBitRateKey: 2_000_000,
+                AVVideoExpectedSourceFrameRateKey: 30
+            ]
+        ]
+        let input = AVAssetWriterInput(mediaType: .video, outputSettings: settings)
+        input.expectsMediaDataInRealTime = true
+        let adaptor = AVAssetWriterInputPixelBufferAdaptor(
+            assetWriterInput: input,
+            sourcePixelBufferAttributes: [
+                kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA,
+                kCVPixelBufferWidthKey as String: width,
+                kCVPixelBufferHeightKey as String: height,
+                kCVPixelBufferIOSurfacePropertiesKey as String: [:] as [String: Any]
+            ]
+        )
+        XCTAssertTrue(writer.canAdd(input))
+        writer.add(input)
+        XCTAssertTrue(writer.startWriting())
+        writer.startSession(atSourceTime: .zero)
+        let pool = try XCTUnwrap(adaptor.pixelBufferPool)
+        for index in 0..<4 {
+            var pixelBuffer: CVPixelBuffer?
+            XCTAssertEqual(CVPixelBufferPoolCreatePixelBuffer(nil, pool, &pixelBuffer), kCVReturnSuccess)
+            let buffer = try XCTUnwrap(pixelBuffer)
+            if let colorSpace = CGColorSpace(name: CGColorSpace.sRGB) {
+                CVBufferSetAttachment(buffer, kCVImageBufferCGColorSpaceKey, colorSpace, .shouldPropagate)
+            }
+            XCTAssertEqual(CVPixelBufferLockBaseAddress(buffer, []), kCVReturnSuccess)
+            if let base = CVPixelBufferGetBaseAddress(buffer) {
+                memset(base, index.isMultiple(of: 2) ? 0 : 255, CVPixelBufferGetBytesPerRow(buffer) * height)
+            }
+            CVPixelBufferUnlockBaseAddress(buffer, [])
+            let time = CMTime(value: CMTimeValue(index), timescale: 30)
+            XCTAssertTrue(adaptor.append(buffer, withPresentationTime: time), writer.error?.localizedDescription ?? "append failed")
+        }
+        input.markAsFinished()
+        await writer.finishWriting()
+        XCTAssertEqual(writer.status, .completed, writer.error?.localizedDescription ?? "writer failed")
+
+        let asset = AVURLAsset(url: url)
+        let playable = try await asset.load(.isPlayable)
+        let duration = try await asset.load(.duration)
+        XCTAssertTrue(playable)
+        XCTAssertGreaterThan(duration.seconds, 0)
+    }
+
+    func testRecordingTimelineTrackerMaintainsStrictMonotonicPTSAcrossPauseAndResume() {
+        var tracker = RecordingTimelineTracker(fps: 30)
+        let t0 = CMTime(value: 1000, timescale: 30)
+        let t1 = CMTime(value: 1001, timescale: 30)
+
+        let adj0 = tracker.nextVideoPTS(for: t0)
+        XCTAssertEqual(adj0, t0)
+        if let adj0 { tracker.recordAppendedVideoPTS(adj0) }
+
+        // Duplicate raw PTS must be rejected.
+        XCTAssertNil(tracker.nextVideoPTS(for: t0))
+
+        let adj1 = tracker.nextVideoPTS(for: t1)
+        XCTAssertEqual(adj1, t1)
+        if let adj1 { tracker.recordAppendedVideoPTS(adj1) }
+
+        // Pause for 5 seconds, then resume.
+        tracker.pause()
+        XCTAssertNil(tracker.nextVideoPTS(for: CMTime(value: 1060, timescale: 30)))
+        tracker.resume()
+
+        let t2 = CMTime(value: 1151, timescale: 30)
+        let adj2 = tracker.nextVideoPTS(for: t2)
+        XCTAssertNotNil(adj2)
+        if let adj2 {
+            XCTAssertGreaterThan(CMTimeCompare(adj2, t1), 0)
+            XCTAssertEqual(CMTimeSubtract(adj2, t1), CMTime(value: 1, timescale: 30))
+            tracker.recordAppendedVideoPTS(adj2)
+        }
+
+        // Subsequent frame continues monotonically.
+        let t3 = CMTime(value: 1152, timescale: 30)
+        let adj3 = tracker.nextVideoPTS(for: t3)
+        XCTAssertNotNil(adj3)
+        if let adj2, let adj3 {
+            XCTAssertGreaterThan(CMTimeCompare(adj3, adj2), 0)
+        }
+    }
+
+    func testRecordingTimelineTrackerFiltersAudioBeforeSessionAndDuringResumeTransition() {
+        var tracker = RecordingTimelineTracker(fps: 30)
+        let t0 = CMTime(value: 300, timescale: 30)
+        let t1 = CMTime(value: 301, timescale: 30)
+
+        // Before session starts, audio is dropped.
+        XCTAssertNil(tracker.nextAudioTiming(for: t0))
+
+        if let adj0 = tracker.nextVideoPTS(for: t0) { tracker.recordAppendedVideoPTS(adj0) }
+        // Audio earlier than firstAdjustedPTS is dropped.
+        XCTAssertNil(tracker.nextAudioTiming(for: CMTime(value: 299, timescale: 30)))
+
+        // Valid audio at t0 passes, duplicate t0 is dropped.
+        let a0 = tracker.nextAudioTiming(for: t0)
+        XCTAssertEqual(a0?.adjustedPTS, t0)
+        if let a0 { tracker.recordAppendedAudioPTS(a0.adjustedPTS) }
+        XCTAssertNil(tracker.nextAudioTiming(for: t0))
+
+        if let adj1 = tracker.nextVideoPTS(for: t1) { tracker.recordAppendedVideoPTS(adj1) }
+        tracker.pause()
+        tracker.resume()
+
+        // Audio arriving before the first resumed video frame updates pause offset must be dropped.
+        XCTAssertNil(tracker.nextAudioTiming(for: CMTime(value: 450, timescale: 30)))
+
+        let t2 = CMTime(value: 451, timescale: 30)
+        if let adj2 = tracker.nextVideoPTS(for: t2) { tracker.recordAppendedVideoPTS(adj2) }
+
+        let a2 = tracker.nextAudioTiming(for: t2)
+        XCTAssertNotNil(a2)
+        if let a2 {
+            XCTAssertGreaterThan(CMTimeCompare(a2.adjustedPTS, t0), 0)
+        }
+    }
+
+    func testH264WriterWithPauseResumeTimelineProducesPlayableMovie() async throws {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("\(UUID().uuidString).mp4")
+        defer { try? FileManager.default.removeItem(at: url) }
+        let width = 64
+        let height = 64
+        let writer = try AVAssetWriter(outputURL: url, fileType: .mp4)
+        writer.shouldOptimizeForNetworkUse = true
+        let input = AVAssetWriterInput(mediaType: .video, outputSettings: [
+            AVVideoCodecKey: AVVideoCodecType.h264,
+            AVVideoWidthKey: width,
+            AVVideoHeightKey: height,
+            AVVideoCompressionPropertiesKey: [
+                AVVideoAverageBitRateKey: 2_000_000,
+                AVVideoExpectedSourceFrameRateKey: 30
+            ]
+        ])
+        input.expectsMediaDataInRealTime = true
+        let adaptor = AVAssetWriterInputPixelBufferAdaptor(
+            assetWriterInput: input,
+            sourcePixelBufferAttributes: [
+                kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA,
+                kCVPixelBufferWidthKey as String: width,
+                kCVPixelBufferHeightKey as String: height,
+                kCVPixelBufferIOSurfacePropertiesKey as String: [:] as [String: Any]
+            ]
+        )
+        writer.add(input)
+        XCTAssertTrue(writer.startWriting())
+
+        var tracker = RecordingTimelineTracker(fps: 30)
+        let rawTimes: [CMTime] = [
+            CMTime(value: 300, timescale: 30),
+            CMTime(value: 301, timescale: 30),
+            CMTime(value: 480, timescale: 30),
+            CMTime(value: 481, timescale: 30)
+        ]
+        let pool = try XCTUnwrap(adaptor.pixelBufferPool)
+        var started = false
+        for (idx, raw) in rawTimes.enumerated() {
+            if idx == 2 {
+                tracker.pause()
+                tracker.resume()
+            }
+            let pts = try XCTUnwrap(tracker.nextVideoPTS(for: raw))
+            if !started {
+                writer.startSession(atSourceTime: pts)
+                started = true
+            }
+            var pb: CVPixelBuffer?
+            XCTAssertEqual(CVPixelBufferPoolCreatePixelBuffer(nil, pool, &pb), kCVReturnSuccess)
+            let buffer = try XCTUnwrap(pb)
+            XCTAssertTrue(adaptor.append(buffer, withPresentationTime: pts))
+            tracker.recordAppendedVideoPTS(pts)
+        }
+        input.markAsFinished()
+        await writer.finishWriting()
+        XCTAssertEqual(writer.status, .completed, writer.error?.localizedDescription ?? "writer failed")
+
+        let asset = AVURLAsset(url: url)
+        let playable = try await asset.load(.isPlayable)
+        XCTAssertTrue(playable)
+    }
+
+    func testClippedAppKitRecordingRegionMatchesLargestDisplayIntersection() {
+        let primary = CGRect(x: 0, y: 0, width: 1440, height: 900)
+        let leftSecondary = CGRect(x: -1920, y: 0, width: 1920, height: 1080)
+        let displays = [primary, leftSecondary]
+
+        // Selection spans mostly onto primary (300pt) and slightly onto leftSecondary (100pt).
+        let crossDisplayAppKit = CGRect(x: -100, y: 200, width: 400, height: 300)
+        let clipped = RecordingRegionGeometry.clippedAppKitRecordingRegion(
+            appKitRegion: crossDisplayAppKit,
+            displayFrames: displays
+        )
+        XCTAssertEqual(clipped, CGRect(x: 0, y: 200, width: 300, height: 300))
+        XCTAssertEqual(
+            RecordingRegionGeometry.displayLocalSourceRect(appKitRegion: clipped!, displayFrame: primary),
+            CGRect(x: 0, y: 400, width: 300, height: 300)
+        )
+
+        // Negative-coordinate secondary display selection stays intact.
+        let secondaryOnly = CGRect(x: -800, y: 120, width: 400, height: 240)
+        XCTAssertEqual(
+            RecordingRegionGeometry.clippedAppKitRecordingRegion(appKitRegion: secondaryOnly, displayFrames: displays),
+            secondaryOnly
+        )
+    }
+
+    @MainActor
+    func testUnconstrainedRecordingBorderWindowPreservesExactFrameNearTopEdge() {
+        let topEdgeFrame = NSRect(x: -3, y: 700, width: 406, height: 206)
+        let window = UnconstrainedRecordingBorderWindow(
+            contentRect: topEdgeFrame,
+            styleMask: [.borderless],
+            backing: .buffered,
+            defer: false
+        )
+        XCTAssertEqual(window.constrainFrameRect(topEdgeFrame, to: nil), topEdgeFrame)
     }
 }
 

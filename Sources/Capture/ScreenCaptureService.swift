@@ -18,6 +18,11 @@ internal final class ScreenCaptureService: ScreenCaptureServicing {
     private var activeCountdownOverlay: DelayedCaptureCountdownOverlay?
     private var cancelDelayedFlag: Bool = false
 
+    /// Quick action chosen in the most recent area-capture confirmation toolbar, if any.
+    private(set) var lastAreaQuickAction: AreaQuickAction?
+    /// Optional callback invoked when the user clicks a quick action in the area-capture confirmation toolbar.
+    var onAreaQuickAction: (@MainActor (AreaQuickAction) -> Void)?
+
     private(set) var lastCapturedRect: CGRect? {
         didSet {
             persistLastCapturedRect(lastCapturedRect)
@@ -117,6 +122,64 @@ internal final class ScreenCaptureService: ScreenCaptureServicing {
         )
     }
 
+    /// Captures all connected displays and composites them into a single combined image
+    /// preserving their relative multi-monitor Quartz layout.
+    func captureAllDisplaysCombined(
+        options: CaptureOptions
+    ) async throws -> CaptureResult {
+        cancelActiveOverlays()
+
+        let snapshots = try await backend.captureAllDisplays(
+            includeCursor: options.includeCursor,
+            excludeSelfWindows: options.excludeSelfWindows,
+            additionalExcludedWindowIDs: []
+        )
+        guard !snapshots.isEmpty else {
+            throw JiestError.noDisplayAvailable
+        }
+
+        if snapshots.count == 1, let only = snapshots.first {
+            let scale = only.display.frame.width > 0
+                ? max(1.0, CGFloat(only.image.width) / only.display.frame.width)
+                : max(1.0, only.display.backingScaleFactor)
+            let metadata = CaptureMetadata(
+                capturedAt: Date(),
+                mode: .fullscreen,
+                displayID: only.display.displayID,
+                captureRect: only.display.frame,
+                backingScaleFactor: scale,
+                isScrollingCapture: false
+            )
+            return CaptureResult(image: only.image, scaleFactor: scale, metadata: metadata)
+        }
+
+        var unionRect = snapshots[0].display.frame
+        for snapshot in snapshots.dropFirst() {
+            unionRect = unionRect.union(snapshot.display.frame)
+        }
+
+        guard let composited = CaptureCoordinateConverter.cropAndComposite(
+            quartzRect: unionRect,
+            from: snapshots
+        ) else {
+            throw JiestError.noDisplayAvailable
+        }
+
+        let metadata = CaptureMetadata(
+            capturedAt: Date(),
+            mode: .fullscreen,
+            displayID: composited.primaryDisplay.displayID,
+            captureRect: unionRect,
+            backingScaleFactor: composited.scaleFactor,
+            isScrollingCapture: false
+        )
+        return CaptureResult(
+            image: composited.image,
+            scaleFactor: composited.scaleFactor,
+            metadata: metadata
+        )
+    }
+
     // MARK: - Area Capture (Advanced Frozen & Legacy Live)
 
     func captureArea(
@@ -197,12 +260,18 @@ internal final class ScreenCaptureService: ScreenCaptureServicing {
             initialMouseQuartz: backend.currentMouseLocationQuartz(),
             unit: prefs.measurementUnit,
             colorFormat: prefs.defaultColorFormat,
-            allowWindowSwitch: true
+            allowWindowSwitch: true,
+            confirmBeforeFinish: prefs.areaCaptureConfirmBeforeFinish
         )
         activeAreaOverlay = overlay
+        lastAreaQuickAction = nil
         let outcome = await overlay.run()
+        let bakedStrokes = overlay.overlayStrokes
+        let bakedShape = overlay.selectionShape
+        let bakedLasso = overlay.lassoQuartzPoints
         activeAreaOverlay = nil
 
+        let selectedRect: CGRect
         switch outcome {
         case .cancelled:
             throw JiestError.captureCancelled
@@ -213,7 +282,19 @@ internal final class ScreenCaptureService: ScreenCaptureServicing {
             }
             return try await captureAnyWindow(windowID: pickedWindow.windowID, options: options)
 
-        case .rect(let selectedRect):
+        case .quickAction(let rect, let action):
+            if action == .cancel {
+                throw JiestError.captureCancelled
+            }
+            lastAreaQuickAction = action
+            onAreaQuickAction?(action)
+            selectedRect = rect
+
+        case .rect(let rect):
+            selectedRect = rect
+        }
+
+        do {
             let standardized = selectedRect.standardized
             guard standardized.width >= 1, standardized.height >= 1 else {
                 throw JiestError.invalidCaptureRect
@@ -233,8 +314,15 @@ internal final class ScreenCaptureService: ScreenCaptureServicing {
                     backingScaleFactor: cropped.scaleFactor,
                     isScrollingCapture: false
                 )
-                return CaptureResult(
+                let baked = Self.bakeAreaMarkup(
                     image: cropped.image,
+                    selection: standardized,
+                    shape: bakedShape,
+                    lassoQuartz: bakedLasso,
+                    strokes: bakedStrokes
+                )
+                return CaptureResult(
+                    image: baked,
                     scaleFactor: cropped.scaleFactor,
                     metadata: metadata
                 )
@@ -258,19 +346,52 @@ internal final class ScreenCaptureService: ScreenCaptureServicing {
                 backingScaleFactor: captured.scaleFactor,
                 isScrollingCapture: false
             )
-            return CaptureResult(
+            let maskedImage = Self.bakeAreaMarkup(
                 image: captured.image,
+                selection: standardized,
+                shape: bakedShape,
+                lassoQuartz: bakedLasso,
+                strokes: []
+            )
+            let overlayAnnotations = AreaMarkupCompositor.makeAnnotations(
+                from: bakedStrokes,
+                imagePixelSize: CGSize(width: maskedImage.width, height: maskedImage.height),
+                selectionPointSize: standardized.size
+            )
+            return CaptureResult(
+                image: maskedImage,
                 scaleFactor: captured.scaleFactor,
-                metadata: metadata
+                metadata: metadata,
+                initialAnnotations: overlayAnnotations
             )
         }
+    }
+
+    private static func bakeAreaMarkup(
+        image: CGImage,
+        selection: CGRect,
+        shape: AreaSelectionShape,
+        lassoQuartz: [CGPoint],
+        strokes: [AreaOverlayAnnotationStroke]
+    ) -> CGImage {
+        guard shape != .rectangle || !strokes.isEmpty else { return image }
+        let local = lassoQuartz.map { CGPoint(x: $0.x - selection.minX, y: $0.y - selection.minY) }
+        return AreaMarkupCompositor.apply(
+            to: image,
+            selectionPointSize: selection.size,
+            shape: shape,
+            lassoLocalPoints: local,
+            strokes: strokes
+        )
     }
 
     // MARK: - Repeat Last Area
 
     func repeatLastArea(options: CaptureOptions) async throws -> CaptureResult {
         if let rect = lastCapturedRect, rect.width > 0, rect.height > 0 {
-            let result = try await captureArea(rect: rect, options: options)
+            let displays = (try? await backend.availableDisplays()) ?? []
+            let resolvedRect = Self.resolveRepeatAreaRect(rect, availableDisplays: displays)
+            let result = try await captureArea(rect: resolvedRect, options: options)
             var updatedMeta = result.metadata
             updatedMeta.mode = .repeatArea
             return CaptureResult(
@@ -285,6 +406,42 @@ internal final class ScreenCaptureService: ScreenCaptureServicing {
         return try await captureArea(rect: nil, options: options)
     }
 
+    /// Resolves a persisted repeat-area rectangle against currently connected displays.
+    /// If the rect no longer intersects any connected display (e.g. external monitor unplugged),
+    /// centers a size-clamped safe rectangle on the primary display.
+    internal static func resolveRepeatAreaRect(
+        _ rect: CGRect,
+        availableDisplays displays: [DisplayInfo]
+    ) -> CGRect {
+        let standardized = rect.standardized
+        guard !displays.isEmpty else { return standardized }
+
+        let intersectsAnyDisplay = displays.contains { display in
+            let intersection = standardized.intersection(display.frame)
+            return !intersection.isNull && intersection.width >= 4 && intersection.height >= 4
+        }
+        if intersectsAnyDisplay {
+            return standardized
+        }
+
+        let primary = displays.first(where: \.isMain) ?? displays[0]
+        let insetX = min(24, primary.frame.width * 0.1)
+        let insetY = min(48, primary.frame.height * 0.1)
+        let safeFrame = primary.frame.insetBy(dx: insetX, dy: insetY)
+        let targetBounds = (safeFrame.width >= 16 && safeFrame.height >= 16) ? safeFrame : primary.frame
+
+        let clampedWidth = max(16, min(standardized.width, targetBounds.width))
+        let clampedHeight = max(16, min(standardized.height, targetBounds.height))
+        let originX = targetBounds.midX - clampedWidth / 2
+        let originY = targetBounds.midY - clampedHeight / 2
+        return CGRect(
+            x: originX.rounded(),
+            y: originY.rounded(),
+            width: clampedWidth.rounded(),
+            height: clampedHeight.rounded()
+        )
+    }
+
     // MARK: - Active Window & Any Window Capture
 
     func captureActiveWindow(options: CaptureOptions) async throws -> CaptureResult {
@@ -294,7 +451,7 @@ internal final class ScreenCaptureService: ScreenCaptureServicing {
             throw JiestError.screenRecordingPermissionDenied
         }
 
-        let displays = (try? await backend.availableDisplays()) ?? []
+        let displays = try await backend.availableDisplays()
         let rawWindows = try await backend.availableWindows(excludingSelf: options.excludeSelfWindows)
         let windows = WindowCandidateFilter.filter(
             rawWindows,
@@ -306,16 +463,14 @@ internal final class ScreenCaptureService: ScreenCaptureServicing {
             throw JiestError.noWindowAvailable
         }
 
-        // Prefer the topmost normal-layer window of the current frontmost non-Jiest application.
-        let targetWindow: WindowInfo?
-        if let frontPID = backend.frontmostApplicationPID(),
-           let frontMatch = windows.first(where: { $0.ownerPID == frontPID && $0.layer == 0 }) {
-            targetWindow = frontMatch
-        } else if let topNormal = windows.first(where: { $0.layer == 0 }) {
-            targetWindow = topNormal
-        } else {
-            targetWindow = windows.first
-        }
+        let frontPID = backend.frontmostApplicationPID()
+        let mouseQuartz = backend.currentMouseLocationQuartz()
+        let targetWindow = Self.selectActiveWindow(
+            from: windows,
+            displays: displays,
+            frontmostPID: frontPID,
+            mouseLocationQuartz: mouseQuartz
+        )
 
         guard let resolvedWindow = targetWindow else {
             throw JiestError.noWindowAvailable
@@ -326,6 +481,161 @@ internal final class ScreenCaptureService: ScreenCaptureServicing {
             mode: .activeWindow,
             options: options
         )
+    }
+
+    internal static func selectActiveWindow(
+        from windows: [WindowInfo],
+        displays: [DisplayInfo],
+        frontmostPID: pid_t?,
+        mouseLocationQuartz: CGPoint
+    ) -> WindowInfo? {
+        guard !windows.isEmpty else {
+            return nil
+        }
+
+        let candidates: [WindowInfo]
+        if let frontmostPID {
+            let frontmostNormal = windows.filter { $0.ownerPID == frontmostPID && $0.layer == 0 }
+            if !frontmostNormal.isEmpty {
+                candidates = frontmostNormal
+            } else {
+                let normalWindows = windows.filter { $0.layer == 0 }
+                guard !normalWindows.isEmpty else {
+                    return windows.first
+                }
+                candidates = normalWindows
+            }
+        } else {
+            let normalWindows = windows.filter { $0.layer == 0 }
+            guard !normalWindows.isEmpty else {
+                return windows.first
+            }
+            candidates = normalWindows
+        }
+
+        guard candidates.count > 1, !displays.isEmpty else {
+            return candidates.first
+        }
+
+        let activeDisplay = CaptureCoordinateConverter.displayContaining(
+            quartzPoint: mouseLocationQuartz,
+            displays: displays
+        )
+
+        func isSuspiciousOversizedUntitledContainer(_ win: WindowInfo) -> Bool {
+            guard win.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                return false
+            }
+
+            if let bestDisplay = CaptureCoordinateConverter.displayIntersectingMost(
+                quartzRect: win.frame,
+                displays: displays
+            ), win.frame.width > bestDisplay.frame.width * 1.05
+                || win.frame.height > bestDisplay.frame.height * 1.05 {
+                return true
+            }
+
+            var heavilyCoveredDisplays = 0
+            for display in displays {
+                let displayArea = display.frame.width * display.frame.height
+                guard displayArea > 0 else { continue }
+                let intersection = win.frame.intersection(display.frame)
+                guard !intersection.isNull, !intersection.isEmpty else { continue }
+                if intersection.width * intersection.height >= displayArea * 0.5 {
+                    heavilyCoveredDisplays += 1
+                    if heavilyCoveredDisplays >= 2 {
+                        return true
+                    }
+                }
+            }
+
+            return false
+        }
+
+        func isOnActiveDisplay(_ win: WindowInfo) -> Bool {
+            guard let activeDisplay else {
+                return false
+            }
+            let center = CGPoint(x: win.frame.midX, y: win.frame.midY)
+            if activeDisplay.frame.contains(center) {
+                return true
+            }
+            return CaptureCoordinateConverter.displayIntersectingMost(
+                quartzRect: win.frame,
+                displays: displays
+            )?.displayID == activeDisplay.displayID
+        }
+
+        func isFullscreenOnActiveDisplay(_ win: WindowInfo) -> Bool {
+            guard let activeDisplay else {
+                return false
+            }
+            return WindowCaptureGeometryResolver.isFullscreenWindow(
+                windowFrame: win.frame,
+                owningDisplayFrame: activeDisplay.frame
+            )
+        }
+
+        let nonSuspicious = candidates.filter { !isSuspiciousOversizedUntitledContainer($0) }
+        let pool = nonSuspicious.isEmpty ? candidates : nonSuspicious
+
+        guard pool.count > 1 else {
+            return pool.first
+        }
+
+        struct RankedCandidate {
+            let window: WindowInfo
+            let onActiveDisplay: Bool
+            let isSubstantive: Bool
+            let zOrderIndex: Int
+        }
+
+        let ranked = pool.enumerated().map { index, window in
+            let hasTitle = !window.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            return RankedCandidate(
+                window: window,
+                onActiveDisplay: isOnActiveDisplay(window),
+                isSubstantive: hasTitle || isFullscreenOnActiveDisplay(window),
+                zOrderIndex: index
+            )
+        }
+
+        return ranked.min { lhs, rhs in
+            if lhs.onActiveDisplay != rhs.onActiveDisplay {
+                return lhs.onActiveDisplay
+            }
+            if lhs.isSubstantive != rhs.isSubstantive {
+                return lhs.isSubstantive
+            }
+            return lhs.zOrderIndex < rhs.zOrderIndex
+        }?.window
+    }
+
+    func pickWindow(options: CaptureOptions) async throws -> WindowInfo {
+        cancelActiveOverlays()
+        guard backend.checkPermissions().screenRecordingGranted else {
+            throw JiestError.screenRecordingPermissionDenied
+        }
+        let displays = try await backend.availableDisplays()
+        let rawWindows = try await backend.availableWindows(excludingSelf: options.excludeSelfWindows)
+        let windows = WindowCandidateFilter.filter(
+            rawWindows,
+            displays: displays,
+            excludingSelf: options.excludeSelfWindows,
+            selfPID: ProcessInfo.processInfo.processIdentifier
+        )
+        guard !windows.isEmpty else { throw JiestError.noWindowAvailable }
+        let picker = WindowPickerOverlayCoordinator(
+            displays: displays,
+            windows: windows,
+            primaryDisplayHeight: backend.primaryDisplayHeight(),
+            initialMouseQuartz: backend.currentMouseLocationQuartz()
+        )
+        activeWindowPickerOverlay = picker
+        let picked = await picker.run()
+        activeWindowPickerOverlay = nil
+        guard let picked else { throw JiestError.captureCancelled }
+        return picked
     }
 
     func captureAnyWindow(

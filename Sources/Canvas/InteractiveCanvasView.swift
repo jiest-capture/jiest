@@ -33,6 +33,7 @@ private enum CanvasHandle: Equatable {
     case arrowControl
     case counterNub
     case magnifierSource
+    case magnifierCallout
     case magnifierRadius
 }
 
@@ -41,6 +42,7 @@ private enum DragMode {
     case pan(lastWindowPoint: CGPoint)
     case drawNew(startDocPoint: CGPoint, currentPoints: [CGPoint])
     case selectMarquee(anchorDocPoint: CGPoint)
+    case selectAnnotationsMarquee(anchorDocPoint: CGPoint, additive: Bool)
     case moveAnnotation(
         originalAnnotations: [UUID: Annotation],
         startDocPoint: CGPoint
@@ -63,17 +65,148 @@ private enum LiveRulerMode: Equatable {
 
 // MARK: - Container Scroll View
 
+/// Viewport-pinned minimap overlay fixed to the top-right corner of `CanvasContainerScrollView`.
+final class CanvasMinimapOverlayView: NSView {
+    static let cardPadding: CGFloat = 4.0
+    static let viewportInset: CGFloat = 12.0
+
+    weak var scrollView: CanvasContainerScrollView?
+    private(set) var renderedImageRect: CGRect = .zero
+
+    override var isFlipped: Bool { true }
+
+    static func computeLayout(
+        imagePixelSize: CGSize,
+        maxCardWidth: CGFloat = BSTheme.minimapMaxWidth,
+        maxCardHeight: CGFloat = BSTheme.minimapMaxHeight,
+        padding: CGFloat = cardPadding
+    ) -> (cardSize: CGSize, imageRect: CGRect) {
+        let imageW = max(1.0, imagePixelSize.width)
+        let imageH = max(1.0, imagePixelSize.height)
+        let maxContentW = max(1.0, maxCardWidth - padding * 2.0)
+        let maxContentH = max(1.0, maxCardHeight - padding * 2.0)
+        let scale = min(maxContentW / imageW, maxContentH / imageH)
+        let fittedW = imageW * scale
+        let fittedH = imageH * scale
+        let cardSize = CGSize(
+            width: min(maxCardWidth, ceil(fittedW + padding * 2.0 - 0.0001)),
+            height: min(maxCardHeight, ceil(fittedH + padding * 2.0 - 0.0001))
+        )
+        let imageRect = CGRect(
+            x: (cardSize.width - fittedW) * 0.5,
+            y: (cardSize.height - fittedH) * 0.5,
+            width: fittedW,
+            height: fittedH
+        )
+        return (cardSize, imageRect)
+    }
+
+    func updateImageRect(_ rect: CGRect) {
+        renderedImageRect = rect
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        guard let ctx = NSGraphicsContext.current?.cgContext,
+              let scrollView,
+              let image = scrollView.canvasView.minimapCompositeImage else { return }
+
+        let cardBounds = bounds
+        let imageRect = renderedImageRect.isEmpty
+            ? Self.computeLayout(imagePixelSize: CGSize(width: image.width, height: image.height)).imageRect
+            : renderedImageRect
+
+        ctx.saveGState()
+        ctx.setFillColor(NSColor.black.withAlphaComponent(0.58).cgColor)
+        ctx.addPath(CGPath(roundedRect: cardBounds, cornerWidth: 8, cornerHeight: 8, transform: nil))
+        ctx.fillPath()
+
+        ctx.setStrokeColor(NSColor.white.withAlphaComponent(0.18).cgColor)
+        ctx.setLineWidth(1.0)
+        ctx.addPath(CGPath(roundedRect: cardBounds.insetBy(dx: 0.5, dy: 0.5), cornerWidth: 8, cornerHeight: 8, transform: nil))
+        ctx.strokePath()
+
+        ctx.saveGState()
+        ctx.interpolationQuality = .high
+        ctx.addPath(CGPath(roundedRect: imageRect, cornerWidth: 5, cornerHeight: 5, transform: nil))
+        ctx.clip()
+        ctx.translateBy(x: imageRect.minX, y: imageRect.maxY)
+        ctx.scaleBy(x: 1, y: -1)
+        ctx.draw(image, in: CGRect(origin: .zero, size: imageRect.size))
+        ctx.restoreGState()
+
+        let clip = scrollView.contentView.bounds
+        let docImageFrame = scrollView.canvasView.compositeImageFrameInView
+        if docImageFrame.width > 0, docImageFrame.height > 0 {
+            let visibleInImage = clip.intersection(docImageFrame)
+            let normX = min(1.0, max(0.0, (visibleInImage.minX - docImageFrame.minX) / docImageFrame.width))
+            let normY = min(1.0, max(0.0, (visibleInImage.minY - docImageFrame.minY) / docImageFrame.height))
+            let normW = min(1.0, max(0.0, visibleInImage.width / docImageFrame.width))
+            let normH = min(1.0, max(0.0, visibleInImage.height / docImageFrame.height))
+
+            let indicatorW = min(imageRect.width, max(8.0, normW * imageRect.width))
+            let indicatorH = min(imageRect.height, max(8.0, normH * imageRect.height))
+            let rawX = imageRect.minX + normX * imageRect.width
+            let rawY = imageRect.minY + normY * imageRect.height
+            let indicator = CGRect(
+                x: min(imageRect.maxX - indicatorW, max(imageRect.minX, rawX)),
+                y: min(imageRect.maxY - indicatorH, max(imageRect.minY, rawY)),
+                width: indicatorW,
+                height: indicatorH
+            )
+            ctx.setFillColor(NSColor.white.withAlphaComponent(0.12).cgColor)
+            ctx.fill(indicator)
+            ctx.setStrokeColor(NSColor.white.cgColor)
+            ctx.setLineWidth(1.5)
+            ctx.stroke(indicator)
+        }
+        ctx.restoreGState()
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        scrollToMinimapPoint(convert(event.locationInWindow, from: nil))
+    }
+
+    override func mouseDragged(with event: NSEvent) {
+        scrollToMinimapPoint(convert(event.locationInWindow, from: nil))
+    }
+
+    private func scrollToMinimapPoint(_ pt: CGPoint) {
+        guard let scrollView else { return }
+        let imageRect = renderedImageRect
+        guard imageRect.width > 0, imageRect.height > 0 else { return }
+        let fx = min(1.0, max(0.0, (pt.x - imageRect.minX) / imageRect.width))
+        let fy = min(1.0, max(0.0, (pt.y - imageRect.minY) / imageRect.height))
+
+        let clip = scrollView.contentView
+        let docImageFrame = scrollView.canvasView.compositeImageFrameInView
+        let targetCenterX = docImageFrame.minX + fx * docImageFrame.width
+        let targetCenterY = docImageFrame.minY + fy * docImageFrame.height
+        let desiredOrigin = CGPoint(
+            x: targetCenterX - clip.bounds.width * 0.5,
+            y: targetCenterY - clip.bounds.height * 0.5
+        )
+        let constrained = clip.constrainBoundsRect(CGRect(origin: desiredOrigin, size: clip.bounds.size)).origin
+        clip.setBoundsOrigin(constrained)
+        scrollView.reflectScrolledClipView(clip)
+        needsDisplay = true
+    }
+}
+
 /// Top-level `NSView` returned by `CanvasSessionProviding.makeCanvasView(for:)`.
 final class CanvasContainerScrollView: NSScrollView {
     let canvasView: InteractiveCanvasView
+    let minimapOverlayView: CanvasMinimapOverlayView
+    private var isApplyingInitialFitLayout = false
 
     init(session: CanvasSession, renderer: CanvasRenderer) {
         self.canvasView = InteractiveCanvasView(session: session, renderer: renderer)
+        self.minimapOverlayView = CanvasMinimapOverlayView(frame: .zero)
         super.init(frame: NSRect(x: 0, y: 0, width: 800, height: 600))
 
         let clipView = CenteredCanvasClipView()
         clipView.drawsBackground = true
         clipView.backgroundColor = NSColor.controlBackgroundColor
+        clipView.postsBoundsChangedNotifications = true
         self.contentView = clipView
 
         self.documentView = canvasView
@@ -85,8 +218,27 @@ final class CanvasContainerScrollView: NSScrollView {
         self.drawsBackground = true
         self.backgroundColor = NSColor.windowBackgroundColor
 
+        minimapOverlayView.scrollView = self
+        minimapOverlayView.isHidden = true
+        addSubview(minimapOverlayView)
+
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(handleClipBoundsDidChange(_:)),
+            name: NSView.boundsDidChangeNotification,
+            object: clipView
+        )
+
         canvasView.containerScrollView = self
+        canvasView.onCompositeImageUpdated = { [weak self] in
+            self?.updateMinimapOverlayLayout()
+        }
         canvasView.refreshFromSession(invalidateRenderCache: true)
+        updateMinimapOverlayLayout()
+    }
+
+    @objc private func handleClipBoundsDidChange(_ notification: Notification) {
+        minimapOverlayView.needsDisplay = true
     }
 
     @available(*, unavailable)
@@ -100,9 +252,49 @@ final class CanvasContainerScrollView: NSScrollView {
         window?.makeFirstResponder(canvasView) ?? false
     }
 
+    func scheduleInitialFitIfOversized() {
+        canvasView.armInitialFitIfOversized()
+        needsLayout = true
+    }
+
+    func updateMinimapOverlayLayout() {
+        guard canvasView.shouldShowMinimap,
+              let image = canvasView.minimapCompositeImage else {
+            minimapOverlayView.isHidden = true
+            return
+        }
+        let layout = CanvasMinimapOverlayView.computeLayout(
+            imagePixelSize: CGSize(width: image.width, height: image.height),
+            maxCardWidth: BSTheme.minimapMaxWidth,
+            maxCardHeight: BSTheme.minimapMaxHeight
+        )
+        let inset = CanvasMinimapOverlayView.viewportInset
+        let cardSize = layout.cardSize
+        let originX = max(inset, bounds.width - cardSize.width - inset)
+        let originY = isFlipped ? inset : max(inset, bounds.height - cardSize.height - inset)
+        minimapOverlayView.frame = CGRect(
+            x: originX.rounded(),
+            y: originY.rounded(),
+            width: cardSize.width,
+            height: cardSize.height
+        )
+        minimapOverlayView.updateImageRect(layout.imageRect)
+        minimapOverlayView.isHidden = false
+        minimapOverlayView.needsDisplay = true
+    }
+
     override func layout() {
         super.layout()
+        guard !isApplyingInitialFitLayout else { return }
+        isApplyingInitialFitLayout = true
+        defer { isApplyingInitialFitLayout = false }
+        let didApplyInitialFit = canvasView.applyInitialFitIfNeeded()
         canvasView.updateDocumentFrameIfNeeded()
+        if didApplyInitialFit {
+            super.layout()
+            canvasView.centerCanvasInClipView()
+        }
+        updateMinimapOverlayLayout()
     }
 
     override func magnify(with event: NSEvent) {
@@ -127,10 +319,37 @@ final class InteractiveCanvasView: NSView, NSTextViewDelegate {
     let session: CanvasSession
     let renderer: CanvasRenderer
     weak var containerScrollView: NSScrollView?
+    var onCompositeImageUpdated: (@MainActor () -> Void)?
+
+    var shouldShowMinimap: Bool {
+        session.document.pixelSize.height >= 1800 && cachedCompositeImage != nil
+    }
+
+    var minimapCompositeImage: CGImage? {
+        cachedCompositeImage
+    }
+
+    var compositeImageFrameInView: CGRect {
+        let compSize = renderedCompositePixelSize
+        let ppp = pointsPerPixel
+        return CGRect(
+            x: workspaceMargin,
+            y: workspaceMargin,
+            width: (compSize.width * ppp).rounded(),
+            height: (compSize.height * ppp).rounded()
+        )
+    }
 
     private var cancellables: Set<AnyCancellable> = []
+    private struct OrientedBaseCacheKey: Equatable {
+        let baseImageID: ObjectIdentifier
+        let cropRect: CGRect?
+        let rotation: DocumentRotation
+    }
+
     private var cachedCompositeImage: CGImage?
     private var cachedOrientedBaseImage: CGImage?
+    private var cachedOrientedBaseKey: OrientedBaseCacheKey?
     private var cachedCardOriginInComposite: CGPoint = .zero
     private var cachedExtendedInsets: ExtendedCanvasInsets = .zero
 
@@ -138,6 +357,16 @@ final class InteractiveCanvasView: NSView, NSTextViewDelegate {
     private var dragMode: DragMode = .none
     private var draftAnnotation: Annotation?
     private var activeSnapGuides: [SnapGuide] = []
+    private var liveExcludedAnnotationIDs: Set<UUID> = []
+    private var annotationMarqueeRect: CGRect?
+
+    private var activeExcludedAnnotationIDs: Set<UUID> {
+        var ids = liveExcludedAnnotationIDs
+        if let editingID = editingTextAnnotationID {
+            ids.insert(editingID)
+        }
+        return ids
+    }
 
     // Live ruler & hover inspection
     private var liveRulerMode: LiveRulerMode = .none
@@ -145,6 +374,7 @@ final class InteractiveCanvasView: NSView, NSTextViewDelegate {
     private var lastHoverDocPoint: CGPoint?
     private var isSpacePanHeld = false
     private var trackingAreaRef: NSTrackingArea?
+    private var hoveredHandle: CanvasHandle?
 
     // Inline floating text editor
     private var inlineTextView: NSTextView?
@@ -162,6 +392,11 @@ final class InteractiveCanvasView: NSView, NSTextViewDelegate {
     // Transient feedback badge inside canvas (e.g. color copied)
     private(set) var transientToastText: String?
     private var transientToastWorkItem: DispatchWorkItem?
+
+    // Initial oversized auto-fit state
+    private var needsInitialFitIfOversized = false
+    private var isApplyingInitialFit = false
+    private var hasUserModifiedZoom = false
 
     // Transient bottom-center zoom HUD pill (pinch / smart-magnify / wheel zoom)
     private(set) var transientZoomBadgeText: String?
@@ -190,13 +425,24 @@ final class InteractiveCanvasView: NSView, NSTextViewDelegate {
     private func bindSession() {
         session.stateDidChange
             .sink { [weak self] in
-                self?.refreshFromSession(invalidateRenderCache: true)
+                guard let self else { return }
+                if !self.liveExcludedAnnotationIDs.isEmpty {
+                    let nextInsets = self.renderer.computeExtendedCanvasInsets(for: self.session.document)
+                    self.refreshFromSession(invalidateRenderCache: nextInsets != self.cachedExtendedInsets)
+                } else {
+                    self.refreshFromSession(invalidateRenderCache: true)
+                }
             }
             .store(in: &cancellables)
 
         session.zoomDidChange
             .sink { [weak self] _ in
-                self?.refreshFromSession(invalidateRenderCache: false)
+                guard let self else { return }
+                if !self.isApplyingInitialFit {
+                    self.hasUserModifiedZoom = true
+                    self.needsInitialFitIfOversized = false
+                }
+                self.refreshFromSession(invalidateRenderCache: false)
             }
             .store(in: &cancellables)
 
@@ -230,37 +476,37 @@ final class InteractiveCanvasView: NSView, NSTextViewDelegate {
     private func rebuildRenderCache() {
         let doc = session.document
         cachedExtendedInsets = renderer.computeExtendedCanvasInsets(for: doc)
-        cachedOrientedBaseImage = try? session.makeOrientedBaseImage()
+        let orientedKey = OrientedBaseCacheKey(
+            baseImageID: ObjectIdentifier(doc.baseImage),
+            cropRect: doc.cropRect,
+            rotation: doc.rotation
+        )
+        if cachedOrientedBaseKey != orientedKey || cachedOrientedBaseImage == nil {
+            cachedOrientedBaseImage = try? session.makeOrientedBaseImage()
+            cachedOrientedBaseKey = cachedOrientedBaseImage != nil ? orientedKey : nil
+        }
 
         var renderDoc = doc
         renderDoc.extendedCanvas = cachedExtendedInsets
-        if let editingID = editingTextAnnotationID {
-            renderDoc.annotations.removeAll { $0.id == editingID }
-        }
+        let excludedIDs = activeExcludedAnnotationIDs
 
-        let rendered = try? renderer.renderDocument(
+        if let output = try? renderer.renderDocumentWithLayout(
             renderDoc,
             includeBackdrop: doc.backdrop.isEnabled,
-            downscaleTo1x: false
-        )
-        cachedCompositeImage = rendered
-
-        let scale = max(1.0, doc.scaleFactor)
-        let leftPx = (cachedExtendedInsets.left * scale).rounded()
-        let topPx = (cachedExtendedInsets.top * scale).rounded()
-        let rightPx = (cachedExtendedInsets.right * scale).rounded()
-        let bottomPx = (cachedExtendedInsets.bottom * scale).rounded()
-
-        let expandedW = doc.pixelSize.width + leftPx + rightPx
-        let expandedH = doc.pixelSize.height + topPx + bottomPx
-
-        if let rendered, doc.backdrop.isEnabled {
-            let backdropOffsetX = ((CGFloat(rendered.width) - expandedW) * 0.5).rounded()
-            let backdropOffsetY = ((CGFloat(rendered.height) - expandedH) * 0.5).rounded()
-            cachedCardOriginInComposite = CGPoint(x: backdropOffsetX + leftPx, y: backdropOffsetY + topPx)
+            downscaleTo1x: false,
+            excludingAnnotationIDs: excludedIDs
+        ) {
+            cachedCompositeImage = output.image
+            cachedCardOriginInComposite = output.contentOrigin
         } else {
-            cachedCardOriginInComposite = CGPoint(x: leftPx, y: topPx)
+            cachedCompositeImage = nil
+            let scale = max(1.0, doc.scaleFactor)
+            cachedCardOriginInComposite = CGPoint(
+                x: (cachedExtendedInsets.left * scale).rounded(),
+                y: (cachedExtendedInsets.top * scale).rounded()
+            )
         }
+        onCompositeImageUpdated?()
     }
 
     private var renderedCompositePixelSize: CGSize {
@@ -279,10 +525,10 @@ final class InteractiveCanvasView: NSView, NSTextViewDelegate {
     func updateDocumentFrameIfNeeded() {
         let compSize = renderedCompositePixelSize
         let ppp = pointsPerPixel
-        let desiredW = max(100, (compSize.width * ppp).rounded() + workspaceMargin * 2)
-        let desiredH = max(100, (compSize.height * ppp).rounded() + workspaceMargin * 2)
+        let desiredW = max(100, (compSize.width * ppp).rounded(.down) + workspaceMargin * 2)
+        let desiredH = max(100, (compSize.height * ppp).rounded(.down) + workspaceMargin * 2)
         let newSize = CGSize(width: desiredW, height: desiredH)
-        if abs(frame.width - newSize.width) > 0.5 || abs(frame.height - newSize.height) > 0.5 {
+        if abs(frame.width - newSize.width) > 0.01 || abs(frame.height - newSize.height) > 0.01 {
             setFrameSize(newSize)
             needsDisplay = true
         }
@@ -326,18 +572,66 @@ final class InteractiveCanvasView: NSView, NSTextViewDelegate {
 
     // MARK: - Zoom & Viewport Navigation
 
-    func computeFitZoomLevel() -> CGFloat {
+    func armInitialFitIfOversized() {
+        if !hasUserModifiedZoom {
+            needsInitialFitIfOversized = true
+        }
+    }
+
+    @discardableResult
+    func applyInitialFitIfNeeded() -> Bool {
+        guard needsInitialFitIfOversized, !hasUserModifiedZoom else { return false }
+        guard let scrollView = containerScrollView else { return false }
+        let clipSize = scrollView.contentView.bounds.size
+        let comp = renderedCompositePixelSize
+        guard clipSize.width > workspaceMargin * 2 + 1,
+              clipSize.height > workspaceMargin * 2 + 1,
+              comp.width > 0,
+              comp.height > 0 else {
+            return false
+        }
+
+        needsInitialFitIfOversized = false
+        let targetZoom = computeFitZoomLevel(allowUpscaling: false)
+        if abs(session.zoomLevel - targetZoom) > 0.0005 {
+            isApplyingInitialFit = true
+            defer { isApplyingInitialFit = false }
+            session.zoomLevel = targetZoom
+        }
+        updateDocumentFrameIfNeeded()
+        centerCanvasInClipView()
+        return true
+    }
+
+    func centerCanvasInClipView() {
+        guard let scrollView = containerScrollView else { return }
+        let clipView = scrollView.contentView
+        let targetOrigin = clipView.constrainBoundsRect(
+            NSRect(origin: .zero, size: clipView.bounds.size)
+        ).origin
+        clipView.setBoundsOrigin(targetOrigin)
+        scrollView.reflectScrolledClipView(clipView)
+    }
+
+    func computeFitZoomLevel(allowUpscaling: Bool = true) -> CGFloat {
         guard let scrollView = containerScrollView else {
             return 1.0
         }
-        let availW = max(100, scrollView.contentView.bounds.width - workspaceMargin * 2)
-        let availH = max(100, scrollView.contentView.bounds.height - workspaceMargin * 2)
+        let clipSize = scrollView.contentView.bounds.size
         let comp = renderedCompositePixelSize
+        guard clipSize.width > 1, clipSize.height > 1, comp.width > 0, comp.height > 0 else {
+            return 1.0
+        }
+        let safetyInset: CGFloat = 1.0
+        let availW = max(100, clipSize.width - workspaceMargin * 2 - safetyInset)
+        let availH = max(100, clipSize.height - workspaceMargin * 2 - safetyInset)
         let scale = max(1.0, session.document.scaleFactor)
         let pointW = max(1, comp.width / scale)
         let pointH = max(1, comp.height / scale)
-        let fitZoom = min(availW / pointW, availH / pointH)
-        return min(max(fitZoom, 0.1), 16.0)
+        let rawFit = min(availW / pointW, availH / pointH)
+        let flooredFit = floor(rawFit * 10_000.0) / 10_000.0
+        let upperBound: CGFloat = allowUpscaling ? 16.0 : 1.0
+        return min(max(flooredFit, 0.1), upperBound)
     }
 
     private func handleZoomCommand(_ command: CanvasZoomCommand) {
@@ -346,6 +640,7 @@ final class InteractiveCanvasView: NSView, NSTextViewDelegate {
             let fitZoom = computeFitZoomLevel()
             session.zoomLevel = fitZoom
             updateDocumentFrameIfNeeded()
+            centerCanvasInClipView()
             flashZoomHUD(for: fitZoom, isFitSnap: true)
         case .zoomToActualSize:
             session.zoomLevel = 1.0
@@ -536,21 +831,102 @@ final class InteractiveCanvasView: NSView, NSTextViewDelegate {
 
     override func resetCursorRects() {
         super.resetCursorRects()
-        let cursor: NSCursor
+        addCursorRect(visibleRect, cursor: cursorForActiveTool())
+    }
+
+    private func cursorForActiveTool() -> NSCursor {
         if isSpacePanHeld {
-            cursor = .openHand
-        } else {
-            switch session.activeTool {
-            case .select:
-                cursor = .arrow
-            case .text:
-                cursor = .iBeam
-            case .arrow, .line, .rectangle, .oval, .freehand, .highlighter, .conceal,
-                 .spotlight, .counter, .magnifier, .ruler, .crop, .ocr, .colorSample, .imageOverlay:
-                cursor = .crosshair
+            return .openHand
+        }
+        switch session.activeTool {
+        case .select:
+            return .arrow
+        case .text:
+            return .iBeam
+        case .arrow, .line, .rectangle, .oval, .freehand, .highlighter, .conceal,
+             .spotlight, .counter, .magnifier, .ruler, .crop, .ocr, .colorSample, .imageOverlay,
+             .callout, .keycap, .watermark, .polyline:
+            return .crosshair
+        }
+    }
+
+    private func cursorForHandle(_ handle: CanvasHandle) -> NSCursor {
+        switch handle {
+        case .left, .right:
+            return .resizeLeftRight
+        case .top, .bottom:
+            return .resizeUpDown
+        case .topLeft, .bottomRight:
+            return Self.nwseResizeCursor
+        case .topRight, .bottomLeft:
+            return Self.neswResizeCursor
+        case .lineStart, .lineEnd, .arrowControl, .counterNub,
+             .magnifierSource, .magnifierCallout, .magnifierRadius:
+            return .openHand
+        }
+    }
+
+    private static let nwseResizeCursor: NSCursor = {
+        if #available(macOS 15.0, *) {
+            return NSCursor.frameResize(position: .topLeft, directions: .all)
+        }
+        return makeDiagonalResizeCursor(nwse: true)
+    }()
+
+    private static let neswResizeCursor: NSCursor = {
+        if #available(macOS 15.0, *) {
+            return NSCursor.frameResize(position: .topRight, directions: .all)
+        }
+        return makeDiagonalResizeCursor(nwse: false)
+    }()
+
+    private static func makeDiagonalResizeCursor(nwse: Bool) -> NSCursor {
+        let size = NSSize(width: 18, height: 18)
+        let img = NSImage(size: size, flipped: true) { _ in
+            guard let ctx = NSGraphicsContext.current?.cgContext else { return false }
+            ctx.translateBy(x: size.width * 0.5, y: size.height * 0.5)
+            ctx.rotate(by: nwse ? (.pi / 4.0) : (-.pi / 4.0))
+
+            let path = CGMutablePath()
+            path.move(to: CGPoint(x: -6.5, y: 0))
+            path.addLine(to: CGPoint(x: -3.0, y: -3.2))
+            path.addLine(to: CGPoint(x: -3.0, y: -1.1))
+            path.addLine(to: CGPoint(x: 3.0, y: -1.1))
+            path.addLine(to: CGPoint(x: 3.0, y: -3.2))
+            path.addLine(to: CGPoint(x: 6.5, y: 0))
+            path.addLine(to: CGPoint(x: 3.0, y: 3.2))
+            path.addLine(to: CGPoint(x: 3.0, y: 1.1))
+            path.addLine(to: CGPoint(x: -3.0, y: 1.1))
+            path.addLine(to: CGPoint(x: -3.0, y: 3.2))
+            path.closeSubpath()
+
+            ctx.setStrokeColor(NSColor.white.cgColor)
+            ctx.setLineWidth(2.0)
+            ctx.setLineJoin(.round)
+            ctx.addPath(path)
+            ctx.strokePath()
+
+            ctx.setFillColor(NSColor.black.cgColor)
+            ctx.addPath(path)
+            ctx.fillPath()
+            return true
+        }
+        return NSCursor(image: img, hotSpot: NSPoint(x: 9, y: 9))
+    }
+
+    private func updateCursorForHover(at viewPt: CGPoint) {
+        guard !isSpacePanHeld, inlineTextView == nil else { return }
+        if case .none = dragMode {
+            let hitHandle = hitTestHandle(at: viewPt)?.handle
+            if hitHandle != hoveredHandle {
+                hoveredHandle = hitHandle
+                if let hitHandle {
+                    cursorForHandle(hitHandle).set()
+                } else {
+                    cursorForActiveTool().set()
+                }
             }
         }
-        addCursorRect(visibleRect, cursor: cursor)
     }
 
     // MARK: - Drawing (High-DPI Retina)
@@ -590,6 +966,29 @@ final class InteractiveCanvasView: NSView, NSTextViewDelegate {
             ctx.scaleBy(x: 1, y: -1)
             ctx.draw(composite, in: CGRect(origin: .zero, size: imageFrame.size))
             ctx.restoreGState()
+        }
+
+        // 3b. Live vector rendering for actively dragged/resized annotations excluded from cachedCompositeImage
+        if !liveExcludedAnnotationIDs.isEmpty {
+            let liveAnnotations = session.document.annotations
+                .filter { liveExcludedAnnotationIDs.contains($0.id) && $0.id != editingTextAnnotationID }
+                .sorted { $0.zIndex < $1.zIndex }
+            if !liveAnnotations.isEmpty {
+                ctx.saveGState()
+                let originView = viewPoint(fromDocumentPoint: .zero)
+                ctx.translateBy(x: originView.x, y: originView.y)
+                ctx.scaleBy(x: ppp, y: ppp)
+                for ann in liveAnnotations {
+                    renderer.annotationRenderer.drawSingleAnnotation(
+                        ann,
+                        in: ctx,
+                        scaleFactor: session.document.scaleFactor,
+                        originOffset: .zero,
+                        sourceImageForMagnifier: cachedOrientedBaseImage
+                    )
+                }
+                ctx.restoreGState()
+            }
         }
 
         // 4. Draft in-progress annotation preview (60fps without re-rendering full document)
@@ -657,6 +1056,20 @@ final class InteractiveCanvasView: NSView, NSTextViewDelegate {
         // 6. Active Selection Marquee + 8 Handles + Dimension Pill
         if let selRect = session.activeSelectionRect {
             drawSelectionMarquee(docRect: selRect, ctx: ctx)
+        }
+
+        // 6b. Multi-Annotation Marquee Selection Box
+        if let marquee = annotationMarqueeRect, marquee.width > 1 || marquee.height > 1 {
+            let vr = viewRect(fromDocumentRect: marquee)
+            let accent = NSColor.controlAccentColor.cgColor
+            ctx.saveGState()
+            ctx.setFillColor(accent.copy(alpha: 0.12) ?? accent)
+            ctx.fill(vr)
+            ctx.setStrokeColor(accent)
+            ctx.setLineWidth(1.25)
+            ctx.setLineDash(phase: 0, lengths: [4, 3])
+            ctx.stroke(vr)
+            ctx.restoreGState()
         }
 
         // 7. Selected Annotation Bounding Box & Interactive Handles
@@ -826,8 +1239,21 @@ final class InteractiveCanvasView: NSView, NSTextViewDelegate {
                 drawHandleCircle(at: vn, fill: BSColor.annotationOrange.cgColor, stroke: CGColor(srgbRed: 1, green: 1, blue: 1, alpha: 1), radius: 5, ctx: ctx)
             case .magnifier(let srcCenter, _, let calloutCenter, let calloutRadius):
                 let vSrc = viewPoint(fromDocumentPoint: srcCenter)
+                let vCallout = viewPoint(fromDocumentPoint: calloutCenter)
                 let vEdge = viewPoint(fromDocumentPoint: CGPoint(x: calloutCenter.x + calloutRadius, y: calloutCenter.y))
+                if hypot(vCallout.x - vSrc.x, vCallout.y - vSrc.y) > 4.0 {
+                    ctx.saveGState()
+                    ctx.setStrokeColor(accent)
+                    ctx.setLineWidth(1.0)
+                    ctx.setLineDash(phase: 0, lengths: [3, 3])
+                    ctx.beginPath()
+                    ctx.move(to: vSrc)
+                    ctx.addLine(to: vCallout)
+                    ctx.strokePath()
+                    ctx.restoreGState()
+                }
                 drawHandleCircle(at: vSrc, fill: BSColor.annotationOrange.cgColor, stroke: CGColor(srgbRed: 1, green: 1, blue: 1, alpha: 1), radius: 5, ctx: ctx)
+                drawHandleDiamond(at: vCallout, fill: accent, stroke: CGColor(srgbRed: 1, green: 1, blue: 1, alpha: 1), radius: 5.5, ctx: ctx)
                 drawHandleCircle(at: vEdge, fill: .white, stroke: accent, radius: 5, ctx: ctx)
             case .rectangle(let r), .oval(let r), .conceal(let r, _, _, _), .spotlight(let r, _), .imageOverlay(let r, _, _, _):
                 let vr = viewRect(fromDocumentRect: r)
@@ -836,6 +1262,19 @@ final class InteractiveCanvasView: NSView, NSTextViewDelegate {
                 let box = CanvasGeometry.visualBoundingBox(for: ann, scaleFactor: session.document.scaleFactor)
                 let vr = viewRect(fromDocumentRect: box)
                 drawBoundingSelectionBox(vr, accent: accent, showHandles: selectedIDs.count == 1, ctx: ctx)
+            case .callout(let r, let tailTip, _):
+                let vr = viewRect(fromDocumentRect: r)
+                drawBoundingSelectionBox(vr, accent: accent, showHandles: selectedIDs.count == 1, ctx: ctx)
+                let vt = viewPoint(fromDocumentPoint: tailTip)
+                drawHandleCircle(at: vt, fill: BSColor.annotationOrange.cgColor, stroke: CGColor(srgbRed: 1, green: 1, blue: 1, alpha: 1), radius: 5, ctx: ctx)
+            case .polyline(let pts, _):
+                for pt in pts {
+                    drawHandleCircle(at: viewPoint(fromDocumentPoint: pt), fill: .white, stroke: accent, radius: 4.5, ctx: ctx)
+                }
+            case .keycap, .watermark:
+                let box = CanvasGeometry.visualBoundingBox(for: ann, scaleFactor: session.document.scaleFactor)
+                let vr = viewRect(fromDocumentRect: box)
+                drawBoundingSelectionBox(vr, accent: accent, showHandles: false, ctx: ctx)
             case .freehand, .highlighter:
                 let box = ann.boundingBox
                 let vr = viewRect(fromDocumentRect: box)
@@ -1042,16 +1481,29 @@ final class InteractiveCanvasView: NSView, NSTextViewDelegate {
     // MARK: - Handle Layout & Hit Testing
 
     private func rectHandles(for rect: CGRect) -> [(CanvasHandle, CGPoint)] {
-        [
+        var handles: [(CanvasHandle, CGPoint)] = [
             (.topLeft, CGPoint(x: rect.minX, y: rect.minY)),
-            (.top, CGPoint(x: rect.midX, y: rect.minY)),
             (.topRight, CGPoint(x: rect.maxX, y: rect.minY)),
-            (.right, CGPoint(x: rect.maxX, y: rect.midY)),
             (.bottomRight, CGPoint(x: rect.maxX, y: rect.maxY)),
-            (.bottom, CGPoint(x: rect.midX, y: rect.maxY)),
-            (.bottomLeft, CGPoint(x: rect.minX, y: rect.maxY)),
-            (.left, CGPoint(x: rect.minX, y: rect.midY))
+            (.bottomLeft, CGPoint(x: rect.minX, y: rect.maxY))
         ]
+        if rect.width >= 36.0 && rect.height >= 36.0 {
+            handles.append(contentsOf: [
+                (.top, CGPoint(x: rect.midX, y: rect.minY)),
+                (.right, CGPoint(x: rect.maxX, y: rect.midY)),
+                (.bottom, CGPoint(x: rect.midX, y: rect.maxY)),
+                (.left, CGPoint(x: rect.minX, y: rect.midY))
+            ])
+        }
+        return handles
+    }
+
+    private func effectiveHandleHitRadius(for rect: CGRect, base: CGFloat = 9.0) -> CGFloat {
+        let minDim = min(rect.width, rect.height)
+        if minDim < 36.0 {
+            return min(base, max(4.5, minDim * 0.28))
+        }
+        return base
     }
 
     private func hitTestHandle(at viewPt: CGPoint) -> (annotationID: UUID?, handle: CanvasHandle)? {
@@ -1085,30 +1537,42 @@ final class InteractiveCanvasView: NSView, NSTextViewDelegate {
                 let vn = viewPoint(fromDocumentPoint: CGPoint(x: pos.x + cos(nubAngle) * nubDist, y: pos.y + sin(nubAngle) * nubDist))
                 if hypot(viewPt.x - vn.x, viewPt.y - vn.y) <= hitR { return (id, .counterNub) }
             case .magnifier(let srcCenter, _, let calloutCenter, let calloutRadius):
-                let vSrc = viewPoint(fromDocumentPoint: srcCenter)
-                if hypot(viewPt.x - vSrc.x, viewPt.y - vSrc.y) <= hitR { return (id, .magnifierSource) }
                 let vEdge = viewPoint(fromDocumentPoint: CGPoint(x: calloutCenter.x + calloutRadius, y: calloutCenter.y))
                 if hypot(viewPt.x - vEdge.x, viewPt.y - vEdge.y) <= hitR { return (id, .magnifierRadius) }
+                let vCallout = viewPoint(fromDocumentPoint: calloutCenter)
+                if hypot(viewPt.x - vCallout.x, viewPt.y - vCallout.y) <= hitR { return (id, .magnifierCallout) }
+                let vSrc = viewPoint(fromDocumentPoint: srcCenter)
+                if hypot(viewPt.x - vSrc.x, viewPt.y - vSrc.y) <= hitR { return (id, .magnifierSource) }
             case .rectangle(let r), .oval(let r), .conceal(let r, _, _, _), .spotlight(let r, _), .imageOverlay(let r, _, _, _):
-                for (handle, pt) in rectHandles(for: viewRect(fromDocumentRect: r)) {
-                    if hypot(viewPt.x - pt.x, viewPt.y - pt.y) <= hitR { return (id, handle) }
+                let vr = viewRect(fromDocumentRect: r)
+                let rHit = effectiveHandleHitRadius(for: vr, base: hitR)
+                for (handle, pt) in rectHandles(for: vr) {
+                    if hypot(viewPt.x - pt.x, viewPt.y - pt.y) <= rHit { return (id, handle) }
                 }
             case .text:
                 let box = CanvasGeometry.visualBoundingBox(for: ann, scaleFactor: session.document.scaleFactor)
-                for (handle, pt) in rectHandles(for: viewRect(fromDocumentRect: box)) {
-                    if hypot(viewPt.x - pt.x, viewPt.y - pt.y) <= hitR { return (id, handle) }
+                let vr = viewRect(fromDocumentRect: box)
+                let rHit = effectiveHandleHitRadius(for: vr, base: hitR)
+                for (handle, pt) in rectHandles(for: vr) {
+                    if hypot(viewPt.x - pt.x, viewPt.y - pt.y) <= rHit { return (id, handle) }
                 }
-            case .freehand, .highlighter:
-                for (handle, pt) in rectHandles(for: viewRect(fromDocumentRect: ann.boundingBox)) {
-                    if hypot(viewPt.x - pt.x, viewPt.y - pt.y) <= hitR { return (id, handle) }
+            case .freehand, .highlighter, .callout, .polyline:
+                let vr = viewRect(fromDocumentRect: ann.boundingBox)
+                let rHit = effectiveHandleHitRadius(for: vr, base: hitR)
+                for (handle, pt) in rectHandles(for: vr) {
+                    if hypot(viewPt.x - pt.x, viewPt.y - pt.y) <= rHit { return (id, handle) }
                 }
+            case .keycap, .watermark:
+                break
             }
         }
 
         // Check active selection marquee handles
         if let selRect = session.activeSelectionRect {
-            for (handle, pt) in rectHandles(for: viewRect(fromDocumentRect: selRect)) {
-                if hypot(viewPt.x - pt.x, viewPt.y - pt.y) <= hitR { return (nil, handle) }
+            let vr = viewRect(fromDocumentRect: selRect)
+            let rHit = effectiveHandleHitRadius(for: vr, base: hitR)
+            for (handle, pt) in rectHandles(for: vr) {
+                if hypot(viewPt.x - pt.x, viewPt.y - pt.y) <= rHit { return (nil, handle) }
             }
         }
 
@@ -1125,9 +1589,15 @@ final class InteractiveCanvasView: NSView, NSTextViewDelegate {
             }
             .map(\.element)
 
-        let tol = max(6.0, 8.0 / max(session.zoomLevel, 0.25))
         return sortedTopFirst.first {
-            CanvasGeometry.hitTestAnnotation($0, at: docPoint, scaleFactor: session.document.scaleFactor, tolerance: tol)
+            guard !$0.isHidden, !$0.isLocked else { return false }
+            return CanvasGeometry.hitTestAnnotation(
+                $0,
+                at: docPoint,
+                scaleFactor: session.document.scaleFactor,
+                zoomLevel: session.zoomLevel,
+                tolerance: 8.0
+            )
         }
     }
 
@@ -1138,6 +1608,7 @@ final class InteractiveCanvasView: NSView, NSTextViewDelegate {
         let docPt = documentPoint(fromViewPoint: vp)
         lastHoverDocPoint = docPt
         session.updateHoveredLocation(docPt, in: cachedOrientedBaseImage)
+        updateCursorForHover(at: vp)
 
         if session.activeTool == .ruler && liveRulerMode == .none {
             liveRulerMode = .both
@@ -1151,6 +1622,10 @@ final class InteractiveCanvasView: NSView, NSTextViewDelegate {
     override func mouseExited(with event: NSEvent) {
         lastHoverDocPoint = nil
         session.updateHoveredLocation(nil, in: nil)
+        if hoveredHandle != nil {
+            hoveredHandle = nil
+            cursorForActiveTool().set()
+        }
         if session.activeTool != .ruler && liveRulerMode != .none {
             liveRulerMode = .none
             liveRulerBounds = nil
@@ -1252,12 +1727,7 @@ final class InteractiveCanvasView: NSView, NSTextViewDelegate {
             }
             if let ann = topmostAnnotation(at: docPt), case .text(let origin, let boxSize, let content) = ann.kind {
                 session.selectedAnnotationID = ann.id
-                let visualSize = CanvasGeometry.visualBoundingBox(for: ann, scaleFactor: session.document.scaleFactor).size
-                let effectiveBox = CGSize(
-                    width: max(boxSize?.width ?? 0, visualSize.width),
-                    height: max(boxSize?.height ?? 0, visualSize.height)
-                )
-                beginInlineTextEditing(annotationID: ann.id, docOrigin: origin, boxSize: effectiveBox, initialText: content)
+                beginInlineTextEditing(annotationID: ann.id, docOrigin: origin, boxSize: boxSize, initialText: content)
                 return
             }
         }
@@ -1269,6 +1739,9 @@ final class InteractiveCanvasView: NSView, NSTextViewDelegate {
                !ann.isLocked {
                 session.beginInteractiveMutation()
                 dragMode = .dragHandle(annotationID: annID, handle: hit.handle, originalAnnotation: ann)
+                liveExcludedAnnotationIDs = [annID]
+                rebuildRenderCache()
+                needsDisplay = true
                 return
             } else if let sel = session.activeSelectionRect {
                 dragMode = .resizeSelectionRect(handle: hit.handle, originalRect: sel)
@@ -1278,22 +1751,50 @@ final class InteractiveCanvasView: NSView, NSTextViewDelegate {
 
         // 2. Select / Crop mode
         if session.activeTool == .select || session.activeTool == .crop {
+            let shiftHeld = event.modifierFlags.contains(.shift)
+            let optionHeld = event.modifierFlags.contains(.option)
+
             if session.activeTool == .select, let hitAnn = topmostAnnotation(at: docPt) {
                 session.activeSelectionRect = nil
-                session.selectedAnnotationID = hitAnn.id
+                if shiftHeld {
+                    session.toggleAnnotationSelection(hitAnn.id)
+                    return
+                }
+                if !session.selectedAnnotationIDs.contains(hitAnn.id) {
+                    session.setSelectedAnnotationIDs([hitAnn.id], primary: hitAnn.id)
+                } else {
+                    session.selectedAnnotationID = hitAnn.id
+                }
                 if !hitAnn.isLocked {
+                    let selectedSet = session.selectedAnnotationIDs.isEmpty ? Set([hitAnn.id]) : session.selectedAnnotationIDs
                     let targets = session.document.annotations.filter {
-                        session.selectedAnnotationIDs.contains($0.id) || $0.id == hitAnn.id
+                        selectedSet.contains($0.id) && !$0.isLocked
                     }
-                    let map = Dictionary(uniqueKeysWithValues: targets.map { ($0.id, $0) })
-                    session.beginInteractiveMutation()
-                    dragMode = .moveAnnotation(originalAnnotations: map, startDocPoint: docPt)
+                    if !targets.isEmpty {
+                        let map = Dictionary(uniqueKeysWithValues: targets.map { ($0.id, $0) })
+                        session.beginInteractiveMutation()
+                        dragMode = .moveAnnotation(originalAnnotations: map, startDocPoint: docPt)
+                        liveExcludedAnnotationIDs = Set(map.keys)
+                        rebuildRenderCache()
+                        needsDisplay = true
+                    }
                 }
                 return
             }
 
             if let sel = session.activeSelectionRect, sel.contains(docPt) {
                 dragMode = .moveSelectionRect(originalRect: sel, startDocPoint: docPt)
+                return
+            }
+
+            if session.activeTool == .select && (shiftHeld || optionHeld) {
+                session.activeSelectionRect = nil
+                if !shiftHeld {
+                    session.selectedAnnotationID = nil
+                }
+                annotationMarqueeRect = CGRect(origin: docPt, size: .zero)
+                dragMode = .selectAnnotationsMarquee(anchorDocPoint: docPt, additive: shiftHeld)
+                needsDisplay = true
                 return
             }
 
@@ -1356,6 +1857,15 @@ final class InteractiveCanvasView: NSView, NSTextViewDelegate {
                 )
             let clamped = raw.intersection(CGRect(origin: .zero, size: session.document.pixelSize))
             session.activeSelectionRect = clamped
+
+        case .selectAnnotationsMarquee(let anchor, _):
+            annotationMarqueeRect = CGRect(
+                x: min(anchor.x, docPt.x),
+                y: min(anchor.y, docPt.y),
+                width: abs(docPt.x - anchor.x),
+                height: abs(docPt.y - anchor.y)
+            )
+            needsDisplay = true
 
         case .moveSelectionRect(let orig, let startPt):
             let dx = docPt.x - startPt.x
@@ -1430,7 +1940,12 @@ final class InteractiveCanvasView: NSView, NSTextViewDelegate {
         defer {
             dragMode = .none
             draftAnnotation = nil
+            annotationMarqueeRect = nil
             activeSnapGuides = []
+            if !liveExcludedAnnotationIDs.isEmpty {
+                liveExcludedAnnotationIDs.removeAll()
+                rebuildRenderCache()
+            }
             if isSpacePanHeld {
                 NSCursor.openHand.set()
             }
@@ -1440,12 +1955,35 @@ final class InteractiveCanvasView: NSView, NSTextViewDelegate {
         switch dragMode {
         case .none, .pan, .moveSelectionRect, .resizeSelectionRect:
             break
+        case .selectAnnotationsMarquee(_, let additive):
+            if let marquee = annotationMarqueeRect, marquee.width >= 2 || marquee.height >= 2 {
+                let scale = max(1.0, session.document.scaleFactor)
+                let hits = session.document.annotations.filter {
+                    CanvasGeometry.visualBoundingBox(for: $0, scaleFactor: scale).intersects(marquee)
+                }
+                let hitIDs = Set(hits.map(\.id))
+                let finalIDs = additive ? session.selectedAnnotationIDs.union(hitIDs) : hitIDs
+                session.setSelectedAnnotationIDs(finalIDs, primary: hits.last?.id ?? session.selectedAnnotationID)
+            }
         case .selectMarquee:
-            if let r = session.activeSelectionRect, r.width < 2 && r.height < 2 {
-                session.activeSelectionRect = nil
+            if let r = session.activeSelectionRect {
+                if r.width < 2 && r.height < 2 {
+                    session.activeSelectionRect = nil
+                } else if session.activeTool == .select {
+                    let scale = max(1.0, session.document.scaleFactor)
+                    let hits = session.document.annotations.filter {
+                        CanvasGeometry.visualBoundingBox(for: $0, scaleFactor: scale).intersects(r)
+                    }
+                    if hits.count >= 2 {
+                        session.activeSelectionRect = nil
+                        session.setSelectedAnnotationIDs(Set(hits.map(\.id)), primary: hits.last?.id)
+                    }
+                }
             }
         case .moveAnnotation, .dragHandle:
+            liveExcludedAnnotationIDs.removeAll()
             session.commitInteractiveMutation()
+            refreshFromSession(invalidateRenderCache: true)
         case .drawNew(let startPt, let pts):
             if let finalized = finalizeDrawnAnnotation(
                 tool: session.activeTool,
@@ -1456,6 +1994,9 @@ final class InteractiveCanvasView: NSView, NSTextViewDelegate {
             ) {
                 session.addAnnotation(finalized)
                 session.selectedAnnotationID = finalized.id
+                if session.returnToSelectAfterDrawing, !session.isToolLocked, session.activeTool != .polyline {
+                    session.activeTool = .select
+                }
             }
         }
     }
@@ -1584,6 +2125,12 @@ final class InteractiveCanvasView: NSView, NSTextViewDelegate {
             case "a":
                 if flags == [.command] { session.selectAllAnnotations(); return }
             case "c":
+                if flags == [.command, .option] {
+                    if session.copySelectedAnnotationStyle() {
+                        showTransientToast(L10n.tr("canvas.toast.copied_style"))
+                    }
+                    return
+                }
                 if flags == [.command], session.copySelectedAnnotations() {
                     showTransientToast(L10n.tr("canvas.toast.copied_annotation"))
                     return
@@ -1595,6 +2142,12 @@ final class InteractiveCanvasView: NSView, NSTextViewDelegate {
                     return
                 }
             case "v":
+                if flags == [.command, .option] {
+                    if session.pasteStyleToSelectedAnnotations() {
+                        showTransientToast(L10n.tr("canvas.toast.pasted_style"))
+                    }
+                    return
+                }
                 if flags == [.command], session.pasteFromClipboardOrInternal() {
                     return
                 }
@@ -1788,14 +2341,24 @@ final class InteractiveCanvasView: NSView, NSTextViewDelegate {
 
         let viewOrigin = viewPoint(fromDocumentPoint: docOrigin)
         let fontSizePts = max(6.0, session.currentStyle.resolvedFontSize * session.zoomLevel)
-        let widthPts = max(140, (boxSize?.width ?? 220) * pointsPerPixel)
-        let heightPts = max(fontSizePts * 1.65, (boxSize?.height ?? 44) * pointsPerPixel)
+        let widthPts = boxSize.map { max(40.0, $0.width * pointsPerPixel) } ?? 140.0
+        let heightPts = max(fontSizePts * 1.65, (boxSize?.height ?? 0) * pointsPerPixel)
 
         let textView = NSTextView(frame: CGRect(x: viewOrigin.x, y: viewOrigin.y, width: widthPts, height: heightPts))
         textView.string = initialText
         textView.isRichText = false
         textView.isFieldEditor = false
         textView.allowsUndo = true
+        textView.isVerticallyResizable = true
+        textView.isHorizontallyResizable = (boxSize == nil)
+        textView.textContainerInset = NSSize(width: 4, height: 2)
+        textView.textContainer?.lineFragmentPadding = 2
+        if let container = textView.textContainer {
+            container.widthTracksTextView = (boxSize != nil)
+            container.containerSize = boxSize != nil
+                ? CGSize(width: max(20.0, widthPts - 8.0), height: .greatestFiniteMagnitude)
+                : CGSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude)
+        }
         textView.delegate = self
         textView.drawsBackground = true
         textView.wantsLayer = true
@@ -1877,33 +2440,85 @@ final class InteractiveCanvasView: NSView, NSTextViewDelegate {
             )
         }
 
+        updateInlineTextViewFrameToFitContent()
+    }
+
+    private func updateInlineTextViewFrameToFitContent() {
+        guard let textView = inlineTextView else { return }
         let viewOrigin = viewPoint(fromDocumentPoint: editingTextDocOrigin)
-        let minWidth = max(140, (editingTextDocBoxSize?.width ?? 220) * pointsPerPixel)
-        let minHeight = max(fontSizePts * 1.65, (editingTextDocBoxSize?.height ?? 44) * pointsPerPixel)
-        textView.frame = CGRect(
-            x: viewOrigin.x,
-            y: viewOrigin.y,
-            width: max(textView.frame.width, minWidth),
-            height: max(textView.frame.height, minHeight)
-        )
+        let fontSizePts = max(6.0, session.currentStyle.resolvedFontSize * session.zoomLevel)
+        let insetX = textView.textContainerInset.width * 2.0
+        let insetY = textView.textContainerInset.height * 2.0
+        let minHeight = max(fontSizePts * 1.55, (editingTextDocBoxSize?.height ?? 0) * pointsPerPixel)
+
+        if let explicitBox = editingTextDocBoxSize {
+            let fixedWidth = max(40.0, explicitBox.width * pointsPerPixel)
+            if let container = textView.textContainer {
+                container.widthTracksTextView = true
+                container.containerSize = CGSize(width: max(20.0, fixedWidth - insetX), height: .greatestFiniteMagnitude)
+            }
+            let contentHeight: CGFloat
+            if let layoutManager = textView.layoutManager, let container = textView.textContainer {
+                layoutManager.ensureLayout(for: container)
+                contentHeight = ceil(layoutManager.usedRect(for: container).height + insetY + 8.0)
+            } else {
+                contentHeight = minHeight
+            }
+            textView.frame = CGRect(
+                x: viewOrigin.x,
+                y: viewOrigin.y,
+                width: fixedWidth,
+                height: max(minHeight, contentHeight)
+            )
+        } else {
+            let minWidth: CGFloat = 120.0
+            let maxAvailableWidth = max(minWidth, bounds.width - viewOrigin.x - 16.0)
+            if let container = textView.textContainer {
+                container.widthTracksTextView = false
+                container.containerSize = CGSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude)
+            }
+            var targetWidth = minWidth
+            var targetHeight = minHeight
+            if let layoutManager = textView.layoutManager, let container = textView.textContainer {
+                layoutManager.ensureLayout(for: container)
+                let used = layoutManager.usedRect(for: container)
+                targetWidth = min(maxAvailableWidth, max(minWidth, ceil(used.width + insetX + 18.0)))
+                if used.width + insetX + 18.0 > maxAvailableWidth {
+                    container.containerSize = CGSize(width: max(20.0, targetWidth - insetX), height: .greatestFiniteMagnitude)
+                    layoutManager.ensureLayout(for: container)
+                    let wrapped = layoutManager.usedRect(for: container)
+                    targetHeight = max(minHeight, ceil(wrapped.height + insetY + 8.0))
+                } else {
+                    targetHeight = max(minHeight, ceil(used.height + insetY + 8.0))
+                }
+            }
+            textView.frame = CGRect(
+                x: viewOrigin.x,
+                y: viewOrigin.y,
+                width: targetWidth,
+                height: targetHeight
+            )
+        }
+    }
+
+    func textDidChange(_ notification: Notification) {
+        updateInlineTextViewFrameToFitContent()
     }
 
     func commitInlineTextEditing() {
         guard let textView = inlineTextView else { return }
         let text = textView.string.trimmingCharacters(in: .whitespacesAndNewlines)
-        let boxSizeDoc = CGSize(
-            width: max(40, textView.frame.width / max(pointsPerPixel, 0.01)),
-            height: max(24, textView.frame.height / max(pointsPerPixel, 0.01))
-        )
+        let preservedBoxSize = editingTextDocBoxSize
         textView.removeFromSuperview()
         inlineTextView = nil
 
         if let existingID = editingTextAnnotationID {
             editingTextAnnotationID = nil
+            editingTextDocBoxSize = nil
             if text.isEmpty {
                 session.deleteAnnotation(id: existingID)
             } else if var existing = session.document.annotations.first(where: { $0.id == existingID }) {
-                existing.kind = .text(origin: editingTextDocOrigin, boxSize: boxSizeDoc, content: text)
+                existing.kind = .text(origin: editingTextDocOrigin, boxSize: preservedBoxSize, content: text)
                 existing.style = session.currentStyle
                 session.updateAnnotation(existing)
                 // Always rebuild cache so the annotation hidden during inline editing reappears even if unchanged
@@ -1912,23 +2527,32 @@ final class InteractiveCanvasView: NSView, NSTextViewDelegate {
                 refreshFromSession(invalidateRenderCache: true)
             }
         } else if !text.isEmpty {
+            editingTextDocBoxSize = nil
             let ann = Annotation(
-                kind: .text(origin: editingTextDocOrigin, boxSize: editingTextDocBoxSize, content: text),
+                kind: .text(origin: editingTextDocOrigin, boxSize: preservedBoxSize, content: text),
                 style: session.currentStyle
             )
             session.addAnnotation(ann)
             session.selectedAnnotationID = ann.id
+        } else {
+            editingTextDocBoxSize = nil
         }
         window?.makeFirstResponder(self)
     }
 
     func textView(_ textView: NSTextView, doCommandBy commandSelector: Selector) -> Bool {
         if commandSelector == #selector(NSResponder.cancelOperation(_:)) {
+            if textView.hasMarkedText() {
+                return false
+            }
             commitInlineTextEditing()
             return true
         }
         if commandSelector == #selector(NSResponder.insertNewline(_:)),
            NSApp.currentEvent?.modifierFlags.contains(.command) == true {
+            if textView.hasMarkedText() {
+                return false
+            }
             commitInlineTextEditing()
             return true
         }
@@ -2021,12 +2645,35 @@ final class InteractiveCanvasView: NSView, NSTextViewDelegate {
             return Annotation(
                 kind: .counter(
                     position: start,
-                    label: "\(session.document.nextCounterValue)",
+                    label: session.nextCounterLabel,
                     pointerAngleRadians: angle,
                     pointerVisible: showPointer
                 ),
                 style: style
             )
+        case .callout:
+            let body = CGRect(
+                x: min(start.x, current.x),
+                y: min(start.y, current.y),
+                width: max(120, abs(current.x - start.x)),
+                height: max(56, abs(current.y - start.y))
+            )
+            return Annotation(kind: .callout(rect: body, tailTip: start, content: ""), style: style)
+        case .keycap:
+            return Annotation(kind: .keycap(position: start, keys: ["⌘"]), style: style)
+        case .watermark:
+            return Annotation(
+                kind: .watermark(
+                    text: "CONFIDENTIAL",
+                    tiled: shiftHeld,
+                    angleDegrees: -24,
+                    opacity: 0.28,
+                    fontSize: style.resolvedFontSize
+                ),
+                style: style
+            )
+        case .polyline:
+            return Annotation(kind: .polyline(points: points, hasArrowhead: true), style: style)
         case .magnifier:
             let radius = max(36 * session.document.scaleFactor, hypot(current.x - start.x, current.y - start.y))
             let srcR = max(12, radius / max(1.5, style.magnifierZoomFactor))
@@ -2075,8 +2722,10 @@ final class InteractiveCanvasView: NSView, NSTextViewDelegate {
 
         // Ignore tiny accidental clicks for drag-based shapes (but allow single-click Counter, Magnifier, Freehand dot, Highlighter)
         switch draft.kind {
-        case .rectangle(let r), .oval(let r), .conceal(let r, _, _, _), .spotlight(let r, _):
+        case .rectangle(let r), .oval(let r), .conceal(let r, _, _, _), .spotlight(let r, _), .callout(let r, _, _):
             guard r.width >= 3 || r.height >= 3 else { return nil }
+        case .polyline(let points, _):
+            guard points.count >= 2 else { return nil }
         case .line(let s, let e), .arrow(let s, let e, _), .ruler(let s, let e, _):
             guard hypot(e.x - s.x, e.y - s.y) >= 3 else { return nil }
         default:
@@ -2091,7 +2740,8 @@ final class InteractiveCanvasView: NSView, NSTextViewDelegate {
         _ handle: CanvasHandle,
         to orig: CGRect,
         dragPoint: CGPoint,
-        shiftHeld: Bool = false
+        shiftHeld: Bool = false,
+        preserveOriginalAspect: Bool = false
     ) -> CGRect {
         if shiftHeld {
             let anchor: CGPoint?
@@ -2103,6 +2753,23 @@ final class InteractiveCanvasView: NSView, NSTextViewDelegate {
             default: anchor = nil
             }
             if let anchor {
+                if preserveOriginalAspect, orig.width > 1, orig.height > 1 {
+                    let aspect = orig.width / orig.height
+                    let rawW = max(4, abs(dragPoint.x - anchor.x))
+                    let rawH = max(4, abs(dragPoint.y - anchor.y))
+                    let targetW: CGFloat
+                    let targetH: CGFloat
+                    if rawW / rawH >= aspect {
+                        targetW = rawW
+                        targetH = max(4, rawW / aspect)
+                    } else {
+                        targetH = rawH
+                        targetW = max(4, rawH * aspect)
+                    }
+                    let x = dragPoint.x >= anchor.x ? anchor.x : anchor.x - targetW
+                    let y = dragPoint.y >= anchor.y ? anchor.y : anchor.y - targetH
+                    return CGRect(x: x, y: y, width: targetW, height: targetH)
+                }
                 let sq = CanvasGeometry.squareRect(from: anchor, to: dragPoint)
                 let side = max(4, sq.width)
                 return CGRect(x: sq.minX, y: sq.minY, width: side, height: side)
@@ -2190,6 +2857,13 @@ final class InteractiveCanvasView: NSView, NSTextViewDelegate {
                     calloutCenter: calloutCenter,
                     calloutRadius: calloutRadius
                 )
+            } else if handle == .magnifierCallout {
+                copy.kind = .magnifier(
+                    sourceCenter: srcCenter,
+                    sourceRadius: srcRadius,
+                    calloutCenter: dragPoint,
+                    calloutRadius: calloutRadius
+                )
             } else if handle == .magnifierRadius {
                 let newR = max(18, hypot(dragPoint.x - calloutCenter.x, dragPoint.y - calloutCenter.y))
                 let newSrcR = max(8, newR / max(1.5, orig.style.magnifierZoomFactor))
@@ -2205,11 +2879,13 @@ final class InteractiveCanvasView: NSView, NSTextViewDelegate {
             copy = CanvasGeometry.resizeAnnotation(orig, to: updatedRect)
         case .text:
             let box = CanvasGeometry.visualBoundingBox(for: orig, scaleFactor: session.document.scaleFactor)
-            let updatedRect = applyRectHandle(handle, to: box, dragPoint: dragPoint)
+            let updatedRect = applyRectHandle(handle, to: box, dragPoint: dragPoint, shiftHeld: shiftHeld, preserveOriginalAspect: true)
             copy = CanvasGeometry.resizeAnnotation(orig, to: updatedRect)
-        case .freehand, .highlighter:
-            let updatedRect = applyRectHandle(handle, to: orig.boundingBox, dragPoint: dragPoint)
+        case .freehand, .highlighter, .callout, .polyline:
+            let updatedRect = applyRectHandle(handle, to: orig.boundingBox, dragPoint: dragPoint, shiftHeld: shiftHeld, preserveOriginalAspect: true)
             copy = CanvasGeometry.resizeAnnotation(orig, to: updatedRect)
+        case .keycap, .watermark:
+            break
         }
         return copy
     }

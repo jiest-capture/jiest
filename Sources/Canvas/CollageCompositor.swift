@@ -29,11 +29,24 @@ public enum CollageCompositor {
         }
     }
 
+    /// Returns the top-left pixel offset of the inner screenshot content inside a window mockup chrome frame.
+    public static func windowFrameContentOffset(for style: BackdropFrameStyle) -> CGPoint {
+        switch style {
+        case .none:
+            return .zero
+        case .macOSWindow:
+            return CGPoint(x: 0, y: 38)
+        case .browserWindow:
+            return CGPoint(x: 0, y: 44)
+        }
+    }
+
     /// Wraps a screenshot inside a realistic macOS or Browser window mockup chrome frame (M4-9).
     public static func renderWindowMockupFrame(
         around image: CGImage,
         style: BackdropFrameStyle
     ) throws -> CGImage {
+        let titleBarHeight = windowFrameContentOffset(for: style).y
         switch style {
         case .none:
             return image
@@ -41,7 +54,7 @@ public enum CollageCompositor {
         case .macOSWindow(let title, let isDark):
             return try renderChrome(
                 image: image,
-                titleBarHeight: 38,
+                titleBarHeight: titleBarHeight,
                 title: title,
                 isBrowser: false,
                 isDark: isDark
@@ -50,7 +63,7 @@ public enum CollageCompositor {
         case .browserWindow(let urlText, let isDark):
             return try renderChrome(
                 image: image,
-                titleBarHeight: 44,
+                titleBarHeight: titleBarHeight,
                 title: urlText,
                 isBrowser: true,
                 isDark: isDark

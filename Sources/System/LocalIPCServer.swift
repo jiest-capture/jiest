@@ -35,7 +35,7 @@ public final class LocalIPCServer {
         }
     }
 
-    /// Dispatches either a `jiest://` deeplink or a shorthand CLI verb (`area`, `fullscreen`, `ocr`, `stack`, `clipboard`).
+    /// Dispatches either a `jiest://` deeplink or a shorthand CLI verb (`area`, `fullscreen`, `ocr`, `stack`, `clipboard`, `library`, `reindex`).
     public func handleCommand(_ rawCommand: String) {
         guard let coordinator else { return }
         let trimmed = rawCommand.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -46,7 +46,27 @@ public final class LocalIPCServer {
             return
         }
 
-        switch trimmed.lowercased() {
+        let lower = trimmed.lowercased()
+        if lower == "library" || lower == "search" {
+            coordinator.showLibraryPopover()
+            return
+        }
+        if lower.hasPrefix("open ") {
+            let path = String(trimmed.dropFirst(5)).trimmingCharacters(in: .whitespacesAndNewlines)
+            if !path.isEmpty {
+                coordinator.openImageFile(URL(fileURLWithPath: (path as NSString).expandingTildeInPath))
+            }
+            return
+        }
+        if lower == "reindex" || lower == "reindex-full" {
+            let incremental = (lower == "reindex")
+            Task { @MainActor in
+                await coordinator.rebuildLibraryOCRIndex(incremental: incremental, progress: nil)
+            }
+            return
+        }
+
+        switch lower {
         case "area":
             coordinator.triggerCapture(.area, overridePostActions: nil)
         case "fullscreen":

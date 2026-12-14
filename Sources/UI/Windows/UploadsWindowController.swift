@@ -10,6 +10,7 @@ final class UploadsViewModel: ObservableObject {
     @Published var records: [UploadRecord] = []
     @Published var searchQuery: String = ""
     @Published var isLoading: Bool = false
+    @Published var isDeletingRemote: Bool = false
 
     private let system: SystemModuleServices
     private weak var coordinator: (any AppCoordinating)?
@@ -29,6 +30,10 @@ final class UploadsViewModel: ObservableObject {
         }
     }
 
+    var isSearching: Bool {
+        !searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
     func reload() {
         let service = system.s3Upload
         isLoading = true
@@ -40,11 +45,12 @@ final class UploadsViewModel: ObservableObject {
         }
     }
 
-    func copyLink(for record: UploadRecord) {
-        system.exportClipboard.copyTextToClipboard(record.publicURL.absoluteString)
+    func copyLink(for record: UploadRecord, template: UploadCopyTemplate = .rawURL) {
+        let formatted = template.format(url: record.publicURL, filename: record.filename)
+        system.exportClipboard.copyTextToClipboard(formatted)
         coordinator?.uiServices.editorWindows.showHUDNotification(
             title: L10n.tr("hud.copied_upload_link"),
-            subtitle: record.publicURL.absoluteString,
+            subtitle: formatted,
             systemImage: "link",
             actionTitle: nil,
             onAction: nil
@@ -56,11 +62,61 @@ final class UploadsViewModel: ObservableObject {
         NSWorkspace.shared.open(record.publicURL)
     }
 
-    func deleteRecord(_ record: UploadRecord) {
+    func deleteRecord(_ record: UploadRecord, deleteRemote: Bool = false) {
+        let router = system.cloudUploadRouter
         let service = system.s3Upload
+        let config = coordinator?.preferencesStore.preferences.cloudUploadConfig ?? CloudUploadConfig()
+
+        if deleteRemote {
+            isDeletingRemote = true
+        }
+
         Task { @MainActor [weak self] in
-            await service.deleteUploadRecord(id: record.id)
-            self?.records.removeAll { $0.id == record.id }
+            guard let self else { return }
+            defer {
+                if deleteRemote {
+                    self.isDeletingRemote = false
+                }
+            }
+            if deleteRemote {
+                do {
+                    try await router.deleteUpload(record: record, deleteRemote: true, config: config)
+                    self.records.removeAll { $0.id == record.id }
+                    self.coordinator?.uiServices.editorWindows.showHUDNotification(
+                        title: L10n.tr("uploads.remote_delete_success"),
+                        subtitle: record.filename,
+                        systemImage: "trash.fill",
+                        actionTitle: nil,
+                        onAction: nil
+                    )
+                } catch {
+                    self.coordinator?.uiServices.editorWindows.showHUDNotification(
+                        title: L10n.tr("uploads.remote_delete_failed"),
+                        subtitle: error.localizedDescription,
+                        systemImage: "exclamationmark.triangle",
+                        actionTitle: nil,
+                        onAction: nil
+                    )
+                }
+            } else {
+                await service.deleteUploadRecord(id: record.id)
+                self.records.removeAll { $0.id == record.id }
+            }
+        }
+    }
+
+    func clearAllRecords() {
+        let service = system.s3Upload
+        let ids = records.map(\.id)
+        records.removeAll()
+        Task { @MainActor in
+            if let concreteS3 = service as? S3UploadService {
+                await concreteS3.clearUploadRecords()
+            } else {
+                for id in ids {
+                    await service.deleteUploadRecord(id: id)
+                }
+            }
         }
     }
 
@@ -73,7 +129,7 @@ final class UploadsViewModel: ObservableObject {
 
 @MainActor
 final class UploadsWindowController: NSWindowController {
-    static let defaultContentSize = NSSize(width: 620, height: 420)
+    static let defaultContentSize = NSSize(width: 640, height: 420)
 
     let viewModel: UploadsViewModel
     private var languageCancellable: AnyCancellable?
@@ -91,7 +147,7 @@ final class UploadsWindowController: NSWindowController {
         )
         window.title = L10n.tr("uploads.window_title")
         window.isReleasedWhenClosed = false
-        window.contentMinSize = NSSize(width: 500, height: 320)
+        window.contentMinSize = NSSize(width: 520, height: 320)
 
         super.init(window: window)
         let hosting = NSHostingController(rootView: UploadsWindowView(viewModel: vm))
@@ -137,12 +193,26 @@ final class UploadsWindowController: NSWindowController {
 private struct UploadsWindowView: View {
     @ObservedObject var viewModel: UploadsViewModel
     @ObservedObject private var localization = LocalizationManager.shared
+    @State private var showClearAllConfirm: Bool = false
+    @State private var pendingDeleteRecord: UploadRecord? = nil
+
+    @MainActor
+    private static var cachedDateFormatters: [String: DateFormatter] = [:]
 
     private func formattedDate(_ date: Date) -> String {
-        let fmt = DateFormatter()
-        fmt.dateStyle = .medium
-        fmt.timeStyle = .short
-        fmt.locale = localization.resolvedLanguage.locale
+        let locale = localization.resolvedLanguage.locale
+        let key = locale.identifier
+        let fmt: DateFormatter
+        if let existing = Self.cachedDateFormatters[key] {
+            fmt = existing
+        } else {
+            let created = DateFormatter()
+            created.dateStyle = .medium
+            created.timeStyle = .short
+            created.locale = locale
+            Self.cachedDateFormatters[key] = created
+            fmt = created
+        }
         return fmt.string(from: date)
     }
 
@@ -156,6 +226,16 @@ private struct UploadsWindowView: View {
                     TextField(L10n.tr("uploads.search_placeholder"), text: $viewModel.searchQuery)
                         .textFieldStyle(.plain)
                         .font(.system(size: 12))
+                    if !viewModel.searchQuery.isEmpty {
+                        Button {
+                            viewModel.searchQuery = ""
+                        } label: {
+                            Image(systemName: "xmark.circle.fill")
+                                .font(.system(size: 11))
+                                .foregroundStyle(.secondary)
+                        }
+                        .buttonStyle(.plain)
+                    }
                 }
                 .padding(.horizontal, 8)
                 .padding(.vertical, 5)
@@ -173,6 +253,16 @@ private struct UploadsWindowView: View {
                 .controlSize(.small)
                 .help(L10n.tr("uploads.refresh_help"))
 
+                if !viewModel.records.isEmpty {
+                    Button(role: .destructive) {
+                        showClearAllConfirm = true
+                    } label: {
+                        Text(L10n.tr("uploads.clear_all"))
+                    }
+                    .controlSize(.small)
+                    .fixedSize()
+                }
+
                 Button(L10n.tr("uploads.s3_settings")) {
                     viewModel.openS3Preferences()
                 }
@@ -184,27 +274,7 @@ private struct UploadsWindowView: View {
             Divider()
 
             if viewModel.filteredRecords.isEmpty && !viewModel.isLoading {
-                VStack(spacing: 10) {
-                    Spacer()
-                    Image(systemName: "icloud.and.arrow.up")
-                        .font(.system(size: 36, weight: .light))
-                        .foregroundStyle(.tertiary)
-                    Text(L10n.tr("uploads.empty_title"))
-                        .font(.system(size: 14, weight: .semibold))
-                    Text(L10n.tr("uploads.empty_subtitle"))
-                        .font(.system(size: 11.5))
-                        .foregroundStyle(.secondary)
-                        .multilineTextAlignment(.center)
-                        .frame(maxWidth: 360)
-                    Button(L10n.tr("uploads.configure_button")) {
-                        viewModel.openS3Preferences()
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .controlSize(.small)
-                    .fixedSize()
-                    Spacer()
-                }
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                emptyStateView
             } else {
                 List {
                     ForEach(viewModel.filteredRecords) { record in
@@ -216,8 +286,90 @@ private struct UploadsWindowView: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .environment(\.locale, localization.resolvedLanguage.locale)
+        .confirmationDialog(
+            L10n.tr("uploads.clear_all_confirm_title"),
+            isPresented: $showClearAllConfirm,
+            titleVisibility: .visible
+        ) {
+            Button(L10n.tr("uploads.clear_all_confirm_button", viewModel.records.count), role: .destructive) {
+                viewModel.clearAllRecords()
+            }
+            Button(L10n.tr("common.cancel"), role: .cancel) {}
+        }
+        .confirmationDialog(
+            L10n.tr("uploads.delete_confirm_title"),
+            isPresented: Binding(
+                get: { pendingDeleteRecord != nil },
+                set: { if !$0 { pendingDeleteRecord = nil } }
+            ),
+            titleVisibility: .visible,
+            presenting: pendingDeleteRecord
+        ) { record in
+            Button(L10n.tr("uploads.delete_record_only"), role: .destructive) {
+                pendingDeleteRecord = nil
+                viewModel.deleteRecord(record, deleteRemote: false)
+            }
+            Button(L10n.tr("uploads.delete_record_and_remote"), role: .destructive) {
+                pendingDeleteRecord = nil
+                viewModel.deleteRecord(record, deleteRemote: true)
+            }
+            Button(L10n.tr("common.cancel"), role: .cancel) {
+                pendingDeleteRecord = nil
+            }
+        } message: { record in
+            Text(L10n.tr("uploads.delete_confirm_message", record.filename))
+        }
         .onAppear {
             viewModel.reload()
+        }
+    }
+
+    @ViewBuilder
+    private var emptyStateView: some View {
+        if !viewModel.records.isEmpty && viewModel.isSearching {
+            VStack(spacing: 10) {
+                Spacer()
+                Image(systemName: "magnifyingglass")
+                    .font(.system(size: 32, weight: .light))
+                    .foregroundStyle(.tertiary)
+                Text(L10n.tr("uploads.empty_search_title"))
+                    .font(.system(size: 14, weight: .semibold))
+                Text(L10n.tr("uploads.empty_search_subtitle"))
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(.secondary)
+                    .multilineTextAlignment(.center)
+                    .frame(maxWidth: 340)
+                Button(L10n.tr("common.clear")) {
+                    viewModel.searchQuery = ""
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .fixedSize()
+                Spacer()
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        } else {
+            VStack(spacing: 10) {
+                Spacer()
+                Image(systemName: "icloud.and.arrow.up")
+                    .font(.system(size: 36, weight: .light))
+                    .foregroundStyle(.tertiary)
+                Text(L10n.tr("uploads.empty_title"))
+                    .font(.system(size: 14, weight: .semibold))
+                Text(L10n.tr("uploads.empty_subtitle"))
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(.secondary)
+                    .multilineTextAlignment(.center)
+                    .frame(maxWidth: 360)
+                Button(L10n.tr("uploads.configure_button")) {
+                    viewModel.openS3Preferences()
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.small)
+                .fixedSize()
+                Spacer()
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
     }
 
@@ -255,13 +407,27 @@ private struct UploadsWindowView: View {
             Spacer()
 
             HStack(spacing: 4) {
-                Button {
-                    viewModel.copyLink(for: record)
+                Menu {
+                    Button(L10n.tr("uploads.copy_raw_url")) {
+                        viewModel.copyLink(for: record, template: .rawURL)
+                    }
+                    Button(L10n.tr("uploads.copy_markdown")) {
+                        viewModel.copyLink(for: record, template: .markdown)
+                    }
+                    Button(L10n.tr("uploads.copy_html")) {
+                        viewModel.copyLink(for: record, template: .html)
+                    }
+                    Button(L10n.tr("uploads.copy_bbcode")) {
+                        viewModel.copyLink(for: record, template: .bbcode)
+                    }
                 } label: {
                     Image(systemName: "link")
+                } primaryAction: {
+                    viewModel.copyLink(for: record, template: .rawURL)
                 }
-                .buttonStyle(.bordered)
+                .menuStyle(.borderedButton)
                 .controlSize(.small)
+                .frame(width: 44)
                 .help(L10n.tr("uploads.copy_link_help"))
 
                 Button {
@@ -274,12 +440,13 @@ private struct UploadsWindowView: View {
                 .help(L10n.tr("uploads.open_browser_help"))
 
                 Button(role: .destructive) {
-                    viewModel.deleteRecord(record)
+                    pendingDeleteRecord = record
                 } label: {
                     Image(systemName: "trash")
                 }
                 .buttonStyle(.bordered)
                 .controlSize(.small)
+                .disabled(viewModel.isDeletingRemote)
                 .help(L10n.tr("uploads.delete_record_help"))
             }
         }

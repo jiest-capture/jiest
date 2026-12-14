@@ -20,6 +20,10 @@ public enum ToolType: String, Sendable, Codable, CaseIterable, Hashable {
     case crop
     case ocr
     case colorSample
+    case callout
+    case keycap
+    case watermark
+    case polyline
 
     public var displayName: String {
         switch self {
@@ -40,6 +44,10 @@ public enum ToolType: String, Sendable, Codable, CaseIterable, Hashable {
         case .crop: return L10n.tr("tool.crop")
         case .ocr: return L10n.tr("tool.ocr")
         case .colorSample: return L10n.tr("tool.color_sample")
+        case .callout: return L10n.tr("tool.callout")
+        case .keycap: return L10n.tr("tool.keycap")
+        case .watermark: return L10n.tr("tool.watermark")
+        case .polyline: return L10n.tr("tool.polyline")
         }
     }
 
@@ -57,7 +65,10 @@ public enum ToolType: String, Sendable, Codable, CaseIterable, Hashable {
         case .spotlight: return "s"
         case .counter: return "c"
         case .magnifier: return "m"
-        case .select, .ruler, .imageOverlay, .crop, .ocr, .colorSample:
+        case .keycap: return "k"
+        case .watermark: return "w"
+        case .polyline: return "p"
+        case .select, .ruler, .imageOverlay, .crop, .ocr, .colorSample, .callout:
             return nil
         }
     }
@@ -86,6 +97,10 @@ public enum ToolType: String, Sendable, Codable, CaseIterable, Hashable {
         case .crop: return "crop"
         case .ocr: return "text.viewfinder"
         case .colorSample: return "eyedropper"
+        case .callout: return "text.bubble"
+        case .keycap: return "command.square"
+        case .watermark: return "seal"
+        case .polyline: return "point.topleft.down.curvedto.point.bottomright.up"
         }
     }
 }
@@ -194,6 +209,15 @@ public struct AnnotationStyle: Sendable, Codable, Hashable {
             if clamped != mosaicGranularity { mosaicGranularity = clamped }
         }
     }
+    /// Optional outline stroke color for text annotations (nil disables text outline).
+    public var textStrokeColor: BSColor?
+    /// Text outline stroke width in points (`0...12`, default `0`).
+    public var textStrokeWidth: Double {
+        didSet {
+            let clamped = min(max(textStrokeWidth, 0.0), 12.0)
+            if clamped != textStrokeWidth { textStrokeWidth = clamped }
+        }
+    }
 
     private enum CodingKeys: String, CodingKey {
         case strokeColor
@@ -220,6 +244,8 @@ public struct AnnotationStyle: Sendable, Codable, Hashable {
         case customBorderWidth
         case customFontSize
         case mosaicGranularity
+        case textStrokeColor
+        case textStrokeWidth
     }
 
     public init(
@@ -246,7 +272,9 @@ public struct AnnotationStyle: Sendable, Codable, Hashable {
         magnifierZoomFactor: CGFloat = 2.0,
         customBorderWidth: CGFloat? = nil,
         customFontSize: CGFloat? = nil,
-        mosaicGranularity: Int = 14
+        mosaicGranularity: Int = 14,
+        textStrokeColor: BSColor? = nil,
+        textStrokeWidth: Double = 0
     ) {
         self.strokeColor = strokeColor
         self.sizeLevel = min(max(sizeLevel, 0.0), 7.0)
@@ -272,6 +300,8 @@ public struct AnnotationStyle: Sendable, Codable, Hashable {
         self.customBorderWidth = customBorderWidth.map { min(max($0, 1.0), 32.0) }
         self.customFontSize = customFontSize.map { min(max($0, 10.0), 96.0) }
         self.mosaicGranularity = min(max(mosaicGranularity, 4), 48)
+        self.textStrokeColor = textStrokeColor
+        self.textStrokeWidth = min(max(textStrokeWidth, 0.0), 12.0)
     }
 
     public init(from decoder: any Decoder) throws {
@@ -301,6 +331,8 @@ public struct AnnotationStyle: Sendable, Codable, Hashable {
         let customBorderWidth = try container.decodeIfPresent(CGFloat.self, forKey: .customBorderWidth)
         let customFontSize = try container.decodeIfPresent(CGFloat.self, forKey: .customFontSize)
         let mosaicGranularity = try container.decodeIfPresent(Int.self, forKey: .mosaicGranularity) ?? defaults.mosaicGranularity
+        let textStrokeColor = try container.decodeIfPresent(BSColor.self, forKey: .textStrokeColor) ?? defaults.textStrokeColor
+        let textStrokeWidth = try container.decodeIfPresent(Double.self, forKey: .textStrokeWidth) ?? defaults.textStrokeWidth
 
         self.init(
             strokeColor: strokeColor,
@@ -326,7 +358,9 @@ public struct AnnotationStyle: Sendable, Codable, Hashable {
             magnifierZoomFactor: magnifierZoomFactor,
             customBorderWidth: customBorderWidth,
             customFontSize: customFontSize,
-            mosaicGranularity: mosaicGranularity
+            mosaicGranularity: mosaicGranularity,
+            textStrokeColor: textStrokeColor,
+            textStrokeWidth: textStrokeWidth
         )
     }
 
@@ -367,6 +401,10 @@ public enum AnnotationKind: Sendable, Codable, Hashable {
     case magnifier(sourceCenter: CGPoint, sourceRadius: CGFloat, calloutCenter: CGPoint, calloutRadius: CGFloat)
     case ruler(start: CGPoint, end: CGPoint, unit: MeasurementUnit)
     case imageOverlay(rect: CGRect, pngData: Data, isSemiTransparent: Bool, cornerRadius: CGFloat)
+    case callout(rect: CGRect, tailTip: CGPoint, content: String)
+    case keycap(position: CGPoint, keys: [String])
+    case watermark(text: String, tiled: Bool, angleDegrees: CGFloat, opacity: CGFloat, fontSize: CGFloat)
+    case polyline(points: [CGPoint], hasArrowhead: Bool)
 }
 
 /// Single vector-editable annotation layer on the canvas.
@@ -376,7 +414,18 @@ public struct Annotation: Sendable, Codable, Identifiable, Hashable {
     public var style: AnnotationStyle
     public var zIndex: Int
     public var isLocked: Bool
+    public var isHidden: Bool
     public var createdAt: Date
+
+    private enum CodingKeys: String, CodingKey {
+        case id
+        case kind
+        case style
+        case zIndex
+        case isLocked
+        case isHidden
+        case createdAt
+    }
 
     public init(
         id: UUID = UUID(),
@@ -384,6 +433,7 @@ public struct Annotation: Sendable, Codable, Identifiable, Hashable {
         style: AnnotationStyle = AnnotationStyle(),
         zIndex: Int = 0,
         isLocked: Bool = false,
+        isHidden: Bool = false,
         createdAt: Date = Date()
     ) {
         self.id = id
@@ -391,7 +441,19 @@ public struct Annotation: Sendable, Codable, Identifiable, Hashable {
         self.style = style
         self.zIndex = zIndex
         self.isLocked = isLocked
+        self.isHidden = isHidden
         self.createdAt = createdAt
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.id = try container.decode(UUID.self, forKey: .id)
+        self.kind = try container.decode(AnnotationKind.self, forKey: .kind)
+        self.style = try container.decodeIfPresent(AnnotationStyle.self, forKey: .style) ?? AnnotationStyle()
+        self.zIndex = try container.decodeIfPresent(Int.self, forKey: .zIndex) ?? 0
+        self.isLocked = try container.decodeIfPresent(Bool.self, forKey: .isLocked) ?? false
+        self.isHidden = try container.decodeIfPresent(Bool.self, forKey: .isHidden) ?? false
+        self.createdAt = try container.decodeIfPresent(Date.self, forKey: .createdAt) ?? Date()
     }
 
     /// Axis-aligned bounding box in canonical document coordinates for hit-testing, snapping, and extended canvas sizing.
@@ -427,6 +489,26 @@ public struct Annotation: Sendable, Codable, Identifiable, Hashable {
             return srcRect.union(outRect)
         case .ruler(let start, let end, _):
             return Self.rectFromPoints([start, end]).insetBy(dx: -16, dy: -16)
+        case .callout(let rect, let tailTip, _):
+            let base = rect.standardized.union(CGRect(origin: tailTip, size: .zero))
+            return base.insetBy(dx: -pad, dy: -pad)
+        case .keycap(let position, let keys):
+            let fontSize = max(style.resolvedFontSize, 13)
+            let charCount = keys.reduce(0) { $0 + max($1.count, 1) } + max(0, keys.count - 1) * 2
+            let estWidth = max(44, CGFloat(charCount) * fontSize * 0.75 + CGFloat(max(keys.count, 1)) * 16)
+            let estHeight = fontSize * 1.9 + 8
+            return CGRect(x: position.x, y: position.y, width: estWidth, height: estHeight)
+        case .watermark(let text, let tiled, _, _, let fontSize):
+            if tiled {
+                return .zero
+            }
+            let sz = max(fontSize, 14)
+            let estWidth = max(80, CGFloat(max(text.count, 1)) * sz * 0.65)
+            let estHeight = sz * 1.5
+            return CGRect(x: 0, y: 0, width: estWidth, height: estHeight)
+        case .polyline(let points, let hasArrowhead):
+            let margin = hasArrowhead ? max(pad * 2, 12) : pad
+            return Self.rectFromPoints(points).insetBy(dx: -margin, dy: -margin)
         }
     }
 
@@ -444,4 +526,104 @@ public struct Annotation: Sendable, Codable, Identifiable, Hashable {
         }
         return CGRect(x: minX, y: minY, width: maxX - minX, height: maxY - minY)
     }
+}
+
+/// Saved reusable annotation style preset bound to a tool.
+public struct AnnotationStylePreset: Sendable, Codable, Identifiable, Equatable, Hashable {
+    public let id: UUID
+    public var name: String
+    public var toolType: ToolType
+    public var style: AnnotationStyle
+
+    public init(
+        id: UUID = UUID(),
+        name: String,
+        toolType: ToolType,
+        style: AnnotationStyle
+    ) {
+        self.id = id
+        self.name = name
+        self.toolType = toolType
+        self.style = style
+    }
+}
+
+/// Reusable backdrop configuration preset (built-in or user-saved).
+public struct BackdropPreset: Sendable, Codable, Identifiable, Equatable, Hashable {
+    public let id: UUID
+    public var name: String
+    public var backdrop: BackdropConfig
+    public var isBuiltIn: Bool
+
+    public init(
+        id: UUID = UUID(),
+        name: String,
+        backdrop: BackdropConfig,
+        isBuiltIn: Bool = false
+    ) {
+        self.id = id
+        self.name = name
+        self.backdrop = backdrop
+        self.isBuiltIn = isBuiltIn
+    }
+
+    public static let builtInDefaults: [BackdropPreset] = [
+        BackdropPreset(
+            id: UUID(uuidString: "B0000001-0000-4000-8000-000000000001")!,
+            name: "Clean Report",
+            backdrop: BackdropConfig(
+                isEnabled: true,
+                mode: .solid,
+                solidColor: BSColor(r8: 245, g8: 246, b8: 250),
+                padding: 14.0,
+                shadow: 14.0,
+                inset: 8.0,
+                outerRadius: 10.0,
+                innerRadius: 12.0,
+                aspectRatio: .reset,
+                frameStyle: .none
+            ),
+            isBuiltIn: true
+        ),
+        BackdropPreset(
+            id: UUID(uuidString: "B0000001-0000-4000-8000-000000000002")!,
+            name: "Dark Window",
+            backdrop: BackdropConfig(
+                isEnabled: true,
+                mode: .colormix,
+                gradientType: .radial,
+                gradientFrom: BSColor(r8: 51, g8: 65, b8: 85),
+                gradientTo: BSColor(r8: 15, g8: 23, b8: 42),
+                gradientSeed: 512,
+                padding: 16.0,
+                shadow: 20.0,
+                inset: 10.0,
+                outerRadius: 12.0,
+                innerRadius: 14.0,
+                aspectRatio: .reset,
+                frameStyle: .macOSWindow(title: "", isDark: true)
+            ),
+            isBuiltIn: true
+        ),
+        BackdropPreset(
+            id: UUID(uuidString: "B0000001-0000-4000-8000-000000000003")!,
+            name: "Social 16:9",
+            backdrop: BackdropConfig(
+                isEnabled: true,
+                mode: .colormix,
+                gradientType: .mesh,
+                gradientFrom: BSColor(r8: 99, g8: 102, b8: 241),
+                gradientTo: BSColor(r8: 236, g8: 72, b8: 153),
+                gradientSeed: 42,
+                padding: 14.0,
+                shadow: 18.0,
+                inset: 12.0,
+                outerRadius: 14.0,
+                innerRadius: 18.0,
+                aspectRatio: .ratio16x9,
+                frameStyle: .none
+            ),
+            isBuiltIn: true
+        )
+    ]
 }

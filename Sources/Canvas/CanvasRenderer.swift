@@ -4,6 +4,33 @@ import Foundation
 /// Full production `CanvasRendering` compositor (SPEC §4, §5, §6).
 /// Pipeline: Non-destructive crop -> Editable rotation (0/90/180/270) -> Extended canvas (up to 6,000pt/dir) ->
 /// All 13 annotation layers -> Optional Backdrop Beautifier -> Optional 1× Retina downscale.
+/// Rendered document output paired with exact top-left pixel geometry for interactive view mapping and layered PDF export.
+public struct DocumentRenderOutput: Sendable {
+    public let image: CGImage
+    /// Top-left pixel origin of canonical document `(0, 0)` inside `image`.
+    public let contentOrigin: CGPoint
+    /// Oriented canonical pixel size of the document before extended canvas / backdrop.
+    public let contentSize: CGSize
+    /// Extended canvas insets applied during this render pass.
+    public let extendedInsets: ExtendedCanvasInsets
+    /// Visible (possibly auto-cropped) content rectangle inside `image` when backdrop is enabled.
+    public let visibleContentRect: CGRect?
+
+    public init(
+        image: CGImage,
+        contentOrigin: CGPoint,
+        contentSize: CGSize,
+        extendedInsets: ExtendedCanvasInsets,
+        visibleContentRect: CGRect?
+    ) {
+        self.image = image
+        self.contentOrigin = contentOrigin
+        self.contentSize = contentSize
+        self.extendedInsets = extendedInsets
+        self.visibleContentRect = visibleContentRect
+    }
+}
+
 struct CanvasRenderer: CanvasRendering {
     let imageProcessing: any ImageProcessingServicing
     let imageEncoding: any ImageEncodingServicing
@@ -34,6 +61,34 @@ struct CanvasRenderer: CanvasRendering {
         includeBackdrop: Bool,
         downscaleTo1x: Bool
     ) throws -> CGImage {
+        try renderDocumentWithLayout(
+            document,
+            includeBackdrop: includeBackdrop,
+            downscaleTo1x: downscaleTo1x,
+            excludingAnnotationIDs: []
+        ).image
+    }
+
+    func renderDocument(
+        _ document: ScreenshotDocument,
+        includeBackdrop: Bool,
+        downscaleTo1x: Bool,
+        excludingAnnotationIDs: Set<UUID>
+    ) throws -> CGImage {
+        try renderDocumentWithLayout(
+            document,
+            includeBackdrop: includeBackdrop,
+            downscaleTo1x: downscaleTo1x,
+            excludingAnnotationIDs: excludingAnnotationIDs
+        ).image
+    }
+
+    func renderDocumentWithLayout(
+        _ document: ScreenshotDocument,
+        includeBackdrop: Bool,
+        downscaleTo1x: Bool,
+        excludingAnnotationIDs: Set<UUID> = []
+    ) throws -> DocumentRenderOutput {
         let insets = computeExtendedCanvasInsets(for: document)
         let scale = max(1.0, document.scaleFactor)
         let cacheKey = CanvasRenderCache.PreparedBaseKey(
@@ -108,29 +163,63 @@ struct CanvasRenderer: CanvasRendering {
             )
         }
 
-        // 4. Composite all 13 annotation types
-        var composed = try annotationRenderer.render(
-            annotations: document.annotations,
-            onto: canvasBase,
-            scaleFactor: scale,
-            originOffset: originOffset
-        )
+        // 4. Composite all 13 annotation types (optionally excluding active live-drag annotations)
+        let activeAnnotations: [Annotation]
+        if excludingAnnotationIDs.isEmpty {
+            activeAnnotations = document.annotations
+        } else {
+            activeAnnotations = document.annotations.filter { !excludingAnnotationIDs.contains($0.id) }
+        }
+        var composed = activeAnnotations.isEmpty
+            ? canvasBase
+            : try annotationRenderer.render(
+                annotations: activeAnnotations,
+                onto: canvasBase,
+                scaleFactor: scale,
+                originOffset: originOffset
+            )
 
-        // 5. Optional Backdrop Beautifier
+        var contentOrigin = originOffset
+        var contentSize = document.pixelSize
+        var visibleContentRect: CGRect? = nil
+
+        // 5. Optional Backdrop Beautifier (preserving exact contentOrigin across autoCrop & window chrome)
         if includeBackdrop && document.backdrop.isEnabled {
-            composed = try renderBackdrop(
+            let backdropResult = try backdropRenderer.renderWithLayout(
                 around: composed,
                 backdrop: document.backdrop,
                 scaleFactor: scale
             )
+            composed = backdropResult.image
+            contentOrigin = CGPoint(
+                x: backdropResult.contentOrigin.x + originOffset.x,
+                y: backdropResult.contentOrigin.y + originOffset.y
+            )
+            visibleContentRect = backdropResult.visibleContentRect
         }
 
         // 6. Optional 1× Retina downscale
         if downscaleTo1x && scale > 1.0 {
             composed = try downscaleImageTo1x(composed, currentScaleFactor: scale)
+            contentOrigin = CGPoint(x: contentOrigin.x / scale, y: contentOrigin.y / scale)
+            contentSize = CGSize(width: contentSize.width / scale, height: contentSize.height / scale)
+            if let vis = visibleContentRect {
+                visibleContentRect = CGRect(
+                    x: vis.minX / scale,
+                    y: vis.minY / scale,
+                    width: vis.width / scale,
+                    height: vis.height / scale
+                )
+            }
         }
 
-        return composed
+        return DocumentRenderOutput(
+            image: composed,
+            contentOrigin: contentOrigin,
+            contentSize: contentSize,
+            extendedInsets: insets,
+            visibleContentRect: visibleContentRect
+        )
     }
 
     func renderAnnotations(
@@ -183,6 +272,19 @@ struct CanvasRenderer: CanvasRendering {
         let targetW = max(1, Int((CGFloat(w) * ratio).rounded()))
         let targetH = max(1, Int((CGFloat(h) * ratio).rounded()))
         return try? CanvasGeometry.resizeCGImage(image, width: targetW, height: targetH, interpolation: .highQuality)
+    }
+
+    /// Detects inner content rect after trimming uniform outer borders using `imageProcessing` with `BackdropRenderer` fallback.
+    func detectUniformBorderRect(in image: CGImage) -> CGRect? {
+        Self.detectUniformBorderRect(in: image, imageProcessing: imageProcessing)
+    }
+
+    /// Shared uniform-border detection helper reusable without Backdrop enabled.
+    static func detectUniformBorderRect(
+        in image: CGImage,
+        imageProcessing: any ImageProcessingServicing
+    ) -> CGRect? {
+        imageProcessing.detectAutoCropRect(in: image) ?? BackdropRenderer.detectUniformBorderRect(in: image)
     }
 
     /// Computes extended canvas insets (in logical points, clamped to `0...6,000` pt per direction) required to contain all annotations.

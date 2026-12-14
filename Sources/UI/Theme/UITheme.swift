@@ -21,8 +21,21 @@ enum BSTheme {
     static let cornerRadiusLarge: CGFloat = 14
     static let toolbarHeight: CGFloat = 44
     static let subToolbarHeight: CGFloat = 38
+    static let statusBarHeight: CGFloat = 28
+    static let titlebarTrafficLightSafeWidth: CGFloat = 74
+    static let backdropInspectorWidth: CGFloat = 278
     static let hairlineOpacity: Double = 0.14
+    static let toolbarGroupCornerRadius: CGFloat = 8
+    static let toolbarGroupBackgroundOpacity: Double = 0.06
+    static let toolbarGroupBorderOpacity: Double = 0.12
+    static let hudCornerRadius: CGFloat = 12
+    static let hudShadowRadius: CGFloat = 14
+    static let layerPanelWidth: CGFloat = 220
+    static let minimapMaxWidth: CGFloat = 160
+    static let minimapMaxHeight: CGFloat = 110
 
+    static let editorPopoverWidthSmall: CGFloat = 276
+    static let editorPopoverWidthMedium: CGFloat = 340
     static let popoverWidthCompact: CGFloat = 380
     static let popoverHeightCompact: CGFloat = 480
     static let popoverWidthExpanded: CGFloat = 580

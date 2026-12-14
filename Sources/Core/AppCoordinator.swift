@@ -2,6 +2,7 @@ import AppKit
 import Combine
 import CoreGraphics
 import Foundation
+import ImageIO
 import UniformTypeIdentifiers
 
 /// Central orchestrator coordinating Capture, Canvas, Tools, UI, and System modules.
@@ -16,11 +17,16 @@ public final class AppCoordinator: ObservableObject, AppCoordinating {
 
     @Published public private(set) var lastCaptureResult: CaptureResult?
     @Published public private(set) var activeScrollingState: ScrollingCaptureState = .idle
+    @Published public private(set) var isScreenRecording: Bool = false
 
     private var cancellables: Set<AnyCancellable> = []
     private var isStarted = false
     private var isUnitTestHost = false
     private let filenameEngine = FilenameTemplateEngine()
+
+    private let screenRecorder = ScreenRecordingService()
+    private let recordingHUD = RecordingControlHUDController()
+    private var recordingLimitTask: Task<Void, Never>?
 
     public init(
         preferencesStore: PreferencesStore,
@@ -55,11 +61,22 @@ public final class AppCoordinator: ObservableObject, AppCoordinating {
             return
         }
 
+        JiestIntentBridge.shared.coordinator = self
+        systemServices.localIPC.start(coordinator: self)
+
         uiServices.menuBar.install(coordinator: self)
         uiServices.menuBar.updateVisibility(isHidden: preferencesStore.preferences.hideMenuBarIcon)
 
         registerHotkeys(preferencesStore.preferences.hotkeys)
         observePreferences()
+
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            _ = await self.systemServices.cloudUploadRouter.loadRepoCredential()
+            await self.uiServices.pinnedWindows.restorePersistedPinnedWindows()
+            self.uiServices.menuBar.refreshMenu()
+        }
+
         BSLog.app.info("AppCoordinator started.")
     }
 
@@ -133,6 +150,58 @@ public final class AppCoordinator: ObservableObject, AppCoordinating {
             bringEditorToFront()
         case .toggleCaptureStack:
             toggleCaptureStackTransaction()
+        case .toggleRecording:
+            if isScreenRecording {
+                stopScreenRecording()
+            } else {
+                startScreenRecording(format: preferencesStore.preferences.recordingConfig.format, fullscreen: false)
+            }
+        case .disableAllClickThrough:
+            disableAllClickThrough()
+        case .openLibrary:
+            showLibraryPopover()
+        case .togglePinnedVisibility:
+            uiServices.pinnedWindows.togglePinnedWindowsVisibility()
+        case .pinClipboard:
+            pinFromClipboard()
+        case .toggleRecordingPause:
+            toggleScreenRecordingPause()
+        case .stopRecording:
+            stopScreenRecording()
+        }
+    }
+
+    public func disableAllClickThrough() {
+        uiServices.pinnedWindows.disableAllClickThrough()
+        if !isUnitTestHost {
+            uiServices.menuBar.refreshMenu()
+        }
+    }
+
+    public func pinFromClipboard() {
+        guard let payload = systemServices.exportClipboard.readImageFromClipboard() else {
+            notifyInfo(
+                title: L10n.tr("hud.clipboard_empty"),
+                subtitle: L10n.tr("hud.clipboard_empty_subtitle"),
+                systemImage: "clipboard"
+            )
+            return
+        }
+        pinImage(payload.image, scaleFactor: payload.scaleFactor, title: L10n.tr("capture_mode.clipboard"))
+    }
+
+    public func prepareForTermination() {
+        systemServices.hotkeys.unregisterAll()
+        systemServices.localIPC.stop()
+        recordingLimitTask?.cancel()
+        recordingLimitTask = nil
+        if isScreenRecording {
+            isScreenRecording = false
+            recordingHUD.dismiss()
+            let recorder = screenRecorder
+            Task {
+                await recorder.cancelRecording()
+            }
         }
     }
 
@@ -182,7 +251,14 @@ public final class AppCoordinator: ObservableObject, AppCoordinating {
                 self.uiServices.editorWindows.showPermissionSheet(missingScreenRecording: false, missingAccessibility: true)
             } catch {
                 BSLog.capture.error("Capture failed: \(error.localizedDescription, privacy: .public)")
-                self.notify(title: L10n.tr("hud.capture_failed"), subtitle: error.localizedDescription, systemImage: "exclamationmark.triangle")
+                self.notifyError(
+                    title: L10n.tr("hud.capture_failed"),
+                    subtitle: error.localizedDescription,
+                    actionTitle: L10n.tr("hud.retry"),
+                    onAction: { [weak self] in
+                        self?.triggerCapture(mode, overridePostActions: overridePostActions)
+                    }
+                )
             }
         }
     }
@@ -219,6 +295,16 @@ public final class AppCoordinator: ObservableObject, AppCoordinating {
             ) { [weak self] state in
                 Task { @MainActor [weak self] in self?.activeScrollingState = state }
             }
+        case .scrollingRight:
+            var opts = options
+            opts.scrollDirection = .right
+            return try await captureServices.scrollingCapture.startScrollingCapture(
+                direction: .right,
+                in: nil,
+                options: opts
+            ) { [weak self] state in
+                Task { @MainActor [weak self] in self?.activeScrollingState = state }
+            }
         case .delayed(let seconds, let target):
             return try await captureServices.screenCapture.captureDelayed(
                 seconds: seconds,
@@ -236,6 +322,82 @@ public final class AppCoordinator: ObservableObject, AppCoordinating {
         mode: CaptureMode? = nil,
         overridePostActions: PostCaptureActions? = nil
     ) {
+        let shouldAutoRedact = preferencesStore.preferences.autoRedactionConfig.autoRedactOnCapture
+        let pixelSize = CGSize(width: result.image.width, height: result.image.height)
+        let matchedRules = systemServices.automationRuleEngine.matchingRules(
+            for: result.metadata,
+            pixelSize: pixelSize
+        )
+
+        if !shouldAutoRedact && matchedRules.isEmpty {
+            finalizeCaptureCompletion(result, mode: mode, overridePostActions: overridePostActions)
+        } else {
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                var workingImage = result.image
+                var layeredAnnotations = result.initialAnnotations
+                let ruleAlreadyRedacts = matchedRules.contains { $0.actions.contains(.autoRedact) }
+                if shouldAutoRedact && !ruleAlreadyRedacts {
+                    let currentPrefs = self.preferencesStore.preferences
+                    let customPatterns = currentPrefs.customRedactionRules
+                        .filter { $0.isEnabled }
+                        .map { $0.pattern }
+                    if let regions = try? await self.toolsServices.ocr.detectSensitiveRegions(
+                        in: workingImage,
+                        config: currentPrefs.autoRedactionConfig,
+                        primaryLanguage: currentPrefs.primaryOCRLanguage,
+                        customRegexPatterns: customPatterns,
+                        customKeywords: []
+                    ), !regions.isEmpty {
+                        let config = currentPrefs.autoRedactionConfig
+                        var concealStyle = AnnotationStyle()
+                        concealStyle.concealMode = config.concealMode
+                        concealStyle.concealIntensity = config.concealIntensity
+                        if config.concealMode == .mosaic {
+                            concealStyle.mosaicGranularity = min(max(config.concealIntensity * 5, 4), 48)
+                        }
+                        let baseZ = layeredAnnotations.count
+                        let concealAnnotations = regions.enumerated().map { idx, region in
+                            Annotation(
+                                kind: .conceal(
+                                    rect: region.imageBoundingBox,
+                                    mode: config.concealMode,
+                                    shape: .rectangle,
+                                    textBoxes: nil
+                                ),
+                                style: concealStyle,
+                                zIndex: baseZ + idx
+                            )
+                        }
+                        layeredAnnotations.append(contentsOf: concealAnnotations)
+                    }
+                }
+                if !matchedRules.isEmpty {
+                    workingImage = await self.systemServices.automationRuleEngine.execute(
+                        rules: matchedRules,
+                        image: workingImage,
+                        scaleFactor: result.scaleFactor,
+                        metadata: result.metadata,
+                        coordinator: self
+                    )
+                }
+                let finalResult = CaptureResult(
+                    id: result.id,
+                    image: workingImage,
+                    scaleFactor: result.scaleFactor,
+                    metadata: result.metadata,
+                    initialAnnotations: layeredAnnotations
+                )
+                self.finalizeCaptureCompletion(finalResult, mode: mode, overridePostActions: overridePostActions)
+            }
+        }
+    }
+
+    private func finalizeCaptureCompletion(
+        _ result: CaptureResult,
+        mode: CaptureMode?,
+        overridePostActions: PostCaptureActions?
+    ) {
         lastCaptureResult = result
         let prefs = preferencesStore.preferences
         let effectiveMode = mode ?? result.metadata.mode
@@ -244,8 +406,21 @@ public final class AppCoordinator: ObservableObject, AppCoordinating {
         let doc = ScreenshotDocument(captureResult: result, defaultBackdrop: prefs.defaultBackdrop)
         systemServices.sessionHistory.record(doc)
 
-        // When Capture Stack Staging Mode transaction is active, automatically push every capture onto the stack
-        // without interrupting consecutive multi-shot captures across Area / Fullscreen / Window / Scrolling modes.
+        // Flatten layered annotations only for immediate pixel outputs (save/upload/pin/thumbnail/library/silent copy).
+        // `doc` retains the original untouched `baseImage` + editable `annotations` for interactive editing.
+        let flattenedImage: CGImage = {
+            guard !doc.annotations.isEmpty else { return result.image }
+            return (try? canvasServices.renderer.renderDocument(doc, includeBackdrop: false, downscaleTo1x: false))
+                ?? result.image
+        }()
+        let flattenedCaptureResult = CaptureResult(
+            id: result.id,
+            image: flattenedImage,
+            scaleFactor: result.scaleFactor,
+            metadata: result.metadata,
+            initialAnnotations: []
+        )
+
         if uiServices.captureStack.state.isRecording {
             uiServices.captureStack.pushCapture(doc)
             uiServices.menuBar.flashConfirmationIcon()
@@ -253,63 +428,118 @@ public final class AppCoordinator: ObservableObject, AppCoordinating {
                 uiServices.menuBar.refreshMenu()
             }
 
+            let stackOpensEditor = !actions.contains(.thumbnail) && overridePostActions?.contains(.edit) == true
             var savedURL: URL?
-            if actions.contains(.copy) {
-                try? copyRenderedImage(result.image, scaleFactor: result.scaleFactor)
+            if actions.contains(.copy) && !stackOpensEditor {
+                do {
+                    try copyRenderedImage(flattenedImage, scaleFactor: result.scaleFactor)
+                } catch {
+                    BSLog.system.error("Stack capture copy failed: \(error.localizedDescription, privacy: .public)")
+                    notifyError(title: L10n.tr("hud.copy_failed"), subtitle: error.localizedDescription)
+                }
             }
             if actions.contains(.save) {
-                savedURL = try? saveRenderedImage(result.image, metadata: result.metadata, customURL: nil)
+                do {
+                    savedURL = try saveRenderedImage(flattenedImage, metadata: result.metadata, customURL: nil)
+                } catch {
+                    BSLog.system.error("Stack capture save failed: \(error.localizedDescription, privacy: .public)")
+                    notifyError(title: L10n.tr("hud.save_failed"), subtitle: error.localizedDescription)
+                }
             }
-            if overridePostActions?.contains(.edit) == true {
+            if actions.contains(.upload) {
+                uploadRenderedImage(flattenedImage, metadata: result.metadata)
+            }
+            if actions.contains(.pin) {
+                pinImage(flattenedImage, scaleFactor: result.scaleFactor, title: result.metadata.sourceWindowTitle)
+            }
+            if actions.contains(.thumbnail) {
+                uiServices.editorWindows.showQuickPreviewThumbnail(for: flattenedCaptureResult)
+            } else if stackOpensEditor {
                 uiServices.editorWindows.openEditor(for: doc)
             } else {
-                notify(
+                notifyInfo(
                     title: L10n.tr("hud.stack_item_added", uiServices.captureStack.items.count),
                     subtitle: L10n.tr("hud.stack_item_added_subtitle"),
                     systemImage: "square.stack.3d.up.fill"
                 )
             }
 
-            let library = systemServices.library
-            let recordedURL = savedURL
-            Task {
-                _ = try? await library.record(capture: result, savedURL: recordedURL)
-            }
+            persistSidecarAndRecordLibrary(doc: doc, capture: flattenedCaptureResult, savedURL: savedURL)
             return
         }
 
-        var savedURL: URL?
-        if actions.contains(.copy) {
+        let willOpenEditor: Bool
+        if actions.contains(.thumbnail) {
+            willOpenEditor = false
+        } else if actions.contains(.edit) {
+            willOpenEditor = true
+        } else if actions.contains(.show) {
+            switch effectiveMode {
+            case .area, .repeatArea:
+                willOpenEditor = (prefs.areaPostAction == .editor)
+            default:
+                willOpenEditor = true
+            }
+        } else {
+            willOpenEditor = false
+        }
+
+        // When opening the editor window, defer rasterizing & copying to clipboard until the editor closes.
+        var didCopy = false
+        var copyError: Error?
+        if actions.contains(.copy) && !willOpenEditor {
             do {
-                try copyRenderedImage(result.image, scaleFactor: result.scaleFactor)
-                uiServices.menuBar.flashConfirmationIcon()
-                notify(title: L10n.tr("hud.copied_to_clipboard"), subtitle: nil, systemImage: "doc.on.clipboard")
+                try copyRenderedImage(flattenedImage, scaleFactor: result.scaleFactor)
+                didCopy = true
             } catch {
-                notify(title: L10n.tr("hud.copy_failed"), subtitle: error.localizedDescription, systemImage: "exclamationmark.triangle")
+                copyError = error
             }
         }
 
+        var savedURL: URL?
+        var saveError: Error?
         if actions.contains(.save) {
             do {
-                let url = try saveRenderedImage(result.image, metadata: result.metadata, customURL: nil)
-                savedURL = url
-                uiServices.menuBar.flashConfirmationIcon()
-                notify(title: L10n.tr("hud.saved_screenshot"), subtitle: url.lastPathComponent, systemImage: "checkmark.circle")
+                savedURL = try saveRenderedImage(flattenedImage, metadata: result.metadata, customURL: nil)
             } catch {
-                notify(title: L10n.tr("hud.save_failed"), subtitle: error.localizedDescription, systemImage: "exclamationmark.triangle")
+                saveError = error
             }
+        }
+
+        if didCopy || savedURL != nil {
+            uiServices.menuBar.flashConfirmationIcon()
+        }
+
+        // Emit a single merged HUD when both Copy and Save succeed instead of overwriting the first toast.
+        if didCopy, let url = savedURL {
+            notifyInfo(
+                title: "\(L10n.tr("hud.copied_to_clipboard")) · \(L10n.tr("hud.saved_screenshot"))",
+                subtitle: url.lastPathComponent,
+                systemImage: "checkmark.circle.fill"
+            )
+        } else if didCopy {
+            notifyInfo(title: L10n.tr("hud.copied_to_clipboard"), subtitle: nil, systemImage: "doc.on.clipboard")
+        } else if let url = savedURL {
+            notifyInfo(title: L10n.tr("hud.saved_screenshot"), subtitle: url.lastPathComponent, systemImage: "checkmark.circle")
+        }
+
+        if let copyError {
+            notifyError(title: L10n.tr("hud.copy_failed"), subtitle: copyError.localizedDescription)
+        }
+        if let saveError {
+            notifyError(title: L10n.tr("hud.save_failed"), subtitle: saveError.localizedDescription)
         }
 
         if actions.contains(.upload) {
-            uploadRenderedImage(result.image, metadata: result.metadata)
+            uploadRenderedImage(flattenedImage, metadata: result.metadata)
         }
 
         if actions.contains(.pin) {
-            pinImage(result.image, scaleFactor: result.scaleFactor, title: result.metadata.sourceWindowTitle)
+            pinImage(flattenedImage, scaleFactor: result.scaleFactor, title: result.metadata.sourceWindowTitle)
         }
 
         if actions.contains(.thumbnail) {
-            uiServices.editorWindows.showQuickPreviewThumbnail(for: result)
+            uiServices.editorWindows.showQuickPreviewThumbnail(for: flattenedCaptureResult)
         } else if actions.contains(.edit) {
             uiServices.editorWindows.openEditor(for: doc)
         } else if actions.contains(.show) {
@@ -319,7 +549,7 @@ public final class AppCoordinator: ObservableObject, AppCoordinating {
                 case .editor:
                     uiServices.editorWindows.openEditor(for: doc)
                 case .thumbnail:
-                    uiServices.editorWindows.showQuickPreviewThumbnail(for: result)
+                    uiServices.editorWindows.showQuickPreviewThumbnail(for: flattenedCaptureResult)
                 case .none:
                     break
                 }
@@ -328,11 +558,272 @@ public final class AppCoordinator: ObservableObject, AppCoordinating {
             }
         }
 
+        persistSidecarAndRecordLibrary(doc: doc, capture: flattenedCaptureResult, savedURL: savedURL)
+    }
+
+    private func persistSidecarAndRecordLibrary(
+        doc: ScreenshotDocument,
+        capture: CaptureResult,
+        savedURL: URL?
+    ) {
         let library = systemServices.library
-        let recordedURL = savedURL
-        Task {
-            _ = try? await library.record(capture: result, savedURL: recordedURL)
+        let shouldSaveSidecar = preferencesStore.preferences.saveEditableSidecar
+        let rendered = capture.image
+        Task { [weak self] in
+            do {
+                _ = try await library.record(capture: capture, savedURL: savedURL)
+            } catch {
+                BSLog.system.error("Failed to record capture in library: \(error.localizedDescription, privacy: .public)")
+                await MainActor.run { [weak self] in
+                    self?.notifyError(
+                        title: L10n.tr("hud.library_record_failed"),
+                        subtitle: error.localizedDescription
+                    )
+                }
+            }
+            if shouldSaveSidecar, let savedURL {
+                do {
+                    try await library.saveEditableSidecar(for: doc, imageURL: savedURL, renderedImage: rendered)
+                } catch {
+                    BSLog.system.error("Failed to save editable sidecar: \(error.localizedDescription, privacy: .public)")
+                    await MainActor.run { [weak self] in
+                        self?.notifyError(
+                            title: L10n.tr("hud.sidecar_save_failed"),
+                            subtitle: error.localizedDescription
+                        )
+                    }
+                }
+            }
         }
+    }
+
+    // MARK: - Native Screen Recording (MP4 / GIF)
+
+    public func startWindowScreenRecording(format: RecordingFormat) {
+        guard !isScreenRecording else { return }
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            do {
+                let options = CaptureOptions.from(preferences: self.preferencesStore.preferences)
+                let window = try await self.captureServices.screenCapture.pickWindow(options: options)
+                self.startScreenRecording(format: format, fullscreen: false, lockedWindow: window)
+            } catch JiestError.captureCancelled {
+                return
+            } catch {
+                self.notifyError(title: L10n.tr("hud.recording_start_failed"), subtitle: error.localizedDescription)
+            }
+        }
+    }
+
+    public func startScreenRecording(format: RecordingFormat, fullscreen: Bool) {
+        startScreenRecording(format: format, fullscreen: fullscreen, lockedWindow: nil)
+    }
+
+    public func startScreenRecording(format: RecordingFormat, fullscreen: Bool, lockedWindow: WindowInfo?) {
+        guard !isScreenRecording else { return }
+
+        var config = preferencesStore.preferences.recordingConfig
+        config.format = format
+
+        let folderURL = URL(
+            fileURLWithPath: (preferencesStore.preferences.saveFolderPath as NSString).expandingTildeInPath,
+            isDirectory: true
+        )
+        try? FileManager.default.createDirectory(at: folderURL, withIntermediateDirectories: true)
+
+        let timestamp = ISO8601DateFormatter().string(from: Date())
+            .replacingOccurrences(of: ":", with: "-")
+        let outputURL = folderURL.appendingPathComponent("Jiest-Recording-\(timestamp).\(format.fileExtension)")
+
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            do {
+                let region: CGRect?
+                if let lockedWindow {
+                    region = RecordingRegionGeometry.appKitRecordingRegion(
+                        fromQuartzCaptureRect: lockedWindow.frame,
+                        primaryDisplayHeight: CaptureCoordinateConverter.currentPrimaryDisplayHeight()
+                    )
+                } else if fullscreen {
+                    region = nil
+                } else {
+                    let options = CaptureOptions.from(preferences: self.preferencesStore.preferences)
+                    let areaCapture = try await self.captureServices.screenCapture.captureArea(rect: nil, options: options)
+                    // captureRect is Quartz global. The recording border is an NSWindow, and the recorder
+                    // matches NSScreen frames, so both need AppKit global coordinates.
+                    if let quartzRect = areaCapture.metadata.captureRect {
+                        let appKitRect = RecordingRegionGeometry.appKitRecordingRegion(
+                            fromQuartzCaptureRect: quartzRect,
+                            primaryDisplayHeight: CaptureCoordinateConverter.currentPrimaryDisplayHeight()
+                        )
+                        region = RecordingRegionGeometry.clippedAppKitRecordingRegion(
+                            appKitRegion: appKitRect,
+                            displayFrames: NSScreen.screens.map(\.frame)
+                        )
+                    } else {
+                        region = nil
+                    }
+                }
+
+                self.isScreenRecording = true
+                if !self.isUnitTestHost {
+                    self.uiServices.menuBar.refreshMenu()
+                }
+
+                let maxDuration = format == .gif ? min(config.maxDurationSeconds, 60) : config.maxDurationSeconds
+                self.recordingHUD.onStop = { [weak self] in
+                    self?.stopScreenRecording()
+                }
+                self.recordingHUD.onCancel = { [weak self] in
+                    self?.cancelScreenRecording()
+                }
+                self.recordingHUD.onTogglePause = { [weak self] in
+                    self?.toggleScreenRecordingPause()
+                }
+                self.recordingHUD.show(format: format, region: region, maxDurationSeconds: maxDuration)
+
+                try await self.screenRecorder.startRecording(
+                    region: region,
+                    config: config,
+                    outputURL: outputURL,
+                    lockedWindowID: lockedWindow?.windowID
+                ) { [weak self] state in
+                    Task { @MainActor [weak self] in
+                        guard let self else { return }
+                        if case .recording(_, let frames, let elapsed) = state {
+                            self.recordingHUD.update(elapsedSeconds: elapsed, frameCount: frames)
+                        }
+                    }
+                }
+
+                self.recordingLimitTask?.cancel()
+                self.recordingLimitTask = Task { @MainActor [weak self] in
+                    var activeElapsed: TimeInterval = 0
+                    let tickInterval: TimeInterval = 0.25
+                    while let self, !Task.isCancelled, self.isScreenRecording {
+                        try? await Task.sleep(for: .milliseconds(250))
+                        guard !Task.isCancelled, self.isScreenRecording else { return }
+                        let paused = await self.screenRecorder.isPaused()
+                        if !paused {
+                            activeElapsed += tickInterval
+                            if activeElapsed >= Double(maxDuration) {
+                                self.stopScreenRecording()
+                                return
+                            }
+                        }
+                    }
+                }
+            } catch JiestError.captureCancelled {
+                self.isScreenRecording = false
+                self.recordingHUD.dismiss()
+                if !self.isUnitTestHost {
+                    self.uiServices.menuBar.refreshMenu()
+                }
+            } catch JiestError.screenRecordingPermissionDenied {
+                self.isScreenRecording = false
+                self.recordingHUD.dismiss()
+                self.uiServices.editorWindows.showPermissionSheet(missingScreenRecording: true, missingAccessibility: false)
+            } catch {
+                self.isScreenRecording = false
+                self.recordingHUD.dismiss()
+                if !self.isUnitTestHost {
+                    self.uiServices.menuBar.refreshMenu()
+                }
+                self.notifyError(title: L10n.tr("hud.recording_start_failed"), subtitle: error.localizedDescription)
+            }
+        }
+    }
+
+    public func stopScreenRecording() {
+        guard isScreenRecording else { return }
+        recordingLimitTask?.cancel()
+        recordingLimitTask = nil
+
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            self.recordingHUD.dismiss()
+            do {
+                let url = try await self.screenRecorder.stopRecording()
+                self.isScreenRecording = false
+                self.uiServices.menuBar.flashConfirmationIcon()
+                if !self.isUnitTestHost {
+                    self.uiServices.menuBar.refreshMenu()
+                }
+                self.uiServices.editorWindows.showHUDNotification(
+                    title: L10n.tr("hud.recording_saved"),
+                    subtitle: url.lastPathComponent,
+                    systemImage: "checkmark.circle.fill",
+                    actionTitle: L10n.tr("preferences.save.reveal_in_finder"),
+                    onAction: { [weak self] in
+                        self?.systemServices.exportClipboard.revealInFinder(url)
+                    }
+                )
+            } catch {
+                self.isScreenRecording = false
+                if !self.isUnitTestHost {
+                    self.uiServices.menuBar.refreshMenu()
+                }
+                self.notifyError(title: L10n.tr("hud.recording_save_failed"), subtitle: error.localizedDescription)
+            }
+        }
+    }
+
+    private func cancelScreenRecording() {
+        recordingLimitTask?.cancel()
+        recordingLimitTask = nil
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            await self.screenRecorder.cancelRecording()
+            self.isScreenRecording = false
+            self.recordingHUD.dismiss()
+            if !self.isUnitTestHost {
+                self.uiServices.menuBar.refreshMenu()
+            }
+            self.notifyInfo(title: L10n.tr("hud.recording_cancelled"), subtitle: nil, systemImage: "xmark.circle")
+        }
+    }
+
+    public func toggleScreenRecordingPause() {
+        guard isScreenRecording else { return }
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            let paused = await self.screenRecorder.isPaused()
+            if paused {
+                await self.screenRecorder.resumeRecording()
+                self.recordingHUD.setPaused(false)
+            } else {
+                await self.screenRecorder.pauseRecording()
+                self.recordingHUD.setPaused(true)
+            }
+        }
+    }
+
+    // MARK: - Library OCR Index Rebuild
+
+    public func rebuildLibraryOCRIndex(
+        incremental: Bool,
+        progress: (@MainActor (Int, Int) -> Void)?
+    ) async {
+        let prefs = preferencesStore.preferences
+        let folderURL = URL(
+            fileURLWithPath: (prefs.saveFolderPath as NSString).expandingTildeInPath,
+            isDirectory: true
+        )
+        let indexed = await systemServices.library.rebuildOCRIndex(
+            in: folderURL,
+            primaryLanguage: prefs.primaryOCRLanguage,
+            incremental: incremental,
+            progress: { done, total in
+                Task { @MainActor in
+                    progress?(done, total)
+                }
+            }
+        )
+        notifyInfo(
+            title: L10n.tr("hud.ocr_rebuild_complete"),
+            subtitle: L10n.tr("hud.ocr_rebuild_indexed_count", indexed),
+            systemImage: "checkmark.circle.fill"
+        )
     }
 
     public func handleIncomingURL(_ url: URL) {
@@ -345,6 +836,16 @@ public final class AppCoordinator: ObservableObject, AppCoordinating {
             let handled = await self.systemServices.urlRouter.handle(url: url, coordinator: self)
             if !handled {
                 BSLog.system.warning("URL command not executed: \(url.absoluteString, privacy: .public)")
+                if self.preferencesStore.preferences.enableDeeplinks {
+                    self.notifyError(
+                        title: L10n.tr("hud.url_command_failed"),
+                        subtitle: url.absoluteString,
+                        actionTitle: L10n.tr("hud.open_preferences"),
+                        onAction: { [weak self] in
+                            self?.showPreferences(tab: .advanced)
+                        }
+                    )
+                }
             }
         }
     }
@@ -362,6 +863,7 @@ public final class AppCoordinator: ObservableObject, AppCoordinating {
         }
 
         guard let resolvedURL = targetURL else { return }
+        let standardizedURL = resolvedURL.standardizedFileURL
         do {
             let decoded = try toolsServices.imageEncoding.decodeImage(from: resolvedURL)
             let metadata = CaptureMetadata(
@@ -373,17 +875,47 @@ public final class AppCoordinator: ObservableObject, AppCoordinating {
             )
             let result = CaptureResult(image: decoded.image, scaleFactor: decoded.scaleFactor, metadata: metadata)
             lastCaptureResult = result
-            let doc = ScreenshotDocument(captureResult: result, defaultBackdrop: preferencesStore.preferences.defaultBackdrop)
-            systemServices.sessionHistory.record(doc)
-            uiServices.editorWindows.openEditor(for: doc)
+            let defaultBackdrop = preferencesStore.preferences.defaultBackdrop
+            let fallbackDoc = ScreenshotDocument(captureResult: result, defaultBackdrop: defaultBackdrop)
+            systemServices.sessionHistory.record(fallbackDoc)
+            uiServices.editorWindows.openEditor(for: fallbackDoc)
+
+            let library = systemServices.library
+            let fallbackEntry = CaptureHistoryEntry(
+                fileURL: standardizedURL,
+                pixelWidth: decoded.image.width,
+                pixelHeight: decoded.image.height,
+                scaleFactor: decoded.scaleFactor,
+                mode: .file(standardizedURL)
+            )
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                let indexedEntries = await library.fetchEntries(forPaths: [standardizedURL.path])
+                let entry = indexedEntries.first ?? fallbackEntry
+                do {
+                    let restoredDoc = try await library.loadEditableDocument(for: entry)
+                    let hasSidecarEdits = entry.hasEditableSidecar
+                        || !restoredDoc.annotations.isEmpty
+                        || restoredDoc.cropRect != nil
+                        || restoredDoc.rotation != .deg0
+                        || restoredDoc.extendedCanvas != .zero
+                        || restoredDoc.backdrop != defaultBackdrop
+                    if hasSidecarEdits {
+                        self.systemServices.sessionHistory.updateCurrent(restoredDoc)
+                        self.uiServices.editorWindows.openEditor(for: restoredDoc)
+                    }
+                } catch {
+                    BSLog.system.debug("Editable sidecar restore skipped for \(standardizedURL.lastPathComponent, privacy: .public): \(error.localizedDescription, privacy: .public)")
+                }
+            }
         } catch {
-            notify(title: L10n.tr("hud.could_not_open_file"), subtitle: error.localizedDescription, systemImage: "exclamationmark.triangle")
+            notifyError(title: L10n.tr("hud.could_not_open_file"), subtitle: error.localizedDescription)
         }
     }
 
     public func openFromClipboard() {
         guard let payload = systemServices.exportClipboard.readImageFromClipboard() else {
-            notify(title: L10n.tr("hud.clipboard_empty"), subtitle: L10n.tr("hud.clipboard_empty_subtitle"), systemImage: "clipboard")
+            notifyInfo(title: L10n.tr("hud.clipboard_empty"), subtitle: L10n.tr("hud.clipboard_empty_subtitle"), systemImage: "clipboard")
             return
         }
         let metadata = CaptureMetadata(capturedAt: Date(), mode: .clipboard, backingScaleFactor: payload.scaleFactor)
@@ -414,7 +946,7 @@ public final class AppCoordinator: ObservableObject, AppCoordinating {
             systemServices.sessionHistory.updateCurrent(activeDoc)
         }
         guard let prev = systemServices.sessionHistory.restorePrevious() else {
-            notify(title: L10n.tr("hud.no_previous_capture"), subtitle: nil, systemImage: "clock.arrow.circlepath")
+            notifyInfo(title: L10n.tr("hud.no_previous_capture"), subtitle: nil, systemImage: "clock.arrow.circlepath")
             return
         }
         uiServices.editorWindows.openEditor(for: prev)
@@ -425,7 +957,7 @@ public final class AppCoordinator: ObservableObject, AppCoordinating {
             systemServices.sessionHistory.updateCurrent(activeDoc)
         }
         guard let next = systemServices.sessionHistory.goToNext() else {
-            notify(title: L10n.tr("hud.at_latest_capture"), subtitle: nil, systemImage: "clock.arrow.circlepath")
+            notifyInfo(title: L10n.tr("hud.at_latest_capture"), subtitle: nil, systemImage: "clock.arrow.circlepath")
             return
         }
         uiServices.editorWindows.openEditor(for: next)
@@ -436,7 +968,11 @@ public final class AppCoordinator: ObservableObject, AppCoordinating {
     }
 
     public func showLibraryPopover() {
-        uiServices.menuBar.showLibraryPopover()
+        showLibraryPopover(initialQuery: nil)
+    }
+
+    public func showLibraryPopover(initialQuery: String?) {
+        uiServices.menuBar.showLibraryPopover(initialQuery: initialQuery)
     }
 
     public func showUploadsWindow() {
@@ -456,6 +992,69 @@ public final class AppCoordinator: ObservableObject, AppCoordinating {
         )
     }
 
+    public func saveDocument(
+        _ document: ScreenshotDocument,
+        renderedImage: CGImage,
+        customURL: URL?,
+        formatOverride: ImageExportFormat?,
+        destinationFolderURL: URL? = nil
+    ) throws -> URL {
+        var effectivePrefs = preferencesStore.preferences
+        if let destinationFolderURL {
+            effectivePrefs.saveFolderPath = destinationFolderURL.path
+        }
+        let effectiveFormat = formatOverride ?? effectivePrefs.saveFormat
+        effectivePrefs.saveFormat = effectiveFormat
+
+        let savedURL: URL
+        if effectiveFormat == .pdf {
+            let pdfData = try canvasServices.renderer.renderVectorPDF(
+                document,
+                includeBackdrop: document.backdrop.isEnabled,
+                downscaleTo1x: false
+            )
+            let targetURL: URL
+            if let customURL {
+                targetURL = customURL
+            } else {
+                let folderURL = URL(
+                    fileURLWithPath: (effectivePrefs.saveFolderPath as NSString).expandingTildeInPath,
+                    isDirectory: true
+                )
+                try FileManager.default.createDirectory(at: folderURL, withIntermediateDirectories: true)
+                let ctx = FilenameTemplateEngine.Context(
+                    date: document.metadata.capturedAt,
+                    metadata: document.metadata,
+                    pixelSize: document.pixelSize
+                )
+                targetURL = filenameEngine.makeUniqueFileURL(
+                    in: folderURL,
+                    template: effectivePrefs.filenameTemplate,
+                    fileExtension: "pdf",
+                    context: ctx
+                )
+            }
+            try pdfData.write(to: targetURL, options: .atomic)
+            savedURL = targetURL
+        } else {
+            savedURL = try systemServices.exportClipboard.saveImage(
+                renderedImage,
+                metadata: document.metadata,
+                preferences: effectivePrefs,
+                customURL: customURL
+            )
+        }
+
+        let capture = CaptureResult(
+            id: document.id,
+            image: renderedImage,
+            scaleFactor: document.scaleFactor,
+            metadata: document.metadata
+        )
+        persistSidecarAndRecordLibrary(doc: document, capture: capture, savedURL: savedURL)
+        return savedURL
+    }
+
     public func saveRenderedImageAs(_ image: CGImage, metadata: CaptureMetadata) {
         systemServices.exportClipboard.presentSaveAsPanel(
             for: image,
@@ -464,13 +1063,17 @@ public final class AppCoordinator: ObservableObject, AppCoordinating {
         ) { [weak self] result in
             switch result {
             case .success(let url):
+                if let activeDoc = self?.uiServices.editorWindows.activeSession?.document {
+                    let capture = CaptureResult(id: activeDoc.id, image: image, scaleFactor: activeDoc.scaleFactor, metadata: metadata)
+                    self?.persistSidecarAndRecordLibrary(doc: activeDoc, capture: capture, savedURL: url)
+                }
                 self?.uiServices.editorWindows.activeSession?.markSaved(at: url)
                 self?.uiServices.menuBar.flashConfirmationIcon()
-                self?.notify(title: L10n.tr("hud.saved_screenshot"), subtitle: url.lastPathComponent, systemImage: "checkmark.circle")
+                self?.notifyInfo(title: L10n.tr("hud.saved_screenshot"), subtitle: url.lastPathComponent, systemImage: "checkmark.circle")
             case .failure(JiestError.captureCancelled):
                 break
             case .failure(let error):
-                self?.notify(title: L10n.tr("hud.save_failed"), subtitle: error.localizedDescription, systemImage: "exclamationmark.triangle")
+                self?.notifyError(title: L10n.tr("hud.save_failed"), subtitle: error.localizedDescription)
             }
         }
     }
@@ -493,48 +1096,108 @@ public final class AppCoordinator: ObservableObject, AppCoordinating {
 
     public func uploadRenderedImage(_ image: CGImage, metadata: CaptureMetadata) {
         let prefs = preferencesStore.preferences
-        guard prefs.s3UploadConfig.isConfigured else {
-            notify(
+        var cloudConfig = prefs.cloudUploadConfig
+        if (cloudConfig.activeProvider == .s3Compatible || cloudConfig.activeProvider == .cloudflareR2),
+           !cloudConfig.s3Config.isConfigured,
+           prefs.s3UploadConfig.isConfigured {
+            cloudConfig.s3Config = prefs.s3UploadConfig
+        }
+
+        let isProviderConfigured: Bool
+        switch cloudConfig.activeProvider {
+        case .s3Compatible, .cloudflareR2:
+            isProviderConfigured = cloudConfig.s3Config.isConfigured
+        case .githubRepo:
+            isProviderConfigured = !cloudConfig.githubConfig.owner.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                && !cloudConfig.githubConfig.repository.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        case .customWebhook:
+            let trimmedURL = cloudConfig.webhookConfig.endpointURL.trimmingCharacters(in: .whitespacesAndNewlines)
+            if let components = URLComponents(string: trimmedURL),
+               let scheme = components.scheme?.lowercased(),
+               (scheme == "http" || scheme == "https"),
+               let host = components.host, !host.isEmpty {
+                isProviderConfigured = true
+            } else {
+                isProviderConfigured = false
+            }
+        }
+
+        guard isProviderConfigured else {
+            notifyError(
                 title: L10n.tr("hud.cloud_upload_not_configured"),
                 subtitle: L10n.tr("hud.cloud_upload_not_configured_subtitle"),
-                systemImage: "icloud.slash"
+                systemImage: "icloud.slash",
+                actionTitle: L10n.tr("hud.open_preferences"),
+                onAction: { [weak self] in
+                    self?.showPreferences(tab: .saveAndExport)
+                }
             )
             return
         }
 
-        let context = FilenameTemplateEngine.Context(
-            date: metadata.capturedAt,
-            metadata: metadata,
-            pixelSize: CGSize(width: image.width, height: image.height)
-        )
-        let baseName = filenameEngine.renderBaseName(template: prefs.filenameTemplate, context: context)
+        let effectiveConfig = cloudConfig
+        let shouldDownscale = prefs.downscaleRetinaPolicy.appliesToUpload
 
         Task { [weak self] in
             guard let self else { return }
+            if effectiveConfig.activeProvider == .githubRepo {
+                let hasToken = await self.systemServices.cloudUploadRouter.hasRepoCredential()
+                guard hasToken else {
+                    self.notifyError(
+                        title: L10n.tr("hud.cloud_upload_not_configured"),
+                        subtitle: L10n.tr("hud.cloud_upload_not_configured_subtitle"),
+                        systemImage: "icloud.slash",
+                        actionTitle: L10n.tr("hud.open_preferences"),
+                        onAction: { [weak self] in
+                            self?.showPreferences(tab: .saveAndExport)
+                        }
+                    )
+                    return
+                }
+            }
             do {
                 let encoded = try self.toolsServices.imageEncoding.encode(
                     image,
                     format: prefs.saveFormat,
                     quality: prefs.lossyQuality,
                     scaleFactor: metadata.backingScaleFactor,
-                    downscaleTo1x: prefs.downscaleRetinaTo1x
+                    downscaleTo1x: shouldDownscale
                 )
+                let encodedPixelSize = Self.encodedImagePixelSize(
+                    from: encoded.data,
+                    fallbackImage: image,
+                    scaleFactor: metadata.backingScaleFactor,
+                    downscaledTo1x: shouldDownscale
+                )
+                let context = FilenameTemplateEngine.Context(
+                    date: metadata.capturedAt,
+                    metadata: metadata,
+                    pixelSize: encodedPixelSize
+                )
+                let baseName = self.filenameEngine.renderBaseName(template: prefs.filenameTemplate, context: context)
                 let filename = "\(baseName).\(encoded.resolvedFormat.fileExtension)"
-                let record = try await self.systemServices.s3Upload.upload(
+                let outcome = try await self.systemServices.cloudUploadRouter.upload(
                     data: encoded.data,
                     filename: filename,
                     contentType: encoded.resolvedFormat.mimeType,
-                    config: prefs.s3UploadConfig
+                    config: effectiveConfig
                 )
-                self.systemServices.exportClipboard.copyTextToClipboard(record.publicURL.absoluteString)
+                self.systemServices.exportClipboard.copyTextToClipboard(outcome.formattedClipboardText)
                 self.uiServices.menuBar.flashConfirmationIcon()
-                self.notify(
+                self.notifyInfo(
                     title: L10n.tr("hud.uploaded_link_copied"),
-                    subtitle: record.publicURL.absoluteString,
+                    subtitle: outcome.record.publicURL.absoluteString,
                     systemImage: "icloud.and.arrow.up"
                 )
             } catch {
-                self.notify(title: L10n.tr("hud.upload_failed"), subtitle: error.localizedDescription, systemImage: "exclamationmark.triangle")
+                self.notifyError(
+                    title: L10n.tr("hud.upload_failed"),
+                    subtitle: error.localizedDescription,
+                    actionTitle: L10n.tr("hud.retry"),
+                    onAction: { [weak self] in
+                        self?.uploadRenderedImage(image, metadata: metadata)
+                    }
+                )
             }
         }
     }
@@ -553,7 +1216,7 @@ public final class AppCoordinator: ObservableObject, AppCoordinating {
             } catch JiestError.accessibilityPermissionDenied {
                 self.uiServices.editorWindows.showPermissionSheet(missingScreenRecording: false, missingAccessibility: true)
             } catch {
-                self.notify(title: L10n.tr("hud.ocr_failed"), subtitle: error.localizedDescription, systemImage: "exclamationmark.triangle")
+                self.notifyError(title: L10n.tr("hud.ocr_failed"), subtitle: error.localizedDescription)
             }
         }
     }
@@ -586,17 +1249,29 @@ public final class AppCoordinator: ObservableObject, AppCoordinating {
                         onAction: openAction
                     )
                 } else if !ocrResult.fullText.isEmpty {
-                    self.systemServices.exportClipboard.copyTextToClipboard(ocrResult.fullText)
-                    self.notify(
+                    let recognized = ocrResult.fullText
+                    self.systemServices.exportClipboard.copyTextToClipboard(recognized)
+                    self.uiServices.editorWindows.showHUDNotification(
                         title: L10n.tr("hud.text_copied"),
-                        subtitle: String(ocrResult.fullText.prefix(80)),
-                        systemImage: "text.viewfinder"
+                        subtitle: String(recognized.prefix(80)),
+                        systemImage: "text.viewfinder",
+                        actionTitle: L10n.tr("hud.translate"),
+                        onAction: {
+                            Task { @MainActor in
+                                if let translated = await SelectionTranslator.translateToPreferredChinese(recognized) {
+                                    self.systemServices.exportClipboard.copyTextToClipboard(translated)
+                                    self.notifyInfo(title: L10n.tr("hud.translated"), subtitle: String(translated.prefix(80)), systemImage: "character.book.closed")
+                                } else {
+                                    self.notifyInfo(title: L10n.tr("hud.translate_unavailable"), subtitle: nil, systemImage: "character.book.closed")
+                                }
+                            }
+                        }
                     )
                 } else {
-                    self.notify(title: L10n.tr("hud.no_text_or_qr"), subtitle: nil, systemImage: "text.viewfinder")
+                    self.notifyInfo(title: L10n.tr("hud.no_text_or_qr"), subtitle: nil, systemImage: "text.viewfinder")
                 }
             } catch {
-                self.notify(title: L10n.tr("hud.ocr_failed"), subtitle: error.localizedDescription, systemImage: "exclamationmark.triangle")
+                self.notifyError(title: L10n.tr("hud.ocr_failed"), subtitle: error.localizedDescription)
             }
         }
     }
@@ -608,7 +1283,7 @@ public final class AppCoordinator: ObservableObject, AppCoordinating {
             do {
                 if let sample = try await self.captureServices.screenUtilities.startColorPicker(format: format) {
                     self.systemServices.exportClipboard.copyTextToClipboard(sample.formattedValue)
-                    self.notify(title: L10n.tr("hud.color_copied"), subtitle: sample.formattedValue, systemImage: "eyedropper")
+                    self.notifyInfo(title: L10n.tr("hud.color_copied"), subtitle: sample.formattedValue, systemImage: "eyedropper")
                 }
             } catch JiestError.captureCancelled {
                 BSLog.capture.debug("Color picker cancelled.")
@@ -617,7 +1292,7 @@ public final class AppCoordinator: ObservableObject, AppCoordinating {
             } catch JiestError.accessibilityPermissionDenied {
                 self.uiServices.editorWindows.showPermissionSheet(missingScreenRecording: false, missingAccessibility: true)
             } catch {
-                self.notify(title: L10n.tr("hud.color_picker_failed"), subtitle: error.localizedDescription, systemImage: "exclamationmark.triangle")
+                self.notifyError(title: L10n.tr("hud.color_picker_failed"), subtitle: error.localizedDescription)
             }
         }
     }
@@ -628,7 +1303,7 @@ public final class AppCoordinator: ObservableObject, AppCoordinating {
             guard let self else { return }
             do {
                 if let measurement = try await self.captureServices.screenUtilities.startPixelRuler(unit: unit) {
-                    self.notify(title: L10n.tr("hud.measured"), subtitle: measurement.formattedPrimarySpan, systemImage: "ruler")
+                    self.notifyInfo(title: L10n.tr("hud.measured"), subtitle: measurement.formattedPrimarySpan, systemImage: "ruler")
                 }
             } catch JiestError.captureCancelled {
                 BSLog.capture.debug("Pixel ruler cancelled.")
@@ -637,7 +1312,7 @@ public final class AppCoordinator: ObservableObject, AppCoordinating {
             } catch JiestError.accessibilityPermissionDenied {
                 self.uiServices.editorWindows.showPermissionSheet(missingScreenRecording: false, missingAccessibility: true)
             } catch {
-                self.notify(title: L10n.tr("hud.ruler_failed"), subtitle: error.localizedDescription, systemImage: "exclamationmark.triangle")
+                self.notifyError(title: L10n.tr("hud.ruler_failed"), subtitle: error.localizedDescription)
             }
         }
     }
@@ -663,7 +1338,7 @@ public final class AppCoordinator: ObservableObject, AppCoordinating {
             } catch JiestError.accessibilityPermissionDenied {
                 self.uiServices.editorWindows.showPermissionSheet(missingScreenRecording: false, missingAccessibility: true)
             } catch {
-                self.notify(title: L10n.tr("hud.add_capture_failed"), subtitle: error.localizedDescription, systemImage: "exclamationmark.triangle")
+                self.notifyError(title: L10n.tr("hud.add_capture_failed"), subtitle: error.localizedDescription)
             }
         }
     }
@@ -680,20 +1355,20 @@ public final class AppCoordinator: ObservableObject, AppCoordinating {
         if wasRecording {
             let count = uiServices.captureStack.items.count
             if count > 0 {
-                notify(
+                notifyInfo(
                     title: L10n.tr("hud.stack_committed", count),
                     subtitle: L10n.tr("hud.stack_committed_subtitle"),
                     systemImage: "square.stack.3d.up.badge.automatic.fill"
                 )
             } else {
-                notify(
+                notifyInfo(
                     title: L10n.tr("hud.stack_ended_empty"),
                     subtitle: nil,
                     systemImage: "square.stack.3d.up.slash"
                 )
             }
         } else {
-            notify(
+            notifyInfo(
                 title: L10n.tr("hud.stack_started"),
                 subtitle: L10n.tr("hud.stack_started_subtitle"),
                 systemImage: "square.stack.3d.up.fill"
@@ -707,7 +1382,7 @@ public final class AppCoordinator: ObservableObject, AppCoordinating {
         if !isUnitTestHost {
             uiServices.menuBar.refreshMenu()
         }
-        notify(
+        notifyInfo(
             title: L10n.tr("hud.stack_started"),
             subtitle: L10n.tr("hud.stack_started_subtitle"),
             systemImage: "square.stack.3d.up.fill"
@@ -722,13 +1397,13 @@ public final class AppCoordinator: ObservableObject, AppCoordinating {
         }
         let count = uiServices.captureStack.items.count
         if count > 0 {
-            notify(
+            notifyInfo(
                 title: L10n.tr("hud.stack_committed", count),
                 subtitle: L10n.tr("hud.stack_committed_subtitle"),
                 systemImage: "square.stack.3d.up.badge.automatic.fill"
             )
         } else {
-            notify(
+            notifyInfo(
                 title: L10n.tr("hud.stack_ended_empty"),
                 subtitle: nil,
                 systemImage: "square.stack.3d.up.slash"
@@ -747,14 +1422,57 @@ public final class AppCoordinator: ObservableObject, AppCoordinating {
         }
     }
 
-    private func notify(title: String, subtitle: String?, systemImage: String?) {
+    private static func encodedImagePixelSize(
+        from data: Data,
+        fallbackImage: CGImage,
+        scaleFactor: CGFloat,
+        downscaledTo1x: Bool
+    ) -> CGSize {
+        if let source = CGImageSourceCreateWithData(data as CFData, nil),
+           let props = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
+           let pixelWidth = props[kCGImagePropertyPixelWidth] as? CGFloat,
+           let pixelHeight = props[kCGImagePropertyPixelHeight] as? CGFloat,
+           pixelWidth > 0, pixelHeight > 0 {
+            return CGSize(width: pixelWidth, height: pixelHeight)
+        }
+        if downscaledTo1x, scaleFactor > 1.0 {
+            let width = max(1, Int((CGFloat(fallbackImage.width) / scaleFactor).rounded()))
+            let height = max(1, Int((CGFloat(fallbackImage.height) / scaleFactor).rounded()))
+            return CGSize(width: width, height: height)
+        }
+        return CGSize(width: fallbackImage.width, height: fallbackImage.height)
+    }
+
+    private func notifyInfo(
+        title: String,
+        subtitle: String?,
+        systemImage: String?,
+        actionTitle: String? = nil,
+        onAction: (@MainActor () -> Void)? = nil
+    ) {
         guard preferencesStore.preferences.confirmationStyle != .none else { return }
         uiServices.editorWindows.showHUDNotification(
             title: title,
             subtitle: subtitle,
             systemImage: systemImage,
-            actionTitle: nil,
-            onAction: nil
+            actionTitle: actionTitle,
+            onAction: onAction
+        )
+    }
+
+    private func notifyError(
+        title: String,
+        subtitle: String?,
+        systemImage: String = "exclamationmark.triangle",
+        actionTitle: String? = nil,
+        onAction: (@MainActor () -> Void)? = nil
+    ) {
+        uiServices.editorWindows.showHUDNotification(
+            title: title,
+            subtitle: subtitle,
+            systemImage: systemImage,
+            actionTitle: actionTitle,
+            onAction: onAction
         )
     }
 }

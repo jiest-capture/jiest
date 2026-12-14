@@ -1,4 +1,5 @@
 import AppKit
+import CoreSpotlight
 import Foundation
 
 @MainActor
@@ -22,6 +23,30 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func application(_ application: NSApplication, open urls: [URL]) {
         handleOpenURLs(urls)
+    }
+
+    func application(
+        _ application: NSApplication,
+        continue userActivity: NSUserActivity,
+        restorationHandler: @escaping ([any NSUserActivityRestoring]) -> Void
+    ) -> Bool {
+        guard userActivity.activityType == CSSearchableItemActionType,
+              let identifier = userActivity.userInfo?[CSSearchableItemActivityIdentifier] as? String,
+              let path = CoreSpotlightIndexer.filePath(fromSpotlightIdentifier: identifier)
+        else {
+            return false
+        }
+
+        if FileManager.default.fileExists(atPath: path) {
+            NSApp.activate(ignoringOtherApps: true)
+            handleOpenURLs([URL(fileURLWithPath: path)])
+            return true
+        }
+
+        Task {
+            await CoreSpotlightIndexer().removeEntries(filePaths: [path])
+        }
+        return false
     }
 
     func handleOpenURLs(_ urls: [URL]) {
@@ -56,6 +81,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
-        coordinator?.systemServices.hotkeys.unregisterAll()
+        coordinator?.prepareForTermination()
     }
 }

@@ -228,7 +228,7 @@ public final class GlobalHotkeyManager: GlobalHotkeyManaging {
         self.openURL = openURL ?? { url in NSWorkspace.shared.open(url) }
     }
 
-    /// Stable, deterministic Carbon hotkey ID (`1...12`) for each `HotkeyAction`.
+    /// Stable, deterministic Carbon hotkey ID (`1...15`) for each `HotkeyAction`.
     public static func hotKeyID(for action: HotkeyAction) -> UInt32 {
         switch action {
         case .captureFullscreen: return 1
@@ -243,6 +243,13 @@ public final class GlobalHotkeyManager: GlobalHotkeyManaging {
         case .loadFromClipboard: return 10
         case .showApp: return 11
         case .toggleCaptureStack: return 12
+        case .toggleRecording: return 13
+        case .disableAllClickThrough: return 14
+        case .openLibrary: return 15
+        case .togglePinnedVisibility: return 16
+        case .pinClipboard: return 17
+        case .toggleRecordingPause: return 18
+        case .stopRecording: return 19
         }
     }
 
@@ -261,6 +268,13 @@ public final class GlobalHotkeyManager: GlobalHotkeyManaging {
         case 10: return .loadFromClipboard
         case 11: return .showApp
         case 12: return .toggleCaptureStack
+        case 13: return .toggleRecording
+        case 14: return .disableAllClickThrough
+        case 15: return .openLibrary
+        case 16: return .togglePinnedVisibility
+        case 17: return .pinClipboard
+        case 18: return .toggleRecordingPause
+        case 19: return .stopRecording
         default: return nil
         }
     }

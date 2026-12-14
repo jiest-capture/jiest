@@ -30,32 +30,78 @@ internal enum WindowBackgroundCompositor {
         style: WindowBackgroundStyle,
         scaleFactor: CGFloat,
         wallpaperImage: CGImage? = nil,
-        extraPaddingPoints: CGFloat = 0
+        extraPaddingPoints: CGFloat = 0,
+        includeShadow: Bool = true
     ) -> CGImage? {
         let safeScale = max(1.0, scaleFactor)
+        let paddingPixels = Int((max(0, extraPaddingPoints) * safeScale).rounded())
+        let effectiveWindowImage: CGImage
+        if !includeShadow && style != .trimShadow {
+            effectiveWindowImage = trimDropShadow(from: windowImage) ?? windowImage
+        } else {
+            effectiveWindowImage = windowImage
+        }
 
         switch style {
         case .transparent:
-            return normalizeToSRGBRGBA(windowImage)
+            if paddingPixels > 0 {
+                return padTransparent(windowImage: effectiveWindowImage, paddingPixels: paddingPixels)
+            }
+            return normalizeToSRGBRGBA(effectiveWindowImage)
 
         case .solidColor(let hex):
             let bgColor = BSColor(hex: hex) ?? BSColor.defaultWindowSolidGray
             return compositeOverSolidColor(
-                windowImage: windowImage,
+                windowImage: effectiveWindowImage,
                 backgroundColor: bgColor,
-                paddingPixels: Int((max(0, extraPaddingPoints) * safeScale).rounded())
+                paddingPixels: paddingPixels
             )
 
         case .wallpaper:
             return compositeOverWallpaper(
-                windowImage: windowImage,
+                windowImage: effectiveWindowImage,
                 wallpaperImage: wallpaperImage,
-                paddingPixels: Int((max(0, extraPaddingPoints) * safeScale).rounded())
+                paddingPixels: paddingPixels
             )
 
         case .trimShadow:
-            return trimDropShadow(from: windowImage)
+            guard let trimmed = trimDropShadow(from: windowImage) else {
+                return nil
+            }
+            if paddingPixels > 0 {
+                return padTransparent(windowImage: trimmed, paddingPixels: paddingPixels)
+            }
+            return trimmed
         }
+    }
+
+    private static func padTransparent(
+        windowImage: CGImage,
+        paddingPixels: Int
+    ) -> CGImage? {
+        let pad = max(0, paddingPixels)
+        let outW = windowImage.width + pad * 2
+        let outH = windowImage.height + pad * 2
+        guard outW > 0, outH > 0,
+              let colorSpace = CGColorSpace(name: CGColorSpace.sRGB),
+              let ctx = CGContext(
+                data: nil,
+                width: outW,
+                height: outH,
+                bitsPerComponent: 8,
+                bytesPerRow: outW * 4,
+                space: colorSpace,
+                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue
+              ) else {
+            return normalizeToSRGBRGBA(windowImage)
+        }
+        ctx.clear(CGRect(x: 0, y: 0, width: outW, height: outH))
+        ctx.interpolationQuality = .high
+        ctx.draw(
+            windowImage,
+            in: CGRect(x: pad, y: pad, width: windowImage.width, height: windowImage.height)
+        )
+        return ctx.makeImage()
     }
 
     /// Normalizes a `CGImage` into an sRGB premultiplied RGBA8 bitmap preserving full alpha transparency.
@@ -241,5 +287,166 @@ internal enum WindowBackgroundCompositor {
             return normalizeToSRGBRGBA(windowImage)
         }
         return normalizeToSRGBRGBA(cropped)
+    }
+
+    static func sanitizeOversizedTransparentCanvas(
+        _ windowImage: CGImage,
+        owningDisplayPixelSize: CGSize?,
+        isFullscreen: Bool
+    ) -> CGImage {
+        let w = windowImage.width
+        let h = windowImage.height
+        guard w > 2, h > 2 else {
+            return windowImage
+        }
+
+        guard let buffer = CapturePixelBuffer(cgImage: windowImage),
+              buffer.width == w,
+              buffer.height == h else {
+            return windowImage
+        }
+
+        let bytesPerRow = buffer.bytesPerRow
+        let requiredBytes = (h - 1) * bytesPerRow + w * 4
+        guard buffer.bytes.count >= requiredBytes else {
+            return windowImage
+        }
+
+        let bounds: (maxX: Int, maxY: Int, touchesTopLeft: Bool)? = buffer.bytes.withUnsafeBufferPointer { ptr in
+            var rightEdgeTransparent = true
+            let rightEdgeOffset = (w - 1) * 4 + 3
+            for y in 0..<h {
+                if ptr[y * bytesPerRow + rightEdgeOffset] != 0 {
+                    rightEdgeTransparent = false
+                    break
+                }
+            }
+
+            var bottomEdgeTransparent = true
+            let bottomRowOffset = (h - 1) * bytesPerRow
+            for x in 0..<w {
+                if ptr[bottomRowOffset + x * 4 + 3] != 0 {
+                    bottomEdgeTransparent = false
+                    break
+                }
+            }
+
+            if !rightEdgeTransparent && !bottomEdgeTransparent {
+                return nil
+            }
+
+            var maxY = h - 1
+            if bottomEdgeTransparent {
+                maxY = -1
+                outerY: for y in stride(from: h - 2, through: 0, by: -1) {
+                    let rowOffset = y * bytesPerRow
+                    for x in 0..<w {
+                        if ptr[rowOffset + x * 4 + 3] != 0 {
+                            maxY = y
+                            break outerY
+                        }
+                    }
+                }
+            }
+
+            guard maxY >= 0 else {
+                return nil
+            }
+
+            var maxX = w - 1
+            if rightEdgeTransparent {
+                maxX = -1
+                outerX: for x in stride(from: w - 2, through: 0, by: -1) {
+                    let colAlphaOffset = x * 4 + 3
+                    for y in 0...maxY {
+                        if ptr[y * bytesPerRow + colAlphaOffset] != 0 {
+                            maxX = x
+                            break outerX
+                        }
+                    }
+                }
+            }
+
+            guard maxX >= 0 else {
+                return nil
+            }
+
+            let leftLimit = min(2, maxX)
+            var touchesLeft = false
+            outerLeft: for y in 0...maxY {
+                let rowOffset = y * bytesPerRow
+                for x in 0...leftLimit {
+                    if ptr[rowOffset + x * 4 + 3] != 0 {
+                        touchesLeft = true
+                        break outerLeft
+                    }
+                }
+            }
+
+            guard touchesLeft else {
+                return (maxX, maxY, false)
+            }
+
+            let topLimit = min(2, maxY)
+            var touchesTop = false
+            outerTop: for y in 0...topLimit {
+                let rowOffset = y * bytesPerRow
+                for x in 0...maxX {
+                    if ptr[rowOffset + x * 4 + 3] != 0 {
+                        touchesTop = true
+                        break outerTop
+                    }
+                }
+            }
+
+            return (maxX, maxY, touchesTop)
+        }
+
+        guard let bounds else {
+            return windowImage
+        }
+
+        let croppedW = bounds.maxX + 1
+        let croppedH = bounds.maxY + 1
+        let trailingW = w - croppedW
+        let trailingH = h - croppedH
+
+        guard (trailingW > 0 || trailingH > 0), bounds.touchesTopLeft else {
+            return windowImage
+        }
+
+        let shouldCrop: Bool
+        if isFullscreen {
+            shouldCrop = trailingW >= 2 || trailingH >= 2
+        } else {
+            let significantTrailing = trailingW >= max(64, w / 8) || trailingH >= max(64, h / 8)
+            if significantTrailing,
+               let displaySize = owningDisplayPixelSize,
+               displaySize.width > 0,
+               displaySize.height > 0 {
+                let tolerance: CGFloat = 4.0
+                let croppedWidth = CGFloat(croppedW)
+                let croppedHeight = CGFloat(croppedH)
+                let matchesDisplayPixels =
+                    abs(croppedWidth - displaySize.width) <= tolerance &&
+                    abs(croppedHeight - displaySize.height) <= tolerance
+                let matchesHalfDisplayPixels =
+                    abs(croppedWidth - displaySize.width * 0.5) <= tolerance &&
+                    abs(croppedHeight - displaySize.height * 0.5) <= tolerance
+                let exceedsDisplayBounds =
+                    CGFloat(w) > displaySize.width + tolerance ||
+                    CGFloat(h) > displaySize.height + tolerance
+                shouldCrop = matchesDisplayPixels || matchesHalfDisplayPixels || exceedsDisplayBounds
+            } else {
+                shouldCrop = false
+            }
+        }
+
+        guard shouldCrop else {
+            return windowImage
+        }
+
+        let cropRect = CGRect(x: 0, y: 0, width: croppedW, height: croppedH)
+        return windowImage.cropping(to: cropRect) ?? windowImage
     }
 }

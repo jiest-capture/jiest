@@ -124,10 +124,8 @@ internal enum WindowCandidateFilter {
                     combined.append(enrich(scWin: scWin, fallbackCGWin: cgWin))
                 }
 
-                for scWin in scWindows where !seen.contains(scWin.windowID) && !rejectedCGWindowIDs.contains(scWin.windowID) {
-                    seen.insert(scWin.windowID)
-                    combined.append(scWin)
-                }
+                // Do not append unmatched `scWindows`: `CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements])`
+                // already defines the visible non-desktop set, so omitted SCWindows are off-screen, cross-Space, or desktop containers.
                 merged = combined
             }
         } else {
@@ -207,9 +205,17 @@ internal enum WindowCandidateFilter {
             if isSystemUIAgent(bundleID: bundleID, ownerLower: ownerLower) {
                 return false
             }
-            // Finder normal windows live at layer == 0; any full-display layer > 0 Finder surface is a desktop/shield overlay.
-            if bundleID == "com.apple.finder" && window.layer > 0 {
-                return false
+            // Finder normal windows live at layer == 0; exclude any full-display layer > 0 desktop/shield overlay
+            // as well as untitled layer == 0 desktop containers spanning the raw display frame including the menu bar.
+            if bundleID == "com.apple.finder" {
+                if window.layer > 0 {
+                    return false
+                }
+                if window.layer == 0,
+                   window.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                   coversEntireRawDisplayFrameIncludingMenuBar(window.frame, displays: displays) {
+                    return false
+                }
             }
             // Non-regular background/menu-bar processes (.accessory / .prohibited) never own legitimate full-display
             // windows floating above normal app windows (layer > 0), nor untitled full-bleed desktop frames covering the menu bar.
@@ -258,13 +264,22 @@ internal enum WindowCandidateFilter {
             ? scWin.bundleIdentifier
             : fallbackCGWin.bundleIdentifier
         let resolvedPID = scWin.ownerPID != 0 ? scWin.ownerPID : fallbackCGWin.ownerPID
+        let fallbackHasValidSize =
+            fallbackCGWin.frame.width >= minimumSelectableDimension &&
+            fallbackCGWin.frame.height >= minimumSelectableDimension
+        let scFrameInflated =
+            scWin.frame.width > fallbackCGWin.frame.width * 1.25 + 8.0 ||
+            scWin.frame.height > fallbackCGWin.frame.height * 1.25 + 8.0
+        let resolvedFrame = (fallbackHasValidSize && scFrameInflated)
+            ? fallbackCGWin.frame
+            : scWin.frame
         return WindowInfo(
             windowID: scWin.windowID,
             title: resolvedTitle,
             ownerName: resolvedOwner,
             ownerPID: resolvedPID,
             bundleIdentifier: resolvedBundleID,
-            frame: scWin.frame,
+            frame: resolvedFrame,
             layer: scWin.layer,
             isOnScreen: scWin.isOnScreen && fallbackCGWin.isOnScreen
         )

@@ -89,7 +89,7 @@ private final class MockLaunchAtLoginBackend: LaunchAtLoginBackend {
 @MainActor
 final class GlobalHotkeyAndLaunchAtLoginTests: XCTestCase {
     func testAllElevenHotkeyActionsMapDeterministicallyAndConvertCarbonModifiers() {
-        XCTAssertEqual(HotkeyAction.allCases.count, 12)
+        XCTAssertEqual(HotkeyAction.allCases.count, 19)
 
         var seenIDs: Set<UInt32> = []
         for action in HotkeyAction.allCases {
@@ -124,11 +124,14 @@ final class GlobalHotkeyAndLaunchAtLoginTests: XCTestCase {
             return true
         }
 
-        // Assign distinct shortcuts to all 12 HotkeyActions
+        // Assign distinct shortcuts to all HotkeyActions
         let keyCodes: [Int] = [
             kVK_ANSI_1, kVK_ANSI_2, kVK_ANSI_3, kVK_ANSI_4, kVK_ANSI_5,
-            kVK_ANSI_6, kVK_ANSI_7, kVK_ANSI_8, kVK_ANSI_9, kVK_ANSI_0, kVK_ANSI_S, kVK_ANSI_T
+            kVK_ANSI_6, kVK_ANSI_7, kVK_ANSI_8, kVK_ANSI_9, kVK_ANSI_0,
+            kVK_ANSI_S, kVK_ANSI_T, kVK_ANSI_R, kVK_ANSI_D, kVK_ANSI_L,
+            kVK_ANSI_P, kVK_ANSI_V, kVK_ANSI_B, kVK_ANSI_E, kVK_ANSI_F
         ]
+        let totalActions = HotkeyAction.allCases.count
         var mapping: [HotkeyAction: KeyCombo] = [:]
         for (index, action) in HotkeyAction.allCases.enumerated() {
             mapping[action] = KeyCombo(keyCode: UInt32(keyCodes[index]), modifiers: [.command, .shift])
@@ -140,8 +143,8 @@ final class GlobalHotkeyAndLaunchAtLoginTests: XCTestCase {
         }
 
         XCTAssertEqual(backend.installCount, 1)
-        XCTAssertEqual(backend.registerCallCount, 12)
-        XCTAssertEqual(backend.activeEntries.count, 12)
+        XCTAssertEqual(backend.registerCallCount, totalActions)
+        XCTAssertEqual(backend.activeEntries.count, totalActions)
         for action in HotkeyAction.allCases {
             XCTAssertTrue(manager.isRegistered(action), "Expected \(action) to be registered")
         }
@@ -156,7 +159,7 @@ final class GlobalHotkeyAndLaunchAtLoginTests: XCTestCase {
         manager.registerHotkeys(mapping) { action in
             firedActions.append(action)
         }
-        XCTAssertEqual(backend.registerCallCount, 12)
+        XCTAssertEqual(backend.registerCallCount, totalActions)
         XCTAssertEqual(backend.unregisterCallCount, 0)
 
         // Updating a shortcut unregisters previous hotkeys and registers the updated mapping
@@ -167,7 +170,7 @@ final class GlobalHotkeyAndLaunchAtLoginTests: XCTestCase {
         manager.registerHotkeys(updatedMapping) { action in
             firedActions.append(action)
         }
-        XCTAssertEqual(backend.unregisterCallCount, 12)
+        XCTAssertEqual(backend.unregisterCallCount, totalActions)
         XCTAssertEqual(backend.activeEntries.count, 2)
         XCTAssertTrue(manager.isRegistered(.captureArea))
         XCTAssertTrue(manager.isRegistered(.instantOCR))

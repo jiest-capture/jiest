@@ -223,6 +223,24 @@ enum CanvasGeometry {
                 isSemiTransparent: isSemiTransparent,
                 cornerRadius: cornerRadius
             )
+        case .callout(let rect, let tailTip, let content):
+            copy.kind = .callout(
+                rect: rotateRect(rect, in: canvasSize, clockwise: clockwise),
+                tailTip: rotatePoint(tailTip, in: canvasSize, clockwise: clockwise),
+                content: content
+            )
+        case .keycap(let position, let keys):
+            copy.kind = .keycap(
+                position: rotatePoint(position, in: canvasSize, clockwise: clockwise),
+                keys: keys
+            )
+        case .watermark:
+            break
+        case .polyline(let points, let hasArrowhead):
+            copy.kind = .polyline(
+                points: points.map { rotatePoint($0, in: canvasSize, clockwise: clockwise) },
+                hasArrowhead: hasArrowhead
+            )
         }
         return copy
     }
@@ -301,6 +319,24 @@ enum CanvasGeometry {
                 isSemiTransparent: isSemi,
                 cornerRadius: radius
             )
+        case .callout(let rect, let tailTip, let content):
+            copy.kind = .callout(
+                rect: rect.offsetBy(dx: dx, dy: dy),
+                tailTip: CGPoint(x: tailTip.x + dx, y: tailTip.y + dy),
+                content: content
+            )
+        case .keycap(let position, let keys):
+            copy.kind = .keycap(
+                position: CGPoint(x: position.x + dx, y: position.y + dy),
+                keys: keys
+            )
+        case .watermark:
+            break
+        case .polyline(let points, let hasArrowhead):
+            copy.kind = .polyline(
+                points: points.map { CGPoint(x: $0.x + dx, y: $0.y + dy) },
+                hasArrowhead: hasArrowhead
+            )
         }
         return copy
     }
@@ -351,6 +387,14 @@ enum CanvasGeometry {
             copy.kind = .ruler(start: scalePoint(s), end: scalePoint(e), unit: u)
         case .imageOverlay(let r, let data, let semi, let radius):
             copy.kind = .imageOverlay(rect: scaleRect(r), pngData: data, isSemiTransparent: semi, cornerRadius: radius * uniform)
+        case .callout(let r, let tailTip, let content):
+            copy.kind = .callout(rect: scaleRect(r), tailTip: scalePoint(tailTip), content: content)
+        case .keycap(let pos, let keys):
+            copy.kind = .keycap(position: scalePoint(pos), keys: keys)
+        case .watermark(let text, let tiled, let angle, let opacity, let fontSize):
+            copy.kind = .watermark(text: text, tiled: tiled, angleDegrees: angle, opacity: opacity, fontSize: max(8, fontSize * uniform))
+        case .polyline(let pts, let hasArrowhead):
+            copy.kind = .polyline(points: pts.map(scalePoint), hasArrowhead: hasArrowhead)
         }
         return copy
     }
@@ -392,7 +436,12 @@ enum CanvasGeometry {
                 calloutCenter: newCenter,
                 calloutRadius: newRadius
             )
-        case .line, .arrow, .ruler, .counter:
+        case .callout(_, let tailTip, let content):
+            copy.kind = .callout(rect: clamped, tailTip: tailTip, content: content)
+        case .polyline(let pts, let hasArrowhead):
+            let old = rectFromPoints(pts)
+            copy.kind = .polyline(points: remapPoints(pts, from: old, to: clamped), hasArrowhead: hasArrowhead)
+        case .line, .arrow, .ruler, .counter, .keycap, .watermark:
             break
         }
         return copy
@@ -475,8 +524,7 @@ enum CanvasGeometry {
         if let preferred = preferredColorSpace, preferred.model == .rgb {
             resolvedColorSpace = preferred
         } else {
-            resolvedColorSpace = CGColorSpace(name: CGColorSpace.displayP3)
-                ?? CGColorSpace(name: CGColorSpace.sRGB)
+            resolvedColorSpace = CGColorSpace(name: CGColorSpace.sRGB)
                 ?? CGColorSpaceCreateDeviceRGB()
         }
         return CGContext(
@@ -623,7 +671,9 @@ enum CanvasGeometry {
         content: String,
         style: AnnotationStyle,
         scaleFactor: CGFloat,
-        foregroundColor: CGColor
+        foregroundColor: CGColor,
+        strokeColor: CGColor? = nil,
+        strokeWidthPercent: CGFloat? = nil
     ) -> (framesetter: CTFramesetter, bgRect: CGRect, textRect: CGRect) {
         let scale = max(1.0, scaleFactor)
         let displayText = content.isEmpty ? " " : content
@@ -657,11 +707,15 @@ enum CanvasGeometry {
             }
         }
 
-        let attrs: [CFString: Any] = [
+        var attrs: [CFString: Any] = [
             kCTFontAttributeName: font,
             kCTForegroundColorAttributeName: foregroundColor,
             kCTParagraphStyleAttributeName: paragraphStyle
         ]
+        if let strokeColor, let strokeWidthPercent, strokeWidthPercent > 0 {
+            attrs[kCTStrokeColorAttributeName] = strokeColor
+            attrs[kCTStrokeWidthAttributeName] = NSNumber(value: Double(strokeWidthPercent))
+        }
         let attrString = CFAttributedStringCreate(nil, displayText as CFString, attrs as CFDictionary)!
         let framesetter = CTFramesetterCreateWithAttributedString(attrString)
 
@@ -762,6 +816,19 @@ enum CanvasGeometry {
             return sRect.union(cRect).insetBy(dx: -stroke * 1.5, dy: -stroke * 1.5)
         case .ruler(let s, let e, _):
             return rectFromPoints([s, e]).insetBy(dx: -36 * scale, dy: -22 * scale)
+        case .callout(let rect, let tailTip, _):
+            return rect.standardized.union(CGRect(origin: tailTip, size: .zero)).insetBy(dx: -stroke, dy: -stroke)
+        case .keycap(let pos, let keys):
+            let fontSize = max(annotation.style.resolvedFontSize, 13) * scale
+            let charCount = keys.reduce(0) { $0 + max($1.count, 1) } + max(0, keys.count - 1) * 2
+            let w = max(44 * scale, CGFloat(charCount) * fontSize * 0.75 + CGFloat(max(keys.count, 1)) * 16 * scale)
+            let h = fontSize * 1.9 + 8 * scale
+            return CGRect(x: pos.x, y: pos.y, width: w, height: h)
+        case .watermark:
+            return .zero
+        case .polyline(let pts, let hasArrowhead):
+            let margin = hasArrowhead ? max(stroke * 3.0, 18.0 * scale) : stroke * 1.5
+            return rectFromPoints(pts).insetBy(dx: -margin, dy: -margin)
         }
     }
 
@@ -771,11 +838,15 @@ enum CanvasGeometry {
         _ annotation: Annotation,
         at point: CGPoint,
         scaleFactor: CGFloat,
-        tolerance: CGFloat = 10.0
+        zoomLevel: CGFloat = 1.0,
+        tolerance: CGFloat = 8.0
     ) -> Bool {
         let scale = max(1.0, scaleFactor)
+        let effectiveZoom = max(zoomLevel, 0.1)
+        let pointsPerPixel = effectiveZoom / scale
+        let screenTolDocPx = tolerance / pointsPerPixel
         let stroke = annotation.style.resolvedStrokeWidth * scale
-        let tol = max(tolerance * scale, stroke * 0.75 + 6.0 * scale)
+        let tol = max(screenTolDocPx, stroke * 0.5 + screenTolDocPx * 0.35)
 
         switch annotation.kind {
         case .line(let s, let e):
@@ -805,9 +876,12 @@ enum CanvasGeometry {
                 return normDist <= 1.0 + tol / max(1, min(rx, ry))
             }
             let radialTol = tol / max(1, min(rx, ry))
-            return abs(normDist - 1.0) <= max(radialTol, 0.15)
+            return abs(normDist - 1.0) <= max(radialTol, 0.02)
         case .text:
-            return visualBoundingBox(for: annotation, scaleFactor: scaleFactor).contains(point)
+            let pad = max(screenTolDocPx * 0.65, 4.0 / pointsPerPixel)
+            return visualBoundingBox(for: annotation, scaleFactor: scaleFactor)
+                .insetBy(dx: -pad, dy: -pad)
+                .contains(point)
         case .freehand(let pts), .highlighter(let pts):
             guard !pts.isEmpty else { return false }
             let extra = (annotation.kind.isHighlighter) ? stroke * 1.5 : 0
@@ -834,6 +908,24 @@ enum CanvasGeometry {
             let mid = CGPoint(x: (s.x + e.x) * 0.5, y: (s.y + e.y) * 0.5)
             let nearPill = CGRect(x: mid.x - 36 * scale, y: mid.y - 14 * scale, width: 72 * scale, height: 28 * scale).contains(point)
             return nearLine || nearPill
+        case .callout(let rect, let tailTip, _):
+            let box = rect.standardized.insetBy(dx: -tol * 0.5, dy: -tol * 0.5)
+            let nearTail = hypot(point.x - tailTip.x, point.y - tailTip.y) <= tol * 1.5
+            return box.contains(point) || nearTail
+        case .keycap:
+            return visualBoundingBox(for: annotation, scaleFactor: scale).insetBy(dx: -tol * 0.5, dy: -tol * 0.5).contains(point)
+        case .watermark:
+            return false
+        case .polyline(let pts, _):
+            guard pts.count >= 2 else {
+                return pts.first.map { hypot(point.x - $0.x, point.y - $0.y) <= tol } ?? false
+            }
+            for idx in 0..<(pts.count - 1) {
+                if distanceFromPoint(point, toSegment: pts[idx], pts[idx + 1]) <= tol * 1.2 {
+                    return true
+                }
+            }
+            return false
         }
     }
 }

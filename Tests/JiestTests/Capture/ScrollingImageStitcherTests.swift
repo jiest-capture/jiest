@@ -352,18 +352,21 @@ final class ScrollingImageStitcherTests: XCTestCase {
             manualPollIntervalSeconds: 0.01
         )
 
-        // Auto mode without Accessibility must throw .accessibilityPermissionDenied
-        do {
-            _ = try await service.startScrollingCapture(
-                direction: .down,
-                in: CGRect(x: 10, y: 10, width: 100, height: 80),
-                options: CaptureOptions(manualScrollingMode: false),
-                onStateChange: { _ in }
-            )
-            XCTFail("Expected accessibilityPermissionDenied in Auto mode")
-        } catch let error as JiestError {
-            XCTAssertEqual(error, .accessibilityPermissionDenied)
+        // Auto mode without Accessibility gracefully falls back to manual mode (0 synthetic scroll events).
+        let fallbackResult = try await service.startScrollingCapture(
+            direction: .down,
+            in: CGRect(x: 10, y: 10, width: 100, height: 80),
+            options: CaptureOptions(scrollingMaxHeight: 500, manualScrollingMode: false)
+        ) { state in
+            if case .capturing(_, let height, _, let isManual) = state, isManual, height >= 260 {
+                Task { @MainActor in
+                    service.finishScrollingCapture()
+                }
+            }
         }
+        XCTAssertTrue(backend.recordedScrollEvents.isEmpty, "Auto fallback to manual must not synthesize CGEvent scrolls")
+        XCTAssertEqual(fallbackResult.image.height, 260)
+        backend.scriptedRectCaptures = [(f0, 2.0, 1), (f1, 2.0, 1), (f2, 2.0, 1)]
 
         // Manual mode works without Accessibility, sends zero synthetic scroll events,
         // and completes cleanly when `finishScrollingCapture()` is triggered.

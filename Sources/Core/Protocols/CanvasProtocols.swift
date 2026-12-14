@@ -60,6 +60,8 @@ public protocol CanvasSessionControlling: AnyObject {
     var zoomLevel: CGFloat { get set }
     var measurementUnit: MeasurementUnit { get set }
     var snapToObjects: Bool { get set }
+    var returnToSelectAfterDrawing: Bool { get set }
+    var isToolLocked: Bool { get set }
     var canUndo: Bool { get }
     var canRedo: Bool { get }
     var stateDidChange: AnyPublisher<Void, Never> { get }
@@ -122,6 +124,15 @@ public protocol CanvasSessionControlling: AnyObject {
     func copySelectedAnnotations() -> Bool
     @discardableResult
     func pasteFromClipboardOrInternal() -> Bool
+    @discardableResult
+    func copySelectedAnnotationStyle() -> Bool
+    @discardableResult
+    func pasteStyleToSelectedAnnotations() -> Bool
+
+    // MARK: - Layer Panel Controls
+    func toggleAnnotationHidden(id: UUID)
+    func toggleAnnotationLocked(id: UUID)
+    func moveAnnotation(fromIndex: Int, toIndex: Int)
 
     // MARK: - Rendering & Persistence
     func renderFinalImage(includeBackdrop: Bool, downscaleTo1x: Bool) throws -> CGImage
@@ -146,6 +157,28 @@ public extension CanvasSessionControlling {
 
     @discardableResult
     func reverseSelectedArrowDirection() -> Bool { false }
+
+    var returnToSelectAfterDrawing: Bool {
+        get { false }
+        set {}
+    }
+
+    var isToolLocked: Bool {
+        get { false }
+        set {}
+    }
+
+    @discardableResult
+    func copySelectedAnnotationStyle() -> Bool { false }
+
+    @discardableResult
+    func pasteStyleToSelectedAnnotations() -> Bool { false }
+
+    func toggleAnnotationHidden(id: UUID) { _ = id }
+
+    func toggleAnnotationLocked(id: UUID) { _ = id }
+
+    func moveAnnotation(fromIndex: Int, toIndex: Int) { _ = (fromIndex, toIndex) }
 }
 
 /// Factory creating canvas sessions and interactive editor views, implemented by `canvas-eng` in `Sources/Canvas/`.
