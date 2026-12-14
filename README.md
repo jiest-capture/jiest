@@ -129,7 +129,11 @@ open .build/DerivedData/Build/Products/Debug/Jiest.app
 
 ## 相关文档
 
-- [`docs/ARCHITECTURE.md`](https://www.google.com/search?q=docs/ARCHITECTURE.md) — 模块分层架构、协议契约与 Swift 6 并发隔离约定
-- [`docs/SPEC.md`](https://www.google.com/search?q=docs/SPEC.md) — 功能规格明细与测试验收矩阵
-- [`docs/I18N_KEYS.md`](https://www.google.com/search?q=docs/I18N_KEYS.md) — `L10n` 动态多语言切换架构与词条键值索引
-- [`docs/UPGRADE_PLAN.md`](https://www.google.com/search?q=docs/UPGRADE_PLAN.md) — 架构演进与功能升级计划
+- [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) — 模块分层架构、协议契约与 Swift 6 并发隔离约定
+- [`docs/SPEC.md`](docs/SPEC.md) — 功能规格明细与测试验收矩阵
+- [`docs/I18N_KEYS.md`](docs/I18N_KEYS.md) — `L10n` 动态多语言切换架构与词条键值索引
+- [`docs/UPGRADE_PLAN.md`](docs/UPGRADE_PLAN.md) — 架构演进与功能升级计划
+
+## 开源协议
+
+本项目基于 [MIT License](LICENSE) 开源。
