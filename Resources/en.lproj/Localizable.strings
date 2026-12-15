@@ -224,6 +224,7 @@
 "error.capture_crop_failed" = "Could not crop display snapshot to target rectangle.";
 "error.capture_multidisplay_composite_failed" = "Could not composite multi-display capture region.";
 "error.capture_window_background_composite_failed" = "Failed to composite window background.";
+"error.capture_multi_window_composite_failed" = "Failed to composite multiple windows.";
 
 // MARK: - HUD Notifications
 "hud.capture_failed" = "Capture Failed";
@@ -315,6 +316,7 @@
 "menubar.go_to_next_pic" = "Go to Next Pic";
 "menubar.recent_library" = "Recent Library…";
 "menubar.uploads" = "Uploads…";
+"menubar.permissions" = "Permissions…";
 "menubar.preferences" = "Preferences…";
 "menubar.quit" = "Quit Jiest";
 
@@ -752,6 +754,9 @@
 "permissions.action.request" = "Request Access";
 "permissions.action.open_settings" = "Open System Settings";
 "permissions.action.refresh" = "Refresh Status";
+"permissions.status.all_ready" = "All Ready";
+"permissions.screen_recording.relaunch_hint" = "After enabling Screen Recording in System Settings, relaunch Jiest for it to take effect.";
+"permissions.accessibility.manual_enabled" = "Manual Scrolling Mode is enabled.";
 
 // MARK: - Cloud Uploads Window
 "uploads.window_title" = "Cloud Uploads";
@@ -770,7 +775,11 @@
 "capture_hud.area.window_hint" = "Click: Capture Window  ·  Space: Area Mode  ·  Esc: Cancel";
 "capture_hud.area.advanced_hint" = "Drag: Select  ·  L: Loupe  ·  Z: 10× Zoom  ·  ⌘: Slow  ·  Shift: Square  ·  Space: Window  ·  P: %@  ·  Esc: Cancel";
 "capture_hud.area.legacy_hint" = "Drag: Select (Live)  ·  Shift: Square  ·  Space: Window  ·  P: %@  ·  Esc: Cancel";
-"capture_hud.window_picker.hint" = "Click any window to capture  ·  Esc: Cancel";
+"capture_hud.window_picker.hint" = "Click window to capture  ·  ⌃/⌘+Click: Multi-select  ·  Tab: Cycle  ·  Esc: Cancel";
+"capture_hud.window_picker.multi_hint" = "Multi-select (%d)  ·  Click: Add/Remove  ·  Return: Capture  ·  ⌫: Undo Last  ·  Esc: Cancel";
+"capture_hud.window_picker.confirm_button" = "Capture (%d) ↵";
+"capture_hud.window_picker.deselect_tag" = "Click to deselect";
+"capture_hud.window_picker.multi_title" = "%d Windows";
 "capture_hud.color_picker.hint" = "Click: Pick & Copy  ·  F: Format (%@)  ·  Esc: Cancel";
 "capture_hud.ruler.hint" = "Click: Commit  ·  P: %@  ·  1: Vertical  ·  2: Horizontal  ·  Space: Both  ·  Esc: Exit";
 "capture_hud.delayed.capturing_in" = "Capturing in %ds";

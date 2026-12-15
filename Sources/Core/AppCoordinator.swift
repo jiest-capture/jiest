@@ -20,6 +20,8 @@ public final class AppCoordinator: ObservableObject, AppCoordinating {
     @Published public private(set) var isScreenRecording: Bool = false
 
     private var cancellables: Set<AnyCancellable> = []
+    public static let permissionOnboardingPromptedKey = "com.jiest.onboarding.permissionPrompted.v1"
+
     private var isStarted = false
     private var isUnitTestHost = false
     private let filenameEngine = FilenameTemplateEngine()
@@ -75,6 +77,7 @@ public final class AppCoordinator: ObservableObject, AppCoordinating {
             _ = await self.systemServices.cloudUploadRouter.loadRepoCredential()
             await self.uiServices.pinnedWindows.restorePersistedPinnedWindows()
             self.uiServices.menuBar.refreshMenu()
+            await self.checkPermissionsOnFirstLaunchIfNeeded()
         }
 
         BSLog.app.info("AppCoordinator started.")
@@ -965,6 +968,30 @@ public final class AppCoordinator: ObservableObject, AppCoordinating {
 
     public func showPreferences(tab: PreferencesTab? = nil) {
         uiServices.editorWindows.openPreferences(initialTab: tab)
+    }
+
+    public func checkPermissionsOnFirstLaunchIfNeeded() async {
+        let defaults = preferencesStore.backingUserDefaults
+        guard !defaults.bool(forKey: Self.permissionOnboardingPromptedKey) else { return }
+        defaults.set(true, forKey: Self.permissionOnboardingPromptedKey)
+        let status = await captureServices.screenCapture.checkPermissions()
+        guard !status.screenRecordingGranted || !status.accessibilityGranted else { return }
+        uiServices.editorWindows.showPermissionSheet(
+            missingScreenRecording: !status.screenRecordingGranted,
+            missingAccessibility: !status.accessibilityGranted
+        )
+    }
+
+    public func showPermissionCheckSheet() {
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            self.preferencesStore.backingUserDefaults.set(true, forKey: Self.permissionOnboardingPromptedKey)
+            let status = await self.captureServices.screenCapture.checkPermissions()
+            self.uiServices.editorWindows.showPermissionSheet(
+                missingScreenRecording: !status.screenRecordingGranted,
+                missingAccessibility: !status.accessibilityGranted
+            )
+        }
     }
 
     public func showLibraryPopover() {

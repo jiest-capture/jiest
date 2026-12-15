@@ -282,6 +282,10 @@ internal final class MockScreenCaptureBackend: ScreenCaptureBackend {
     var recordedDisplayCaptures: [(displayID: CGDirectDisplayID, includeCursor: Bool)] = []
     /// Recorded captured window IDs & styles.
     var recordedWindowCaptures: [(windowID: CGWindowID, style: WindowBackgroundStyle)] = []
+    /// Recorded raw multi-window captures.
+    var recordedRawWindowCaptures: [(windowID: CGWindowID, trimShadow: Bool)] = []
+    /// Recorded wallpaper region captures.
+    var recordedWallpaperRegionCaptures: [CGRect] = []
 
     func checkPermissions() -> PermissionStatus {
         permissions
@@ -413,6 +417,39 @@ internal final class MockScreenCaptureBackend: ScreenCaptureBackend {
             throw JiestError.captureFailed("Composite failed in mock.")
         }
         return (composited, info, scale, display?.displayID)
+    }
+
+    func captureRawWindow(
+        windowID: CGWindowID,
+        trimShadow: Bool,
+        includeCursor: Bool
+    ) async throws -> (image: CGImage, windowInfo: WindowInfo, scaleFactor: CGFloat, displayID: CGDirectDisplayID?) {
+        _ = includeCursor
+        guard permissions.screenRecordingGranted else {
+            throw JiestError.screenRecordingPermissionDenied
+        }
+        guard let info = windows.first(where: { $0.windowID == windowID }),
+              let rawImg = windowImages[windowID] else {
+            throw JiestError.noWindowAvailable
+        }
+        recordedRawWindowCaptures.append((windowID, trimShadow))
+        let display = CaptureCoordinateConverter.displayIntersectingMost(quartzRect: info.frame, displays: displays)
+        let scale = display?.backingScaleFactor ?? 2.0
+        let resultImg = trimShadow ? (WindowBackgroundCompositor.trimDropShadow(from: rawImg) ?? rawImg) : rawImg
+        return (resultImg, info, scale, display?.displayID)
+    }
+
+    func captureWallpaperRegion(
+        quartzRect: CGRect,
+        scaleFactor: CGFloat
+    ) async -> CGImage? {
+        _ = scaleFactor
+        guard permissions.screenRecordingGranted else { return nil }
+        recordedWallpaperRegionCaptures.append(quartzRect)
+        if let display = CaptureCoordinateConverter.displayIntersectingMost(quartzRect: quartzRect, displays: displays) {
+            return wallpaperImages[display.displayID]
+        }
+        return wallpaperImages.values.first
     }
 
     @discardableResult

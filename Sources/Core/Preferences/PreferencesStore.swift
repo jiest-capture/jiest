@@ -13,6 +13,7 @@ public final class PreferencesStore: ObservableObject {
         }
     }
 
+    public var backingUserDefaults: UserDefaults { userDefaults }
     private let userDefaults: UserDefaults
     private let storageKey: String
     private let encoder: JSONEncoder

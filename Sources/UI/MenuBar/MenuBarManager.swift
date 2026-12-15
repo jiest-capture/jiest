@@ -378,6 +378,13 @@ final class MenuBarManager: NSObject, MenuBarManaging, NSMenuDelegate {
 
         menu.addItem(.separator())
 
+        menu.addItem(makeItem(
+            title: L10n.tr("menubar.permissions"),
+            symbol: "lock.shield",
+            action: #selector(openPermissions),
+            hotkey: nil
+        ))
+
         let prefsItem = makeItem(
             title: L10n.tr("menubar.preferences"),
             symbol: "gearshape",
@@ -529,6 +536,7 @@ final class MenuBarManager: NSObject, MenuBarManaging, NSMenuDelegate {
     @objc private func goNext() { coordinator?.goToNextPic() }
     @objc private func showLibrary() { showLibraryPopover() }
     @objc private func showUploads() { coordinator?.showUploadsWindow() }
+    @objc private func openPermissions() { coordinator?.showPermissionCheckSheet() }
     @objc private func openPreferences() { coordinator?.showPreferences(tab: nil) }
     @objc private func quitApp() { NSApp.terminate(nil) }
 }

@@ -224,6 +224,7 @@
 "error.capture_crop_failed" = "無法將螢幕快照裁切至目標區域。";
 "error.capture_multidisplay_composite_failed" = "無法合成跨顯示器截圖區域。";
 "error.capture_window_background_composite_failed" = "合成視窗背景失敗。";
+"error.capture_multi_window_composite_failed" = "拼接多視窗截圖失敗。";
 
 // MARK: - HUD Notifications
 "hud.capture_failed" = "截圖失敗";
@@ -315,6 +316,7 @@
 "menubar.go_to_next_pic" = "下一張截圖";
 "menubar.recent_library" = "最近截圖庫…";
 "menubar.uploads" = "雲端上傳紀錄…";
+"menubar.permissions" = "權限檢查…";
 "menubar.preferences" = "偏好設定…";
 "menubar.quit" = "結束 Jiest";
 
@@ -752,6 +754,9 @@
 "permissions.action.request" = "請求權限";
 "permissions.action.open_settings" = "開啟系統設定";
 "permissions.action.refresh" = "重新整理狀態";
+"permissions.status.all_ready" = "全部就緒";
+"permissions.screen_recording.relaunch_hint" = "在系統設定中開啟螢幕錄製權限後，請重新啟動 Jiest 使其生效。";
+"permissions.accessibility.manual_enabled" = "已啟用手動捲動模式。";
 
 // MARK: - Cloud Uploads Window
 "uploads.window_title" = "雲端上傳紀錄";
@@ -770,7 +775,11 @@
 "capture_hud.area.window_hint" = "點擊：擷取視窗  ·  空白鍵：區域模式  ·  Esc：取消";
 "capture_hud.area.advanced_hint" = "拖曳：框選  ·  L：放大鏡  ·  Z：10× 縮放  ·  ⌘：慢速  ·  Shift：正方形  ·  空白鍵：視窗  ·  P：%@  ·  Esc：取消";
 "capture_hud.area.legacy_hint" = "拖曳：框選（即時）  ·  Shift：正方形  ·  空白鍵：視窗  ·  P：%@  ·  Esc：取消";
-"capture_hud.window_picker.hint" = "點擊任意視窗進行截圖  ·  Esc：取消";
+"capture_hud.window_picker.hint" = "點擊視窗截圖  ·  ⌃/⌘+點擊：多選  ·  Tab：切換  ·  Esc：取消";
+"capture_hud.window_picker.multi_hint" = "多選模式 (%d)  ·  點擊增減視窗  ·  Return：截圖  ·  ⌫：移除上一個  ·  Esc：取消";
+"capture_hud.window_picker.confirm_button" = "完成截圖 (%d) ↵";
+"capture_hud.window_picker.deselect_tag" = "點擊取消選擇";
+"capture_hud.window_picker.multi_title" = "%d 個視窗";
 "capture_hud.color_picker.hint" = "點擊：取色並複製  ·  F：切換格式 (%@)  ·  Esc：取消";
 "capture_hud.ruler.hint" = "點擊：確認  ·  P：%@  ·  1：垂直  ·  2：水平  ·  空白鍵：雙向  ·  Esc：結束";
 "capture_hud.delayed.capturing_in" = "%d 秒後截圖";

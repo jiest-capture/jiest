@@ -629,7 +629,8 @@ internal final class ScreenCaptureService: ScreenCaptureServicing {
             displays: displays,
             windows: windows,
             primaryDisplayHeight: backend.primaryDisplayHeight(),
-            initialMouseQuartz: backend.currentMouseLocationQuartz()
+            initialMouseQuartz: backend.currentMouseLocationQuartz(),
+            allowMultiSelect: false
         )
         activeWindowPickerOverlay = picker
         let picked = await picker.run()
@@ -648,49 +649,228 @@ internal final class ScreenCaptureService: ScreenCaptureServicing {
             throw JiestError.screenRecordingPermissionDenied
         }
 
-        let resolvedWindowID: CGWindowID
         if let windowID {
-            resolvedWindowID = windowID
-        } else {
-            guard presentInteractiveUI else {
-                throw JiestError.captureCancelled
-            }
-            let displays = try await backend.availableDisplays()
-            guard !displays.isEmpty else {
-                throw JiestError.noDisplayAvailable
-            }
-            let rawWindows = try await backend.availableWindows(excludingSelf: options.excludeSelfWindows)
-            let windows = WindowCandidateFilter.filter(
-                rawWindows,
-                displays: displays,
-                excludingSelf: options.excludeSelfWindows,
-                selfPID: ProcessInfo.processInfo.processIdentifier
+            return try await performWindowCapture(
+                windowID: windowID,
+                mode: .anyWindow,
+                options: options
             )
-            guard !windows.isEmpty else {
-                throw JiestError.noWindowAvailable
-            }
-
-            let picker = WindowPickerOverlayCoordinator(
-                displays: displays,
-                windows: windows,
-                primaryDisplayHeight: backend.primaryDisplayHeight(),
-                initialMouseQuartz: backend.currentMouseLocationQuartz()
-            )
-            activeWindowPickerOverlay = picker
-            let picked = await picker.run()
-            activeWindowPickerOverlay = nil
-
-            guard let picked else {
-                throw JiestError.captureCancelled
-            }
-            try? await Task.sleep(for: .milliseconds(35))
-            resolvedWindowID = picked.windowID
         }
 
-        return try await performWindowCapture(
-            windowID: resolvedWindowID,
+        guard presentInteractiveUI else {
+            throw JiestError.captureCancelled
+        }
+        let displays = try await backend.availableDisplays()
+        guard !displays.isEmpty else {
+            throw JiestError.noDisplayAvailable
+        }
+        let rawWindows = try await backend.availableWindows(excludingSelf: options.excludeSelfWindows)
+        let windows = WindowCandidateFilter.filter(
+            rawWindows,
+            displays: displays,
+            excludingSelf: options.excludeSelfWindows,
+            selfPID: ProcessInfo.processInfo.processIdentifier
+        )
+        guard !windows.isEmpty else {
+            throw JiestError.noWindowAvailable
+        }
+
+        let picker = WindowPickerOverlayCoordinator(
+            displays: displays,
+            windows: windows,
+            primaryDisplayHeight: backend.primaryDisplayHeight(),
+            initialMouseQuartz: backend.currentMouseLocationQuartz(),
+            allowMultiSelect: true
+        )
+        activeWindowPickerOverlay = picker
+        let pickedWindows = await picker.runMultiSelect()
+        activeWindowPickerOverlay = nil
+
+        guard !pickedWindows.isEmpty else {
+            throw JiestError.captureCancelled
+        }
+        try? await Task.sleep(for: .milliseconds(35))
+
+        if pickedWindows.count == 1 {
+            return try await performWindowCapture(
+                windowID: pickedWindows[0].windowID,
+                mode: .anyWindow,
+                options: options
+            )
+        }
+
+        return try await performMultiWindowCapture(
+            windowIDs: pickedWindows.map(\.windowID),
             mode: .anyWindow,
             options: options
+        )
+    }
+
+    /// Programmatically captures and composites one or more windows in their original screen layout.
+    internal func captureWindows(
+        windowIDs: [CGWindowID],
+        options: CaptureOptions
+    ) async throws -> CaptureResult {
+        cancelActiveOverlays()
+        guard backend.checkPermissions().screenRecordingGranted else {
+            throw JiestError.screenRecordingPermissionDenied
+        }
+        guard !windowIDs.isEmpty else {
+            throw JiestError.noWindowAvailable
+        }
+        if windowIDs.count == 1 {
+            return try await performWindowCapture(
+                windowID: windowIDs[0],
+                mode: .anyWindow,
+                options: options
+            )
+        }
+        return try await performMultiWindowCapture(
+            windowIDs: windowIDs,
+            mode: .anyWindow,
+            options: options
+        )
+    }
+
+    private func performMultiWindowCapture(
+        windowIDs: [CGWindowID],
+        mode: CaptureMode,
+        options: CaptureOptions
+    ) async throws -> CaptureResult {
+        var uniqueIDs: [CGWindowID] = []
+        uniqueIDs.reserveCapacity(windowIDs.count)
+        var seen = Set<CGWindowID>()
+        for id in windowIDs where seen.insert(id).inserted {
+            uniqueIDs.append(id)
+        }
+        guard !uniqueIDs.isEmpty else {
+            throw JiestError.noWindowAvailable
+        }
+        if uniqueIDs.count == 1 {
+            return try await performWindowCapture(
+                windowID: uniqueIDs[0],
+                mode: mode,
+                options: options
+            )
+        }
+
+        let orderedWindows = (try? await backend.availableWindows(excludingSelf: options.excludeSelfWindows)) ?? []
+        var zOrderLookup: [CGWindowID: Int] = [:]
+        zOrderLookup.reserveCapacity(orderedWindows.count)
+        for (idx, win) in orderedWindows.enumerated() {
+            zOrderLookup[win.windowID] = idx
+        }
+
+        let trimShadow: Bool
+        if case .trimShadow = options.windowBackgroundStyle {
+            trimShadow = true
+        } else {
+            trimShadow = false
+        }
+
+        var slices: [CapturedWindowSlice] = []
+        slices.reserveCapacity(uniqueIDs.count)
+        var lastError: Error?
+
+        for (selectionIndex, id) in uniqueIDs.enumerated() {
+            do {
+                let raw = try await backend.captureRawWindow(
+                    windowID: id,
+                    trimShadow: trimShadow,
+                    includeCursor: options.includeCursor
+                )
+                let zIndex = zOrderLookup[id] ?? (orderedWindows.count + selectionIndex)
+                slices.append(
+                    CapturedWindowSlice(
+                        windowInfo: raw.windowInfo,
+                        image: raw.image,
+                        scaleFactor: raw.scaleFactor,
+                        displayID: raw.displayID,
+                        zOrderIndex: zIndex
+                    )
+                )
+            } catch {
+                lastError = error
+            }
+        }
+
+        guard !slices.isEmpty else {
+            throw lastError ?? JiestError.noWindowAvailable
+        }
+
+        if slices.count == 1 {
+            return try await performWindowCapture(
+                windowID: slices[0].windowInfo.windowID,
+                mode: mode,
+                options: options
+            )
+        }
+
+        let needsBackdropPadding: Bool = {
+            switch options.windowBackgroundStyle {
+            case .wallpaper, .solidColor:
+                return true
+            case .transparent, .trimShadow:
+                return false
+            }
+        }()
+        let extraPaddingPoints: CGFloat = needsBackdropPadding
+            ? WindowBackgroundCompositor.defaultSolidBackdropPaddingPoints
+            : 0
+
+        var wallpaperImage: CGImage?
+        if case .wallpaper = options.windowBackgroundStyle {
+            var unionRect = slices[0].windowInfo.frame.standardized
+            for slice in slices.dropFirst() {
+                unionRect = unionRect.union(slice.windowInfo.frame.standardized)
+            }
+            let paddedRect = unionRect.insetBy(dx: -extraPaddingPoints, dy: -extraPaddingPoints)
+            let maxScale = slices.map(\.scaleFactor).max() ?? 2.0
+            wallpaperImage = await backend.captureWallpaperRegion(
+                quartzRect: paddedRect,
+                scaleFactor: maxScale
+            )
+        }
+
+        guard let composited = MultiWindowCompositor.composite(
+            slices: slices,
+            style: options.windowBackgroundStyle,
+            wallpaperImage: wallpaperImage,
+            extraPaddingPoints: extraPaddingPoints
+        ) else {
+            throw JiestError.captureFailed(L10n.tr("error.capture_multi_window_composite_failed"))
+        }
+
+        var appNames: [String] = []
+        var seenApps = Set<String>()
+        for slice in slices {
+            let trimmed = slice.windowInfo.ownerName.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty, seenApps.insert(trimmed).inserted {
+                appNames.append(trimmed)
+            }
+        }
+        let combinedAppName: String? = appNames.isEmpty ? nil : appNames.joined(separator: " + ")
+
+        let bundleIDs = Set(slices.compactMap(\.windowInfo.bundleIdentifier))
+        let sharedBundleID: String? = bundleIDs.count == 1 ? bundleIDs.first : nil
+        let multiTitle = String(format: L10n.tr("capture_hud.window_picker.multi_title"), slices.count)
+
+        let metadata = CaptureMetadata(
+            capturedAt: Date(),
+            mode: mode,
+            sourceAppName: combinedAppName,
+            sourceBundleID: sharedBundleID,
+            sourceWindowTitle: multiTitle,
+            displayID: composited.primaryDisplayID,
+            captureRect: composited.unionWindowFrame,
+            backingScaleFactor: composited.scaleFactor,
+            isScrollingCapture: false
+        )
+
+        return CaptureResult(
+            image: composited.image,
+            scaleFactor: composited.scaleFactor,
+            metadata: metadata
         )
     }
 

@@ -47,6 +47,17 @@ internal protocol ScreenCaptureBackend: AnyObject {
         includeCursor: Bool
     ) async throws -> (image: CGImage, windowInfo: WindowInfo, scaleFactor: CGFloat, displayID: CGDirectDisplayID?)
 
+    func captureRawWindow(
+        windowID: CGWindowID,
+        trimShadow: Bool,
+        includeCursor: Bool
+    ) async throws -> (image: CGImage, windowInfo: WindowInfo, scaleFactor: CGFloat, displayID: CGDirectDisplayID?)
+
+    func captureWallpaperRegion(
+        quartzRect: CGRect,
+        scaleFactor: CGFloat
+    ) async -> CGImage?
+
     @discardableResult
     func postScrollWheelEvent(at quartzPoint: CGPoint, deltaPixelsY: Int32) -> Bool
 
@@ -489,6 +500,83 @@ private enum ScreenCaptureKitBridge {
             isFullscreen: geometry.isFullscreen
         )
     }
+
+    static func captureWallpaperRegion(
+        quartzRect: CGRect,
+        scaleFactor: CGFloat,
+        scaleLookup: [CGDirectDisplayID: CGFloat]
+    ) async -> CGImage? {
+        let standardized = quartzRect.standardized
+        guard !standardized.isNull, !standardized.isInfinite, standardized.width > 2, standardized.height > 2 else {
+            return nil
+        }
+        guard let content = try? await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true),
+              !content.displays.isEmpty else {
+            return nil
+        }
+
+        let nonDesktopWindows = content.windows.filter { $0.windowLayer >= 0 }
+        let intersecting = content.displays.filter { display in
+            let inter = standardized.intersection(display.frame)
+            return !inter.isNull && inter.width > 1 && inter.height > 1
+        }
+        guard !intersecting.isEmpty else { return nil }
+
+        if intersecting.count == 1, let scDisplay = intersecting.first {
+            let clipped = standardized.intersection(scDisplay.frame)
+            guard !clipped.isNull, clipped.width > 2, clipped.height > 2 else { return nil }
+            let wallpaperFilter = SCContentFilter(display: scDisplay, excludingWindows: nonDesktopWindows)
+            if #available(macOS 14.2, *) {
+                wallpaperFilter.includeMenuBar = false
+            }
+            let effectiveScale = max(1.0, max(scaleFactor, scaleLookup[scDisplay.displayID] ?? 1.0))
+            let wpConfig = SCStreamConfiguration()
+            wpConfig.sourceRect = CGRect(
+                x: clipped.minX - scDisplay.frame.minX,
+                y: clipped.minY - scDisplay.frame.minY,
+                width: clipped.width,
+                height: clipped.height
+            )
+            wpConfig.width = max(1, Int((clipped.width * effectiveScale).rounded()))
+            wpConfig.height = max(1, Int((clipped.height * effectiveScale).rounded()))
+            wpConfig.showsCursor = false
+            wpConfig.captureResolution = .best
+            wpConfig.scalesToFit = false
+            return try? await SCScreenshotManager.captureImage(
+                contentFilter: wallpaperFilter,
+                configuration: wpConfig
+            )
+        }
+
+        let mainDisplayID = CGMainDisplayID()
+        var snapshots: [(display: DisplayInfo, image: CGImage)] = []
+        snapshots.reserveCapacity(intersecting.count)
+
+        for scDisplay in intersecting {
+            let wallpaperFilter = SCContentFilter(display: scDisplay, excludingWindows: nonDesktopWindows)
+            if #available(macOS 14.2, *) {
+                wallpaperFilter.includeMenuBar = false
+            }
+            let displayScale = max(1.0, scaleLookup[scDisplay.displayID] ?? scaleFactor)
+            let wpConfig = SCStreamConfiguration()
+            wpConfig.width = max(1, Int((scDisplay.frame.width * displayScale).rounded()))
+            wpConfig.height = max(1, Int((scDisplay.frame.height * displayScale).rounded()))
+            wpConfig.showsCursor = false
+            wpConfig.captureResolution = .best
+            wpConfig.scalesToFit = false
+            if let img = try? await SCScreenshotManager.captureImage(contentFilter: wallpaperFilter, configuration: wpConfig) {
+                let info = DisplayInfo(
+                    displayID: scDisplay.displayID,
+                    frame: scDisplay.frame,
+                    backingScaleFactor: displayScale,
+                    isMain: scDisplay.displayID == mainDisplayID
+                )
+                snapshots.append((info, img))
+            }
+        }
+        guard !snapshots.isEmpty else { return nil }
+        return CaptureCoordinateConverter.cropAndComposite(quartzRect: standardized, from: snapshots)?.image
+    }
 }
 
 /// Production macOS backend powered by `ScreenCaptureKit`, `CoreGraphics`, `ApplicationServices`, and `AppKit`.
@@ -800,6 +888,54 @@ internal final class LiveScreenCaptureBackend: ScreenCaptureBackend {
         } catch {
             throw mapCaptureError(error)
         }
+    }
+
+    func captureRawWindow(
+        windowID: CGWindowID,
+        trimShadow: Bool,
+        includeCursor: Bool
+    ) async throws -> (image: CGImage, windowInfo: WindowInfo, scaleFactor: CGFloat, displayID: CGDirectDisplayID?) {
+        try ensureScreenRecordingPermission()
+        let scaleMap = currentDisplayScaleLookup()
+        do {
+            let output = try await ScreenCaptureKitBridge.captureWindow(
+                windowID: windowID,
+                style: trimShadow ? .trimShadow : .transparent,
+                includeCursor: includeCursor,
+                scaleLookup: scaleMap,
+                wallpaperPaddingPoints: 0
+            )
+            let sanitized = WindowBackgroundCompositor.sanitizeOversizedTransparentCanvas(
+                output.windowImage,
+                owningDisplayPixelSize: output.owningDisplayPixelSize,
+                isFullscreen: output.isFullscreen
+            )
+            return (sanitized, output.windowInfo, output.scaleFactor, output.displayID)
+        } catch let error as JiestError {
+            throw error
+        } catch {
+            throw mapCaptureError(error)
+        }
+    }
+
+    func captureWallpaperRegion(
+        quartzRect: CGRect,
+        scaleFactor: CGFloat
+    ) async -> CGImage? {
+        guard CGPreflightScreenCaptureAccess() else { return nil }
+        let scaleMap = currentDisplayScaleLookup()
+        if let captured = await ScreenCaptureKitBridge.captureWallpaperRegion(
+            quartzRect: quartzRect,
+            scaleFactor: scaleFactor,
+            scaleLookup: scaleMap
+        ) {
+            return captured
+        }
+        let displays = fallbackDisplaysFromNSScreen()
+        if let display = CaptureCoordinateConverter.displayIntersectingMost(quartzRect: quartzRect, displays: displays) {
+            return loadDesktopWallpaperFallback(for: display.displayID)
+        }
+        return nil
     }
 
     @discardableResult

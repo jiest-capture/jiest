@@ -2,7 +2,9 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-APP_SRC="${APP_SRC:-$ROOT_DIR/.build/Release/Jiest.app}"
+DERIVED_DATA="${DERIVED_DATA:-$ROOT_DIR/.build/DerivedData}"
+CONFIGURATION="${CONFIGURATION:-}"
+APP_SRC="${APP_SRC:-}"
 APP_DST="${APP_DST:-/Applications/Jiest.app}"
 ENTITLEMENTS_FILE="${ENTITLEMENTS_FILE:-$ROOT_DIR/Config/Jiest.entitlements}"
 DEFAULT_BUNDLE_ID="com.jiest.app"
@@ -15,15 +17,19 @@ SIGN_IDENTITY="${SIGN_IDENTITY:-auto}"
 SIGN_ONLY=0
 SIGN_ONLY_TARGET=""
 LAUNCH_AFTER_INSTALL=1
+BUILD_FIRST=0
 
 usage() {
   cat <<EOF
 Usage: $(basename "$0") [options]
 
 Options:
+  --build               Run scripts/build.sh build before installing (defaults to Release unless --config/CONFIGURATION is set)
+  --config <Debug|Release>
+                        Select build configuration under \$DERIVED_DATA/Build/Products/<config>/Jiest.app
   --identity <id>       Code-signing identity name, SHA-1 fingerprint, or "-" for ad-hoc (default: auto)
   --adhoc               Force ad-hoc ("-") code signing
-  --src <app_path>      Source .app bundle path (default: $APP_SRC)
+  --src <app_path>      Source .app bundle path (default: newest built Jiest.app in DerivedData)
   --dest <app_path>     Destination .app bundle path (default: $APP_DST)
   --entitlements <path> Entitlements plist path (default: $ENTITLEMENTS_FILE)
   --sign-only [path]    Sign and verify an existing .app bundle in place without installing or launching
@@ -34,6 +40,18 @@ EOF
 
 while [ $# -gt 0 ]; do
   case "$1" in
+    --build)
+      BUILD_FIRST=1
+      shift
+      ;;
+    --config)
+      if [ $# -lt 2 ]; then
+        echo "Error: --config requires an argument (Debug or Release)." >&2
+        exit 2
+      fi
+      CONFIGURATION="$2"
+      shift 2
+      ;;
     --identity)
       if [ $# -lt 2 ]; then
         echo "Error: --identity requires an argument." >&2
@@ -95,6 +113,71 @@ while [ $# -gt 0 ]; do
   esac
 done
 
+app_binary_mtime() {
+  local app_path="$1"
+  local probe=""
+  if [ -f "$app_path/Contents/MacOS/Jiest.debug.dylib" ]; then
+    probe="$app_path/Contents/MacOS/Jiest.debug.dylib"
+  elif [ -f "$app_path/Contents/MacOS/Jiest" ]; then
+    probe="$app_path/Contents/MacOS/Jiest"
+  else
+    printf '0'
+    return
+  fi
+  stat -f "%m" "$probe" 2>/dev/null || printf '0'
+}
+
+app_binary_timestamp() {
+  local app_path="$1"
+  local probe=""
+  if [ -f "$app_path/Contents/MacOS/Jiest.debug.dylib" ]; then
+    probe="$app_path/Contents/MacOS/Jiest.debug.dylib"
+  elif [ -f "$app_path/Contents/MacOS/Jiest" ]; then
+    probe="$app_path/Contents/MacOS/Jiest"
+  else
+    printf 'unknown'
+    return
+  fi
+  stat -f "%Sm" -t "%Y-%m-%d %H:%M:%S" "$probe" 2>/dev/null || printf 'unknown'
+}
+
+resolve_app_src() {
+  if [ -n "$APP_SRC" ]; then
+    printf '%s' "$APP_SRC"
+    return
+  fi
+
+  if [ -n "$CONFIGURATION" ]; then
+    printf '%s' "$DERIVED_DATA/Build/Products/$CONFIGURATION/Jiest.app"
+    return
+  fi
+
+  local candidates=(
+    "$DERIVED_DATA/Build/Products/Release/Jiest.app"
+    "$DERIVED_DATA/Build/Products/Debug/Jiest.app"
+    "$ROOT_DIR/.build/DerivedDataRelease/Build/Products/Release/Jiest.app"
+  )
+
+  local best_path=""
+  local best_mtime=0
+  local candidate mtime
+  for candidate in "${candidates[@]}"; do
+    if [ -d "$candidate" ]; then
+      mtime="$(app_binary_mtime "$candidate")"
+      if [ "$mtime" -gt "$best_mtime" ]; then
+        best_mtime="$mtime"
+        best_path="$candidate"
+      fi
+    fi
+  done
+
+  if [ -n "$best_path" ]; then
+    printf '%s' "$best_path"
+  else
+    printf '%s' "$DERIVED_DATA/Build/Products/Release/Jiest.app"
+  fi
+}
+
 resolve_sign_identity() {
   if [ "$SIGN_IDENTITY" != "auto" ]; then
     printf '%s' "$SIGN_IDENTITY"
@@ -145,7 +228,7 @@ sign_nested_code_if_present() {
   local identity="$2"
   local nested_dir
 
-  for sub in Frameworks PlugIns XPCServices Helpers Library/LoginItems; do
+  for sub in MacOS Frameworks PlugIns XPCServices Helpers Library/LoginItems; do
     nested_dir="$app_path/Contents/$sub"
     if [ -d "$nested_dir" ]; then
       while IFS= read -r -d '' item; do
@@ -203,6 +286,15 @@ sign_and_verify_app() {
   fi
 }
 
+if [ "$BUILD_FIRST" -eq 1 ]; then
+  BUILD_CONFIG="${CONFIGURATION:-Release}"
+  echo "==> Building Jiest ($BUILD_CONFIG) before install..."
+  CONFIGURATION="$BUILD_CONFIG" DERIVED_DATA="$DERIVED_DATA" "$ROOT_DIR/scripts/build.sh" build
+  CONFIGURATION="$BUILD_CONFIG"
+fi
+
+APP_SRC="$(resolve_app_src)"
+
 if [ "$SIGN_ONLY" -eq 1 ]; then
   TARGET="${SIGN_ONLY_TARGET:-$APP_SRC}"
   sign_and_verify_app "$TARGET"
@@ -211,13 +303,21 @@ if [ "$SIGN_ONLY" -eq 1 ]; then
 fi
 
 if [ ! -d "$APP_SRC" ]; then
-  echo "Error: $APP_SRC not found. Please compile first." >&2
+  echo "Error: Built app bundle not found at $APP_SRC." >&2
+  echo "Run 'CONFIGURATION=Release ./scripts/build.sh build' (or './scripts/install.sh --build') first." >&2
   exit 1
 fi
 
+echo "==> Source bundle: $APP_SRC (built $(app_binary_timestamp "$APP_SRC"))"
+
 echo "==> Stopping running Jiest instance (if any)..."
 pkill -x "Jiest" 2>/dev/null || true
-sleep 0.3
+for _ in 1 2 3 4 5 6 7 8 9 10; do
+  if ! pgrep -x "Jiest" >/dev/null 2>&1; then
+    break
+  fi
+  sleep 0.2
+done
 
 echo "==> Installing Jiest.app to $APP_DST..."
 rm -rf "$APP_DST"

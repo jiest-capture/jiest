@@ -422,6 +422,14 @@ final class EditorWindowManager: EditorWindowManaging {
     }
 
     func showPermissionSheet(missingScreenRecording: Bool, missingAccessibility: Bool) {
+        if let existing = permissionController, existing.window?.isVisible == true {
+            existing.viewModel.updateMissingFlags(
+                missingScreenRecording: missingScreenRecording,
+                missingAccessibility: missingAccessibility
+            )
+            existing.present()
+            return
+        }
         permissionController?.close()
         let controller = PermissionOnboardingWindowController(
             missingScreenRecording: missingScreenRecording,

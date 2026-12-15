@@ -24,6 +24,7 @@ public protocol AppCoordinating: AnyObject {
     func restorePreviousPic()
     func goToNextPic()
     func showPreferences(tab: PreferencesTab?)
+    func showPermissionCheckSheet()
     func showLibraryPopover()
     func showLibraryPopover(initialQuery: String?)
     func showUploadsWindow()
@@ -74,6 +75,8 @@ public protocol AppCoordinating: AnyObject {
 
 public extension AppCoordinating {
     var isScreenRecording: Bool { false }
+
+    func showPermissionCheckSheet() {}
 
     func startScreenRecording(format: RecordingFormat, fullscreen: Bool) {
         _ = (format, fullscreen)
