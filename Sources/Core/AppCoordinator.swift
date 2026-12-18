@@ -135,8 +135,6 @@ public final class AppCoordinator: ObservableObject, AppCoordinating {
             triggerCapture(.area, overridePostActions: nil)
         case .captureActiveWindow:
             triggerCapture(.activeWindow, overridePostActions: nil)
-        case .captureAnyWindow:
-            triggerCapture(.anyWindow, overridePostActions: nil)
         case .captureScrollingDown:
             triggerCapture(.scrollingDown, overridePostActions: nil)
         case .captureScrollingUp:
@@ -206,6 +204,7 @@ public final class AppCoordinator: ObservableObject, AppCoordinating {
                 await recorder.cancelRecording()
             }
         }
+        HelperProcessSupervisor.shared.terminateHelper()
     }
 
     public func triggerCapture(_ mode: CaptureMode, overridePostActions: PostCaptureActions? = nil) {
@@ -403,7 +402,7 @@ public final class AppCoordinator: ObservableObject, AppCoordinating {
     ) {
         lastCaptureResult = result
         let prefs = preferencesStore.preferences
-        let effectiveMode = mode ?? result.metadata.mode
+        let effectiveMode = result.metadata.mode
         let actions = overridePostActions ?? prefs.afterCaptureActions
 
         let doc = ScreenshotDocument(captureResult: result, defaultBackdrop: prefs.defaultBackdrop)
@@ -650,7 +649,8 @@ public final class AppCoordinator: ObservableObject, AppCoordinating {
                 } else if fullscreen {
                     region = nil
                 } else {
-                    let options = CaptureOptions.from(preferences: self.preferencesStore.preferences)
+                    var options = CaptureOptions.from(preferences: self.preferencesStore.preferences)
+                    options.inlineWindowCapturePolicy = .disabled
                     let areaCapture = try await self.captureServices.screenCapture.captureArea(rect: nil, options: options)
                     // captureRect is Quartz global. The recording border is an NSWindow, and the recorder
                     // matches NSScreen frames, so both need AppKit global coordinates.
@@ -1230,7 +1230,8 @@ public final class AppCoordinator: ObservableObject, AppCoordinating {
     }
 
     public func performQuickOCR() {
-        let options = CaptureOptions.from(preferences: preferencesStore.preferences)
+        var options = CaptureOptions.from(preferences: preferencesStore.preferences)
+        options.inlineWindowCapturePolicy = .contentOnly
         Task { [weak self] in
             guard let self else { return }
             do {

@@ -385,7 +385,7 @@ public final class SystemHotkeyConflictService: Sendable {
             defaultCombo: KeyCombo(keyCode: UInt32(kVK_ANSI_5), modifiers: [.command, .shift]),
             defaultASCII: 53,
             defaultEnabledOnMacOS: true,
-            suggestedAction: .captureAnyWindow
+            suggestedAction: nil
         ),
 
         // Spotlight / Search

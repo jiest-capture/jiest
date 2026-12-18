@@ -450,6 +450,14 @@ final class QuickPreviewWindowController: NSWindowController {
 
     /// Checks whether the frontmost external app currently holds text-input focus via Accessibility.
     private static func hasExternalTextInputFocus() -> Bool {
+        if HelperProcessSupervisor.shared.isHelperAvailable {
+            guard let resp = HelperProcessSupervisor.shared.sendSync(.isExternalTextInputFocused, timeoutSeconds: 0.4),
+                  resp.ok,
+                  case .bool(let focused) = resp.payload else {
+                return false
+            }
+            return focused
+        }
         guard AXIsProcessTrusted() else { return false }
         let systemWide = AXUIElementCreateSystemWide()
         var focusedRef: CFTypeRef?

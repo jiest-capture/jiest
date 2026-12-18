@@ -711,9 +711,6 @@ struct LibraryPopoverView: View {
                 quickActionButton("macwindow", tooltip: L10n.tr("library.tooltip.active_window")) {
                     viewModel.triggerCapture(.activeWindow)
                 }
-                quickActionButton("uiwindow.split.2x1", tooltip: L10n.tr("library.tooltip.any_window")) {
-                    viewModel.triggerCapture(.anyWindow)
-                }
                 quickActionButton("arrow.down.doc", tooltip: L10n.tr("library.tooltip.scrolling_capture")) {
                     viewModel.triggerCapture(.scrollingDown)
                 }

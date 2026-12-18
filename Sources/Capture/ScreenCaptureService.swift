@@ -230,13 +230,19 @@ internal final class ScreenCaptureService: ScreenCaptureServicing {
         guard !displays.isEmpty else {
             throw JiestError.noDisplayAvailable
         }
-        let rawWindows = (try? await backend.availableWindows(excludingSelf: options.excludeSelfWindows)) ?? []
-        let windows = WindowCandidateFilter.filter(
-            rawWindows,
-            displays: displays,
-            excludingSelf: options.excludeSelfWindows,
-            selfPID: ProcessInfo.processInfo.processIdentifier
-        )
+        let allowWindowPick = (options.inlineWindowCapturePolicy != .disabled)
+        let windows: [WindowInfo]
+        if allowWindowPick {
+            let rawWindows = (try? await backend.availableWindows(excludingSelf: options.excludeSelfWindows)) ?? []
+            windows = WindowCandidateFilter.filter(
+                rawWindows,
+                displays: displays,
+                excludingSelf: options.excludeSelfWindows,
+                selfPID: ProcessInfo.processInfo.processIdentifier
+            )
+        } else {
+            windows = []
+        }
 
         // Advanced mode immediately freezes all displays before showing selection overlays
         let frozenSnapshots: [(display: DisplayInfo, image: CGImage)]
@@ -260,8 +266,9 @@ internal final class ScreenCaptureService: ScreenCaptureServicing {
             initialMouseQuartz: backend.currentMouseLocationQuartz(),
             unit: prefs.measurementUnit,
             colorFormat: prefs.defaultColorFormat,
-            allowWindowSwitch: true,
-            confirmBeforeFinish: prefs.areaCaptureConfirmBeforeFinish
+            allowWindowSwitch: allowWindowPick,
+            confirmBeforeFinish: prefs.areaCaptureConfirmBeforeFinish,
+            enableSmartElementDetection: prefs.enableSmartElementDetection
         )
         activeAreaOverlay = overlay
         lastAreaQuickAction = nil
@@ -277,10 +284,99 @@ internal final class ScreenCaptureService: ScreenCaptureServicing {
             throw JiestError.captureCancelled
 
         case .window(let pickedWindow):
-            if options.areaCaptureMode == .legacy {
-                try? await Task.sleep(for: .milliseconds(35))
+            try? await Task.sleep(for: .milliseconds(35))
+            var windowOptions = options
+            if options.inlineWindowCapturePolicy == .contentOnly {
+                windowOptions.windowBackgroundStyle = .trimShadow
             }
-            return try await captureAnyWindow(windowID: pickedWindow.windowID, options: options)
+            do {
+                return try await captureAnyWindow(windowID: pickedWindow.windowID, options: windowOptions)
+            } catch {
+                let fallbackRect = pickedWindow.frame.standardized
+                if options.areaCaptureMode == .advanced,
+                   !frozenSnapshots.isEmpty,
+                   fallbackRect.width >= 1,
+                   fallbackRect.height >= 1,
+                   let cropped = CaptureCoordinateConverter.cropAndComposite(
+                    quartzRect: fallbackRect,
+                    from: frozenSnapshots
+                   ) {
+                    let metadata = CaptureMetadata(
+                        capturedAt: Date(),
+                        mode: .anyWindow,
+                        sourceAppName: pickedWindow.ownerName.isEmpty ? nil : pickedWindow.ownerName,
+                        sourceBundleID: pickedWindow.bundleIdentifier,
+                        sourceWindowTitle: pickedWindow.title.isEmpty ? nil : pickedWindow.title,
+                        displayID: cropped.primaryDisplay.displayID,
+                        captureRect: fallbackRect,
+                        backingScaleFactor: cropped.scaleFactor,
+                        isScrollingCapture: false
+                    )
+                    return CaptureResult(
+                        image: cropped.image,
+                        scaleFactor: cropped.scaleFactor,
+                        metadata: metadata
+                    )
+                }
+                throw error
+            }
+
+        case .windows(let pickedWindows):
+            guard !pickedWindows.isEmpty else {
+                throw JiestError.captureCancelled
+            }
+            try? await Task.sleep(for: .milliseconds(35))
+            var windowOptions = options
+            if options.inlineWindowCapturePolicy == .contentOnly {
+                windowOptions.windowBackgroundStyle = .trimShadow
+            }
+            do {
+                return try await captureWindows(
+                    windowIDs: pickedWindows.map(\.windowID),
+                    options: windowOptions
+                )
+            } catch {
+                let unionRect = pickedWindows.dropFirst().reduce(pickedWindows[0].frame.standardized) { partial, win in
+                    partial.union(win.frame.standardized)
+                }
+                if options.areaCaptureMode == .advanced,
+                   !frozenSnapshots.isEmpty,
+                   unionRect.width >= 1,
+                   unionRect.height >= 1,
+                   let cropped = CaptureCoordinateConverter.cropAndComposite(
+                    quartzRect: unionRect,
+                    from: frozenSnapshots
+                   ) {
+                    let appNames = pickedWindows
+                        .map { $0.ownerName.trimmingCharacters(in: .whitespacesAndNewlines) }
+                        .filter { !$0.isEmpty }
+                    var uniqueApps: [String] = []
+                    for name in appNames where !uniqueApps.contains(name) {
+                        uniqueApps.append(name)
+                    }
+                    let multiTitle = pickedWindows.count == 1
+                        ? (pickedWindows[0].title.isEmpty ? nil : pickedWindows[0].title)
+                        : String(format: L10n.tr("capture_hud.window_picker.multi_title"), pickedWindows.count)
+                    let bundleIDs = Set(pickedWindows.compactMap(\.bundleIdentifier))
+                    let metadata = CaptureMetadata(
+                        capturedAt: Date(),
+                        mode: .anyWindow,
+                        sourceAppName: uniqueApps.isEmpty ? nil : uniqueApps.joined(separator: " + "),
+                        sourceBundleID: bundleIDs.count == 1 ? bundleIDs.first : nil,
+                        sourceWindowTitle: multiTitle,
+                        displayID: cropped.primaryDisplay.displayID,
+                        captureRect: unionRect,
+                        backingScaleFactor: cropped.scaleFactor,
+                        isScrollingCapture: false
+                    )
+                    return CaptureResult(
+                        image: cropped.image,
+                        scaleFactor: cropped.scaleFactor,
+                        metadata: metadata
+                    )
+                }
+                throw error
+            }
 
         case .quickAction(let rect, let action):
             if action == .cancel {

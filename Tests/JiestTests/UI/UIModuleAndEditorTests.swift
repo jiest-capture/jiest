@@ -266,7 +266,7 @@ final class UIModuleAndEditorTests: XCTestCase {
         XCTAssertTrue(titles.contains(L10n.tr("menubar.capture_area")))
         XCTAssertTrue(titles.contains(L10n.tr("menubar.repeat_area")))
         XCTAssertTrue(titles.contains(L10n.tr("menubar.capture_active_window")))
-        XCTAssertTrue(titles.contains(L10n.tr("menubar.capture_any_window")))
+        XCTAssertFalse(titles.contains(L10n.tr("menubar.capture_any_window")))
         XCTAssertTrue(titles.contains(L10n.tr("menubar.scrolling_capture")))
         XCTAssertTrue(titles.contains(L10n.tr("menubar.reverse_scrolling_capture")))
         XCTAssertTrue(titles.contains(L10n.tr("menubar.ocr_text")))

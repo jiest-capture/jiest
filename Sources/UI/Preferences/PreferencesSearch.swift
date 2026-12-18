@@ -550,6 +550,10 @@ enum PreferencesSearchCatalog {
             )
         ]
         for action in HotkeyAction.allCases {
+            var keywords = ["hotkey", "shortcut", "快捷键", "快速鍵", "热键", "熱鍵", action.rawValue]
+            if action == .captureArea {
+                keywords.append(contentsOf: ["窗口", "选定窗口", "視窗", "window"])
+            }
             results.append(
                 item(
                     "hotkey.\(action.rawValue)",
@@ -557,7 +561,7 @@ enum PreferencesSearchCatalog {
                     sectionID: "hotkeys.global",
                     section: global,
                     title: action.displayName,
-                    keywords: ["hotkey", "shortcut", "快捷键", "快速鍵", "热键", "熱鍵", action.rawValue]
+                    keywords: keywords
                 )
             )
         }

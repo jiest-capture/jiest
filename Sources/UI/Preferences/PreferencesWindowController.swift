@@ -1821,8 +1821,15 @@ private struct HotkeysPreferencesTab: View {
 
         return VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 8) {
-                Text(action.displayName)
-                    .font(.system(size: 12.5))
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(action.displayName)
+                        .font(.system(size: 12.5))
+                    if action == .captureArea {
+                        Text(L10n.tr("preferences.hotkeys.capture_area_hint"))
+                            .font(.system(size: 10.5))
+                            .foregroundStyle(.secondary)
+                    }
+                }
 
                 Spacer(minLength: 8)
 

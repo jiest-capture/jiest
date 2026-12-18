@@ -6,6 +6,10 @@
 	objectVersion = 77;
 	objects = {
 
+/* Begin PBXBuildFile section */
+		D6B76C8C2556A7BC55B5C035 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = 3F934591CA670049573EAADF /* Assets.xcassets */; };
+/* End PBXBuildFile section */
+
 /* Begin PBXContainerItemProxy section */
 		E70ED8FD4B6E7F478E561E63 /* PBXContainerItemProxy */ = {
 			isa = PBXContainerItemProxy;
@@ -14,12 +18,33 @@
 			remoteGlobalIDString = D59E0D070288678D8A32123B;
 			remoteInfo = Jiest;
 		};
+		F6314281706B5E07FBC35085 /* PBXContainerItemProxy */ = {
+			isa = PBXContainerItemProxy;
+			containerPortal = 0B0C1244F1C48F8EED9AA9CE /* Project object */;
+			proxyType = 1;
+			remoteGlobalIDString = 61A2A3E3871B7251D1966F3C;
+			remoteInfo = JiestHelper;
+		};
 /* End PBXContainerItemProxy section */
 
 /* Begin PBXFileReference section */
+		3F934591CA670049573EAADF /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
+		BC40C0C9AC9D7736ECC5C3EB /* JiestHelper.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = JiestHelper.app; sourceTree = BUILT_PRODUCTS_DIR; };
 		DD2A63058B638717A952F703 /* JiestTests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = JiestTests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
 		FDD36B2B58607BD945FE00AF /* Jiest.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = Jiest.app; sourceTree = BUILT_PRODUCTS_DIR; };
 /* End PBXFileReference section */
+
+/* Begin PBXFileSystemSynchronizedBuildFileExceptionSet section */
+		4BDD3AB19D1EC75C5B290AB1 /* PBXFileSystemSynchronizedBuildFileExceptionSet */ = {
+			isa = PBXFileSystemSynchronizedBuildFileExceptionSet;
+			membershipExceptions = (
+				HelperApp/HelperCaptureEngine.swift,
+				HelperApp/HelperIPCServer.swift,
+				HelperApp/main.swift,
+			);
+			target = D59E0D070288678D8A32123B /* Jiest */;
+		};
+/* End PBXFileSystemSynchronizedBuildFileExceptionSet section */
 
 /* Begin PBXFileSystemSynchronizedRootGroup section */
 		39F2A7020F6E76788B9F5CFB /* JiestTests */ = {
@@ -32,8 +57,21 @@
 			path = JiestTests;
 			sourceTree = "<group>";
 		};
+		54F7194368687123457369CB /* HelperApp */ = {
+			isa = PBXFileSystemSynchronizedRootGroup;
+			explicitFileTypes = {
+			};
+			explicitFolders = (
+			);
+			name = HelperApp;
+			path = HelperApp;
+			sourceTree = "<group>";
+		};
 		627E8746E6AA698953887F0A /* Sources */ = {
 			isa = PBXFileSystemSynchronizedRootGroup;
+			exceptions = (
+				4BDD3AB19D1EC75C5B290AB1 /* PBXFileSystemSynchronizedBuildFileExceptionSet */,
+			);
 			explicitFileTypes = {
 			};
 			explicitFolders = (
@@ -48,6 +86,16 @@
 			explicitFolders = (
 			);
 			path = Resources;
+			sourceTree = "<group>";
+		};
+		F92BF11B0539711996148663 /* HelperShared */ = {
+			isa = PBXFileSystemSynchronizedRootGroup;
+			explicitFileTypes = {
+			};
+			explicitFolders = (
+			);
+			name = HelperShared;
+			path = HelperShared;
 			sourceTree = "<group>";
 		};
 /* End PBXFileSystemSynchronizedRootGroup section */
@@ -65,6 +113,8 @@
 			isa = PBXGroup;
 			children = (
 				F50CE946D9BA8B504A72EBA5 /* Resources */,
+				C00A8F5E7D9C8B75D42482C4 /* Resources */,
+				CBCE5B1859A37193D0E0F3E5 /* Sources */,
 				627E8746E6AA698953887F0A /* Sources */,
 				0EA8082ED5E6427498240D71 /* Tests */,
 				796091637FD029D4DE75289A /* Products */,
@@ -75,14 +125,54 @@
 			isa = PBXGroup;
 			children = (
 				FDD36B2B58607BD945FE00AF /* Jiest.app */,
+				BC40C0C9AC9D7736ECC5C3EB /* JiestHelper.app */,
 				DD2A63058B638717A952F703 /* JiestTests.xctest */,
 			);
 			name = Products;
 			sourceTree = "<group>";
 		};
+		C00A8F5E7D9C8B75D42482C4 /* Resources */ = {
+			isa = PBXGroup;
+			children = (
+				3F934591CA670049573EAADF /* Assets.xcassets */,
+			);
+			path = Resources;
+			sourceTree = "<group>";
+		};
+		CBCE5B1859A37193D0E0F3E5 /* Sources */ = {
+			isa = PBXGroup;
+			children = (
+				54F7194368687123457369CB /* HelperApp */,
+				F92BF11B0539711996148663 /* HelperShared */,
+			);
+			path = Sources;
+			sourceTree = "<group>";
+		};
 /* End PBXGroup section */
 
 /* Begin PBXNativeTarget section */
+		61A2A3E3871B7251D1966F3C /* JiestHelper */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = BF959FAD2C0B7A2F4CB589A8 /* Build configuration list for PBXNativeTarget "JiestHelper" */;
+			buildPhases = (
+				C34482C3951A81EF6CCB9F74 /* Sources */,
+				48A5AA88CB50866BA1430FA5 /* Resources */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+			);
+			fileSystemSynchronizedGroups = (
+				54F7194368687123457369CB /* HelperApp */,
+				F92BF11B0539711996148663 /* HelperShared */,
+			);
+			name = JiestHelper;
+			packageProductDependencies = (
+			);
+			productName = JiestHelper;
+			productReference = BC40C0C9AC9D7736ECC5C3EB /* JiestHelper.app */;
+			productType = "com.apple.product-type.application";
+		};
 		6EBF2B8328BA47875F7BDE7B /* JiestTests */ = {
 			isa = PBXNativeTarget;
 			buildConfigurationList = C7082CBCABA74F8BFFC05012 /* Build configuration list for PBXNativeTarget "JiestTests" */;
@@ -111,10 +201,12 @@
 			buildPhases = (
 				84E7667F2C807EAA7E054325 /* Sources */,
 				4EE7660FBB6E23EA1F07E3E7 /* Resources */,
+				F28BD2C647BA9B1683336BEC /* Embed JiestHelper.app */,
 			);
 			buildRules = (
 			);
 			dependencies = (
+				FB730ABAAC060FDCE1AA3508 /* PBXTargetDependency */,
 			);
 			fileSystemSynchronizedGroups = (
 				F50CE946D9BA8B504A72EBA5 /* Resources */,
@@ -136,6 +228,10 @@
 				BuildIndependentTargetsInParallel = YES;
 				LastUpgradeCheck = 1430;
 				TargetAttributes = {
+					61A2A3E3871B7251D1966F3C = {
+						DevelopmentTeam = "";
+						ProvisioningStyle = Manual;
+					};
 					6EBF2B8328BA47875F7BDE7B = {
 						DevelopmentTeam = "";
 						ProvisioningStyle = Manual;
@@ -161,12 +257,21 @@
 			projectRoot = "";
 			targets = (
 				D59E0D070288678D8A32123B /* Jiest */,
+				61A2A3E3871B7251D1966F3C /* JiestHelper */,
 				6EBF2B8328BA47875F7BDE7B /* JiestTests */,
 			);
 		};
 /* End PBXProject section */
 
 /* Begin PBXResourcesBuildPhase section */
+		48A5AA88CB50866BA1430FA5 /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				D6B76C8C2556A7BC55B5C035 /* Assets.xcassets in Resources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
 		4EE7660FBB6E23EA1F07E3E7 /* Resources */ = {
 			isa = PBXResourcesBuildPhase;
 			buildActionMask = 2147483647;
@@ -183,6 +288,28 @@
 		};
 /* End PBXResourcesBuildPhase section */
 
+/* Begin PBXShellScriptBuildPhase section */
+		F28BD2C647BA9B1683336BEC /* Embed JiestHelper.app */ = {
+			isa = PBXShellScriptBuildPhase;
+			alwaysOutOfDate = 1;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			inputFileListPaths = (
+			);
+			inputPaths = (
+			);
+			name = "Embed JiestHelper.app";
+			outputFileListPaths = (
+			);
+			outputPaths = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+			shellPath = /bin/sh;
+			shellScript = "set -euo pipefail\nHELPER_SRC=\"${BUILT_PRODUCTS_DIR}/JiestHelper.app\"\nHELPER_DIR=\"${TARGET_BUILD_DIR}/${CONTENTS_FOLDER_PATH}/Helpers\"\nHELPER_DST=\"${HELPER_DIR}/JiestHelper.app\"\nif [ -d \"${HELPER_SRC}\" ]; then\n  mkdir -p \"${HELPER_DIR}\"\n  rm -rf \"${HELPER_DST}\"\n  ditto \"${HELPER_SRC}\" \"${HELPER_DST}\"\nfi\n";
+		};
+/* End PBXShellScriptBuildPhase section */
+
 /* Begin PBXSourcesBuildPhase section */
 		4802CF0D2AA303CAB8BBDBE5 /* Sources */ = {
 			isa = PBXSourcesBuildPhase;
@@ -198,6 +325,13 @@
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
+		C34482C3951A81EF6CCB9F74 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
 /* End PBXSourcesBuildPhase section */
 
 /* Begin PBXTargetDependency section */
@@ -206,9 +340,33 @@
 			target = D59E0D070288678D8A32123B /* Jiest */;
 			targetProxy = E70ED8FD4B6E7F478E561E63 /* PBXContainerItemProxy */;
 		};
+		FB730ABAAC060FDCE1AA3508 /* PBXTargetDependency */ = {
+			isa = PBXTargetDependency;
+			target = 61A2A3E3871B7251D1966F3C /* JiestHelper */;
+			targetProxy = F6314281706B5E07FBC35085 /* PBXContainerItemProxy */;
+		};
 /* End PBXTargetDependency section */
 
 /* Begin XCBuildConfiguration section */
+		06EDB4618B9538449CD57C36 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME = AccentColor;
+				CODE_SIGN_ENTITLEMENTS = Config/JiestHelper.entitlements;
+				COMBINE_HIDPI_IMAGES = YES;
+				INFOPLIST_FILE = "Config/JiestHelper-Info.plist";
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/../Frameworks",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = com.jiest.helper;
+				PRODUCT_NAME = JiestHelper;
+				SDKROOT = macosx;
+				SWIFT_ACTIVE_COMPILATION_CONDITIONS = "$(inherited)";
+			};
+			name = Release;
+		};
 		0C09594443F86C6A66FE5969 /* Debug */ = {
 			isa = XCBuildConfiguration;
 			buildSettings = {
@@ -422,6 +580,25 @@
 			};
 			name = Debug;
 		};
+		D5041162C974F661E57D6A6E /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME = AccentColor;
+				CODE_SIGN_ENTITLEMENTS = Config/JiestHelper.entitlements;
+				COMBINE_HIDPI_IMAGES = YES;
+				INFOPLIST_FILE = "Config/JiestHelper-Info.plist";
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/../Frameworks",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = com.jiest.helper;
+				PRODUCT_NAME = JiestHelper;
+				SDKROOT = macosx;
+				SWIFT_ACTIVE_COMPILATION_CONDITIONS = "$(inherited) DEBUG";
+			};
+			name = Debug;
+		};
 /* End XCBuildConfiguration section */
 
 /* Begin XCConfigurationList section */
@@ -439,6 +616,15 @@
 			buildConfigurations = (
 				581E19310AE60118E3E1D27C /* Debug */,
 				5567957FCD3026939F4FCD5E /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Debug;
+		};
+		BF959FAD2C0B7A2F4CB589A8 /* Build configuration list for PBXNativeTarget "JiestHelper" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				D5041162C974F661E57D6A6E /* Debug */,
+				06EDB4618B9538449CD57C36 /* Release */,
 			);
 			defaultConfigurationIsVisible = 0;
 			defaultConfigurationName = Debug;

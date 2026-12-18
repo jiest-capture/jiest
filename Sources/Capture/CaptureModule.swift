@@ -6,7 +6,9 @@ import Foundation
 @MainActor
 public enum CaptureModule {
     public static func makeServices(preferencesStore: PreferencesStore) -> CaptureModuleServices {
-        let sharedBackend = LiveScreenCaptureBackend()
+        let sharedBackend: any ScreenCaptureBackend = HelperProcessSupervisor.shared.isHelperAvailable
+            ? HelperProxyCaptureBackend()
+            : LiveScreenCaptureBackend()
         return CaptureModuleServices(
             screenCapture: ScreenCaptureService(
                 preferencesStore: preferencesStore,

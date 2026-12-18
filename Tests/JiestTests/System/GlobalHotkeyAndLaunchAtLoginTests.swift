@@ -89,7 +89,7 @@ private final class MockLaunchAtLoginBackend: LaunchAtLoginBackend {
 @MainActor
 final class GlobalHotkeyAndLaunchAtLoginTests: XCTestCase {
     func testAllElevenHotkeyActionsMapDeterministicallyAndConvertCarbonModifiers() {
-        XCTAssertEqual(HotkeyAction.allCases.count, 19)
+        XCTAssertEqual(HotkeyAction.allCases.count, 18)
 
         var seenIDs: Set<UInt32> = []
         for action in HotkeyAction.allCases {

@@ -228,13 +228,12 @@ public final class GlobalHotkeyManager: GlobalHotkeyManaging {
         self.openURL = openURL ?? { url in NSWorkspace.shared.open(url) }
     }
 
-    /// Stable, deterministic Carbon hotkey ID (`1...15`) for each `HotkeyAction`.
+    /// Stable, deterministic Carbon hotkey ID (`1...19`, ID 4 reserved) for each `HotkeyAction`.
     public static func hotKeyID(for action: HotkeyAction) -> UInt32 {
         switch action {
         case .captureFullscreen: return 1
         case .captureArea: return 2
         case .captureActiveWindow: return 3
-        case .captureAnyWindow: return 4
         case .captureScrollingDown: return 5
         case .captureScrollingUp: return 6
         case .repeatLastArea: return 7
@@ -259,7 +258,6 @@ public final class GlobalHotkeyManager: GlobalHotkeyManaging {
         case 1: return .captureFullscreen
         case 2: return .captureArea
         case 3: return .captureActiveWindow
-        case 4: return .captureAnyWindow
         case 5: return .captureScrollingDown
         case 6: return .captureScrollingUp
         case 7: return .repeatLastArea

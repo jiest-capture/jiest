@@ -175,6 +175,7 @@
 // MARK: - Global Hotkey Actions
 "hotkey_action.capture_fullscreen" = "全螢幕截圖";
 "hotkey_action.capture_area" = "區域截圖";
+"preferences.hotkeys.capture_area_hint" = "點擊擷取視窗，⌃/⌘+點擊疊選多窗，拖曳框選區域";
 "hotkey_action.capture_active_window" = "使用中視窗截圖";
 "hotkey_action.capture_any_window" = "任意視窗截圖";
 "hotkey_action.capture_scrolling_down" = "捲動截圖（向下）";
@@ -292,7 +293,7 @@
 "menubar.tooltip" = "Jiest — 左鍵開啟選單，右鍵開啟截圖庫";
 "menubar.completed" = "已完成";
 "menubar.capture_fullscreen" = "全螢幕截圖";
-"menubar.capture_area" = "區域截圖";
+"menubar.capture_area" = "區域 / 視窗截圖";
 "menubar.repeat_area" = "重複上次區域";
 "menubar.capture_active_window" = "使用中視窗截圖";
 "menubar.capture_any_window" = "任意視窗截圖";
@@ -324,7 +325,7 @@
 "library.title" = "截圖庫";
 "library.item_count_singular" = "%d 個項目";
 "library.item_count_plural" = "%d 個項目";
-"library.tooltip.area_capture" = "區域截圖";
+"library.tooltip.area_capture" = "區域 / 視窗截圖";
 "library.tooltip.fullscreen_capture" = "全螢幕截圖";
 "library.tooltip.active_window" = "使用中視窗";
 "library.tooltip.any_window" = "任意視窗";
@@ -773,8 +774,10 @@
 // MARK: - Capture Overlays & HUDs
 "capture_hud.slow_tag" = "⌘ 慢速";
 "capture_hud.area.window_hint" = "點擊：擷取視窗  ·  空白鍵：區域模式  ·  Esc：取消";
-"capture_hud.area.advanced_hint" = "拖曳：框選  ·  L：放大鏡  ·  Z：10× 縮放  ·  ⌘：慢速  ·  Shift：正方形  ·  空白鍵：視窗  ·  P：%@  ·  Esc：取消";
-"capture_hud.area.legacy_hint" = "拖曳：框選（即時）  ·  Shift：正方形  ·  空白鍵：視窗  ·  P：%@  ·  Esc：取消";
+"capture_hud.area.advanced_hint" = "點擊：擷取視窗  ·  ⌃/⌘+點擊：疊選多窗  ·  拖曳：框選  ·  Tab：切換重疊視窗  ·  L：放大鏡  ·  Z：10× 縮放  ·  ⌘+拖曳：慢速  ·  Shift：正方形  ·  空白鍵：顯示/隱藏視窗框  ·  P：%@  ·  Esc：取消";
+"capture_hud.area.legacy_hint" = "點擊：擷取視窗  ·  ⌃/⌘+點擊：疊選多窗  ·  拖曳：框選（即時）  ·  Tab：切換重疊視窗  ·  Shift：正方形  ·  空白鍵：顯示/隱藏視窗框  ·  P：%@  ·  Esc：取消";
+"capture_hud.area.advanced_hint_no_window" = "拖曳：框選  ·  L：放大鏡  ·  Z：10× 縮放  ·  ⌘：慢速  ·  Shift：正方形  ·  P：%@  ·  Esc：取消";
+"capture_hud.area.legacy_hint_no_window" = "拖曳：框選（即時）  ·  Shift：正方形  ·  P：%@  ·  Esc：取消";
 "capture_hud.window_picker.hint" = "點擊視窗截圖  ·  ⌃/⌘+點擊：多選  ·  Tab：切換  ·  Esc：取消";
 "capture_hud.window_picker.multi_hint" = "多選模式 (%d)  ·  點擊增減視窗  ·  Return：截圖  ·  ⌫：移除上一個  ·  Esc：取消";
 "capture_hud.window_picker.confirm_button" = "完成截圖 (%d) ↵";
@@ -1224,3 +1227,19 @@
 "preferences.editor.compact_menu" = "使用精簡選單列版面";
 "preferences.portability.export" = "匯出偏好設定 JSON…";
 "preferences.portability.import" = "匯入偏好設定 JSON…";
+
+/* Companion Helper & Permission Drag Dock */
+"permissions.header_subtitle_helper" = "系統權限由背景輔助程式 %@ 代理取得，授權變動時僅重啟輔助程式，無需重啟 Jiest 主視窗。";
+"permissions.action.open_settings_guide" = "前往設定並顯示拖曳引導";
+"permissions.screen_recording.helper_waiting_hint" = "請將下方引導列中的 %@ 拖入系統設定列表（或直接開啟開關）。Jiest 會自動重啟背景輔助程式以更新權限，本面板不會關閉。";
+"permissions.accessibility.helper_waiting_hint" = "請將下方引導列中的 %@ 拖入「輔助使用」列表（或直接開啟開關），授權後將自動生效。";
+"permissions.microphone.title" = "麥克風";
+"permissions.automation.title" = "自動化";
+"permissions.drag_dock.title" = "授予「%@」權限";
+"permissions.drag_dock.subtitle" = "將 %@ 拖入上方的應用程式列表中，然後開啟開關。";
+"permissions.drag_dock.drag_me" = "拖入上方列表 ↑";
+"permissions.drag_dock.chip_tooltip" = "將 %@ 直接拖入系統設定的應用程式列表";
+"permissions.drag_dock.reveal_in_finder" = "在 Finder 中顯示";
+"permissions.drag_dock.granted_title" = "「%@」已授權";
+"permissions.drag_dock.granted_subtitle" = "權限已生效，即將自動關閉引導列。";
+

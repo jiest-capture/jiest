@@ -109,6 +109,13 @@ internal final class ScrollingCaptureService: ScrollingCaptureServicing {
             case .window(let win):
                 targetRect = win.frame.standardized
                 try? await Task.sleep(for: .milliseconds(35))
+            case .windows(let wins):
+                guard let first = wins.first else {
+                    onStateChange(.cancelled)
+                    throw JiestError.captureCancelled
+                }
+                targetRect = wins.dropFirst().reduce(first.frame.standardized) { $0.union($1.frame.standardized) }
+                try? await Task.sleep(for: .milliseconds(35))
             case .cancelled:
                 onStateChange(.cancelled)
                 throw JiestError.captureCancelled

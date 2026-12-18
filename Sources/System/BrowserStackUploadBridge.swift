@@ -426,6 +426,17 @@ public final class BrowserStackUploadBridge {
 
     /// Queries macOS Accessibility (when granted) for the exact `AXWebArea` viewport top-left origin in Quartz coordinates.
     private static func resolveBrowserWebAreaOriginQuartz(ownerPID: pid_t) -> CGPoint? {
+        if HelperProcessSupervisor.shared.isHelperAvailable {
+            guard let resp = HelperProcessSupervisor.shared.sendSync(
+                .resolveBrowserWebAreaOrigin(ownerPID: ownerPID),
+                timeoutSeconds: 0.6
+            ),
+            resp.ok,
+            case .optionalPoint(let pt) = resp.payload else {
+                return nil
+            }
+            return pt?.cgPoint
+        }
         guard AXIsProcessTrusted() else { return nil }
         let appElem = AXUIElementCreateApplication(ownerPID)
         var focusedWindowRef: CFTypeRef?

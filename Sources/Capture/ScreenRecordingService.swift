@@ -76,6 +76,9 @@ public actor ScreenRecordingService {
     private var activeOutputURL: URL?
     private var activeConfig: RecordingConfig?
     private var state: RecordingState = .idle
+    private var isUsingHelperRecording: Bool = false
+    private var helperPausedFlag: Bool = false
+    private var helperStatusTask: Task<Void, Never>?
 
     public init() {}
 
@@ -84,18 +87,31 @@ public actor ScreenRecordingService {
     }
 
     public func isPaused() -> Bool {
-        streamOutput?.isPaused ?? false
+        if isUsingHelperRecording {
+            return helperPausedFlag
+        }
+        return streamOutput?.isPaused ?? false
     }
 
     public func pauseRecording() async {
-        streamOutput?.pause()
+        if isUsingHelperRecording {
+            helperPausedFlag = true
+            _ = try? await HelperProcessSupervisor.shared.sendAsync(.recordingPause, timeoutSeconds: 3.0)
+        } else {
+            streamOutput?.pause()
+        }
         if let overlay = inputOverlayController {
             await overlay.setPaused(true)
         }
     }
 
     public func resumeRecording() async {
-        streamOutput?.resume()
+        if isUsingHelperRecording {
+            helperPausedFlag = false
+            _ = try? await HelperProcessSupervisor.shared.sendAsync(.recordingResume, timeoutSeconds: 3.0)
+        } else {
+            streamOutput?.resume()
+        }
         if let overlay = inputOverlayController {
             await overlay.setPaused(false)
         }
@@ -113,6 +129,93 @@ public actor ScreenRecordingService {
     ) async throws {
         guard !state.isRecording else {
             throw JiestError.recordingFailed("A screen recording is already in progress.")
+        }
+
+        if HelperProcessSupervisor.shared.isHelperAvailable {
+            let targetScreenFrame = await MainActor.run { () -> CGRect? in
+                if let region, region.width >= 16, region.height >= 16 {
+                    return NSScreen.screens.max { lhs, rhs in
+                        let a = lhs.frame.intersection(region)
+                        let b = rhs.frame.intersection(region)
+                        let areaA = a.isNull ? 0 : (a.width * a.height)
+                        let areaB = b.isNull ? 0 : (b.width * b.height)
+                        return areaA < areaB
+                    }?.frame
+                }
+                let mouse = NSEvent.mouseLocation
+                return (NSScreen.screens.first(where: { $0.frame.contains(mouse) }) ?? NSScreen.main)?.frame
+            }
+
+            if countdownSeconds > 0 {
+                let shouldProceed = await RecordingPreCountdownOverlay.run(
+                    seconds: countdownSeconds,
+                    targetScreenFrame: targetScreenFrame
+                )
+                guard shouldProceed else {
+                    throw JiestError.captureCancelled
+                }
+            }
+
+            let req = HelperRecordingStartRequestDTO(
+                regionAppKit: region.map(HelperRectDTO.init),
+                outputPath: outputURL.path,
+                format: config.format == .gif ? "gif" : "mp4",
+                fps: config.fps,
+                maxDimension: config.quality.maxDimension,
+                showCursor: config.showCursor,
+                captureSystemAudio: config.captureSystemAudio,
+                maxDurationSeconds: config.maxDurationSeconds,
+                lockedWindowID: lockedWindowID
+            )
+            let resp = try await HelperProcessSupervisor.shared.sendAsync(.recordingStart(req), timeoutSeconds: 10.0)
+            guard resp.ok else {
+                if resp.errorCode == "screen_recording_denied" {
+                    throw JiestError.screenRecordingPermissionDenied
+                }
+                throw JiestError.recordingFailed(resp.errorMessage ?? "Failed to start recording in JiestHelper.")
+            }
+
+            let now = Date()
+            self.isUsingHelperRecording = true
+            self.helperPausedFlag = false
+            self.activeOutputURL = outputURL
+            self.activeConfig = config
+            self.state = .recording(startedAt: now, frameCount: 0, elapsedSeconds: 0)
+
+            if config.highlightClicks || config.showKeystrokes {
+                let overlay = await MainActor.run { RecordingInputOverlayController() }
+                await overlay.start(
+                    highlightClicks: config.highlightClicks,
+                    showKeystrokes: config.showKeystrokes,
+                    region: region,
+                    targetScreenFrame: targetScreenFrame
+                )
+                self.inputOverlayController = overlay
+            }
+
+            onStateChange?(self.state)
+            self.helperStatusTask?.cancel()
+            self.helperStatusTask = Task { [weak self] in
+                while !Task.isCancelled {
+                    try? await Task.sleep(for: .milliseconds(250))
+                    guard !Task.isCancelled, let self else { return }
+                    let active = await self.isHelperRecordingActive()
+                    guard active else { return }
+                    if let statusResp = try? await HelperProcessSupervisor.shared.sendAsync(.recordingStatus, timeoutSeconds: 2.0),
+                       statusResp.ok,
+                       case .recordingStatus(let dto) = statusResp.payload,
+                       dto.isRecording {
+                        let nextState = RecordingState.recording(
+                            startedAt: now,
+                            frameCount: dto.frameCount,
+                            elapsedSeconds: dto.elapsedSeconds
+                        )
+                        await self.updateHelperRecordingProgress(nextState, paused: dto.isPaused)
+                        onStateChange?(nextState)
+                    }
+                }
+            }
+            return
         }
 
         let shareable = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
@@ -267,7 +370,41 @@ public actor ScreenRecordingService {
         onStateChange?(self.state)
     }
 
+    private func isHelperRecordingActive() -> Bool {
+        isUsingHelperRecording && state.isRecording
+    }
+
+    private func updateHelperRecordingProgress(_ nextState: RecordingState, paused: Bool) {
+        guard isUsingHelperRecording else { return }
+        self.state = nextState
+        self.helperPausedFlag = paused
+    }
+
     public func stopRecording() async throws -> URL {
+        if isUsingHelperRecording {
+            guard let outputURL = activeOutputURL else {
+                throw JiestError.recordingFailed("No active screen recording to stop.")
+            }
+            helperStatusTask?.cancel()
+            helperStatusTask = nil
+            state = .finalizing
+            if let overlay = inputOverlayController {
+                await overlay.stop()
+                inputOverlayController = nil
+            }
+            let resp = try await HelperProcessSupervisor.shared.sendAsync(.recordingStop, timeoutSeconds: 30.0)
+            isUsingHelperRecording = false
+            helperPausedFlag = false
+            activeOutputURL = nil
+            activeConfig = nil
+            guard resp.ok else {
+                state = .idle
+                throw JiestError.recordingFailed(resp.errorMessage ?? "Failed to finalize recording in JiestHelper.")
+            }
+            state = .completed(outputURL)
+            return outputURL
+        }
+
         guard let stream = activeStream, let output = streamOutput, let outputURL = activeOutputURL else {
             throw JiestError.recordingFailed("No active screen recording to stop.")
         }
@@ -289,6 +426,22 @@ public actor ScreenRecordingService {
     }
 
     public func cancelRecording() async {
+        helperStatusTask?.cancel()
+        helperStatusTask = nil
+        if isUsingHelperRecording {
+            isUsingHelperRecording = false
+            helperPausedFlag = false
+            if let overlay = inputOverlayController {
+                await overlay.stop()
+                inputOverlayController = nil
+            }
+            _ = try? await HelperProcessSupervisor.shared.sendAsync(.recordingCancel, timeoutSeconds: 5.0)
+            activeOutputURL = nil
+            activeConfig = nil
+            state = .idle
+            return
+        }
+
         if let overlay = inputOverlayController {
             await overlay.stop()
             inputOverlayController = nil
@@ -1091,6 +1244,14 @@ internal final class RecordingInputOverlayController {
     internal static func isPasswordInputFocused() -> Bool {
         if IsSecureEventInputEnabled() {
             return true
+        }
+        if HelperProcessSupervisor.shared.isHelperAvailable {
+            if let resp = HelperProcessSupervisor.shared.sendSync(.isPasswordInputFocused, timeoutSeconds: 0.4),
+               resp.ok,
+               case .bool(let focused) = resp.payload {
+                return focused
+            }
+            return false
         }
         guard AXIsProcessTrusted() else { return false }
         let systemWide = AXUIElementCreateSystemWide()

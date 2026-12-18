@@ -206,12 +206,6 @@ final class MenuBarManager: NSObject, MenuBarManaging, NSMenuDelegate {
             hotkey: hotkeys[.captureActiveWindow]
         ))
         menu.addItem(makeItem(
-            title: L10n.tr("menubar.capture_any_window"),
-            symbol: "uiwindow.split.2x1",
-            action: #selector(captureAnyWindow),
-            hotkey: hotkeys[.captureAnyWindow]
-        ))
-        menu.addItem(makeItem(
             title: L10n.tr("menubar.scrolling_capture"),
             symbol: "arrow.down.doc",
             action: #selector(captureScrollingDown),
@@ -500,7 +494,6 @@ final class MenuBarManager: NSObject, MenuBarManaging, NSMenuDelegate {
     @objc private func captureArea() { coordinator?.triggerCapture(.area, overridePostActions: nil) }
     @objc private func repeatArea() { coordinator?.triggerCapture(.repeatArea, overridePostActions: nil) }
     @objc private func captureActiveWindow() { coordinator?.triggerCapture(.activeWindow, overridePostActions: nil) }
-    @objc private func captureAnyWindow() { coordinator?.triggerCapture(.anyWindow, overridePostActions: nil) }
     @objc private func captureScrollingDown() { coordinator?.triggerCapture(.scrollingDown, overridePostActions: nil) }
     @objc private func captureScrollingUp() { coordinator?.triggerCapture(.scrollingUp, overridePostActions: nil) }
     @objc private func captureScrollingRight() { coordinator?.triggerCapture(.scrollingRight, overridePostActions: nil) }

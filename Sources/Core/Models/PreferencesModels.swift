@@ -266,7 +266,6 @@ public enum HotkeyAction: String, Sendable, Codable, CaseIterable, Hashable {
     case captureFullscreen
     case captureArea
     case captureActiveWindow
-    case captureAnyWindow
     case captureScrollingDown
     case captureScrollingUp
     case repeatLastArea
@@ -288,7 +287,6 @@ public enum HotkeyAction: String, Sendable, Codable, CaseIterable, Hashable {
         case .captureFullscreen: return L10n.tr("hotkey_action.capture_fullscreen")
         case .captureArea: return L10n.tr("hotkey_action.capture_area")
         case .captureActiveWindow: return L10n.tr("hotkey_action.capture_active_window")
-        case .captureAnyWindow: return L10n.tr("hotkey_action.capture_any_window")
         case .captureScrollingDown: return L10n.tr("hotkey_action.capture_scrolling_down")
         case .captureScrollingUp: return L10n.tr("hotkey_action.capture_scrolling_up")
         case .repeatLastArea: return L10n.tr("hotkey_action.repeat_last_area")
@@ -800,7 +798,7 @@ public struct AppPreferences: Sendable, Codable, Equatable {
             downscaleRetinaPolicy: decodedDownscalePolicy,
             filenameTemplate: decodedFilenameTemplate,
             s3UploadConfig: decodedS3Config,
-            hotkeys: try container.decodeIfPresent([HotkeyAction: KeyCombo].self, forKey: .hotkeys) ?? defaults.hotkeys,
+            hotkeys: Self.decodeHotkeysLosslessly(from: container) ?? defaults.hotkeys,
             primaryOCRLanguage: try container.decodeIfPresent(String.self, forKey: .primaryOCRLanguage) ?? defaults.primaryOCRLanguage,
             ocrRemoveLineBreaks: try container.decodeIfPresent(Bool.self, forKey: .ocrRemoveLineBreaks) ?? defaults.ocrRemoveLineBreaks,
             hideMenuBarIcon: try container.decodeIfPresent(Bool.self, forKey: .hideMenuBarIcon) ?? defaults.hideMenuBarIcon,
@@ -854,6 +852,72 @@ public struct AppPreferences: Sendable, Codable, Equatable {
         default:
             return windowBackgroundStyle
         }
+    }
+
+    private struct DynamicStringCodingKey: CodingKey {
+        var stringValue: String
+        var intValue: Int? { nil }
+
+        init?(stringValue: String) {
+            self.stringValue = stringValue
+        }
+
+        init?(intValue: Int) {
+            nil
+        }
+    }
+
+    /// Decodes persisted hotkey bindings losslessly across both JSON object (`[String: KeyCombo]`)
+    /// and Swift's alternating JSON array (`[key, value, ...]`) dictionary encodings, silently
+    /// dropping retired actions (such as `captureAnyWindow`) and migrating a legacy `captureAnyWindow`
+    /// shortcut to `.captureArea` when `.captureArea` is unset and the combo is not already bound.
+    private static func decodeHotkeysLosslessly(
+        from container: KeyedDecodingContainer<CodingKeys>
+    ) -> [HotkeyAction: KeyCombo]? {
+        guard container.contains(.hotkeys) else {
+            return nil
+        }
+
+        var result: [HotkeyAction: KeyCombo] = [:]
+        var migratedAnyWindowCombo: KeyCombo?
+
+        if let objectContainer = try? container.nestedContainer(keyedBy: DynamicStringCodingKey.self, forKey: .hotkeys) {
+            for key in objectContainer.allKeys {
+                guard let combo = try? objectContainer.decode(KeyCombo.self, forKey: key) else {
+                    continue
+                }
+                if key.stringValue == "captureAnyWindow" {
+                    migratedAnyWindowCombo = combo
+                } else if let action = HotkeyAction(rawValue: key.stringValue) {
+                    result[action] = combo
+                }
+            }
+        } else if var arrayContainer = try? container.nestedUnkeyedContainer(forKey: .hotkeys) {
+            while !arrayContainer.isAtEnd {
+                guard let rawKey = try? arrayContainer.decode(String.self) else {
+                    break
+                }
+                guard !arrayContainer.isAtEnd,
+                      let combo = try? arrayContainer.decode(KeyCombo.self) else {
+                    break
+                }
+                if rawKey == "captureAnyWindow" {
+                    migratedAnyWindowCombo = combo
+                } else if let action = HotkeyAction(rawValue: rawKey) {
+                    result[action] = combo
+                }
+            }
+        } else {
+            return nil
+        }
+
+        if result[.captureArea] == nil,
+           let migrated = migratedAnyWindowCombo,
+           !result.values.contains(migrated) {
+            result[.captureArea] = migrated
+        }
+
+        return result
     }
 
     public static var defaultSaveFolderPath: String {

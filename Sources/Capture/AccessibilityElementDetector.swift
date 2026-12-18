@@ -88,7 +88,13 @@ public final class AccessibilityElementDetector {
 
     public init() {}
 
-    public static var isAccessibilityTrusted: Bool { AXIsProcessTrusted() }
+    public static var isAccessibilityTrusted: Bool {
+        if HelperProcessSupervisor.shared.isHelperAvailable {
+            return HelperProcessSupervisor.shared.lastKnownPermissionStatus.accessibilityGranted
+                || HelperProcessSupervisor.shared.checkPermissionsSync().accessibilityGranted
+        }
+        return AXIsProcessTrusted()
+    }
     public var isAuthorized: Bool { Self.isAccessibilityTrusted }
 
     /// 立即返回最新 `cachedChain`（绝不阻塞主线程），满足节流/位移/强刷条件时异步派发后台 AX 探测。
@@ -127,16 +133,28 @@ public final class AccessibilityElementDetector {
             let maxDepth = Self.maxChainDepth
             let ownPID = ProcessInfo.processInfo.processIdentifier
             let tracker = backoffTracker
+            let useHelper = HelperProcessSupervisor.shared.isHelperAvailable
 
             workerQueue.async { [weak self] in
-                let result = Self.detectChainOffMainThread(
-                    appKitPoint: appKitScreenPoint,
-                    primaryDisplayHeight: primaryHeight,
-                    minElementDimension: minDimension,
-                    maxChainDepth: maxDepth,
-                    ownPID: ownPID,
-                    backoffTracker: tracker
-                )
+                let result: [DetectedUIElement]
+                if useHelper {
+                    result = Self.detectChainViaHelper(
+                        appKitPoint: appKitScreenPoint,
+                        primaryDisplayHeight: primaryHeight,
+                        minElementDimension: minDimension,
+                        maxChainDepth: maxDepth,
+                        ownPID: ownPID
+                    )
+                } else {
+                    result = Self.detectChainOffMainThread(
+                        appKitPoint: appKitScreenPoint,
+                        primaryDisplayHeight: primaryHeight,
+                        minElementDimension: minDimension,
+                        maxChainDepth: maxDepth,
+                        ownPID: ownPID,
+                        backoffTracker: tracker
+                    )
+                }
 
                 Task { @MainActor [weak self] in
                     guard let self, self.requestID == currentRequestID else { return }
@@ -147,6 +165,39 @@ public final class AccessibilityElementDetector {
         }
 
         return snapshot
+    }
+
+    private nonisolated static func detectChainViaHelper(
+        appKitPoint: CGPoint,
+        primaryDisplayHeight: CGFloat,
+        minElementDimension: CGFloat,
+        maxChainDepth: Int,
+        ownPID: pid_t
+    ) -> [DetectedUIElement] {
+        guard let resp = HelperProcessSupervisor.shared.sendSync(
+            .detectAXElementChain(
+                appKitPoint: HelperPointDTO(appKitPoint),
+                primaryDisplayHeight: Double(primaryDisplayHeight),
+                minElementDimension: Double(minElementDimension),
+                maxChainDepth: maxChainDepth,
+                callerPID: ownPID
+            ),
+            timeoutSeconds: 0.4
+        ),
+        resp.ok,
+        case .axElements(let dtos) = resp.payload else {
+            return []
+        }
+        return dtos.map { dto in
+            DetectedUIElement(
+                role: dto.role,
+                subrole: dto.subrole,
+                title: dto.title,
+                screenFrame: dto.screenFrame.cgRect,
+                ownerPID: dto.ownerPID,
+                depthFromLeaf: dto.depthFromLeaf
+            )
+        }
     }
 
     public func resetCache() {

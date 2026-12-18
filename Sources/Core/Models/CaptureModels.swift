@@ -239,6 +239,16 @@ public enum RulerAxis: String, Sendable, Codable, CaseIterable, Hashable {
     case both
 }
 
+/// Controls whether clicking without dragging inside Area Capture can capture the hovered window.
+public enum InlineWindowCapturePolicy: String, Sendable, Codable, Equatable {
+    /// Disables window hover highlight and click-to-window capture (e.g. screen recording region selection).
+    case disabled
+    /// Full unified mode: drag selects area, click captures hovered window using user window background style.
+    case standard
+    /// Unified mode for content-focused flows (e.g. Quick OCR): click captures hovered window without wallpaper/padding.
+    case contentOnly
+}
+
 /// Options passed into a capture operation.
 public struct CaptureOptions: Sendable, Codable, Equatable {
     public var areaCaptureMode: AreaCaptureMode
@@ -255,6 +265,7 @@ public struct CaptureOptions: Sendable, Codable, Equatable {
     public var scrollingMaxHeight: Int
     public var scrollingReverseDirection: Bool
     public var manualScrollingMode: Bool
+    public var inlineWindowCapturePolicy: InlineWindowCapturePolicy
 
     public init(
         areaCaptureMode: AreaCaptureMode = .advanced,
@@ -268,7 +279,8 @@ public struct CaptureOptions: Sendable, Codable, Equatable {
         scrollingSpeedLevel: Int = 2,
         scrollingMaxHeight: Int = 20_000,
         scrollingReverseDirection: Bool = false,
-        manualScrollingMode: Bool = false
+        manualScrollingMode: Bool = false,
+        inlineWindowCapturePolicy: InlineWindowCapturePolicy = .standard
     ) {
         self.areaCaptureMode = areaCaptureMode
         self.windowBackgroundStyle = windowBackgroundStyle
@@ -282,6 +294,7 @@ public struct CaptureOptions: Sendable, Codable, Equatable {
         self.scrollingMaxHeight = max(500, scrollingMaxHeight)
         self.scrollingReverseDirection = scrollingReverseDirection
         self.manualScrollingMode = manualScrollingMode
+        self.inlineWindowCapturePolicy = inlineWindowCapturePolicy
     }
 
     /// Delay between synthetic scroll wheel events derived from `scrollingSpeedLevel` (0...3).

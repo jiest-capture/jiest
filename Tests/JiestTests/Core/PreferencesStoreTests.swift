@@ -43,8 +43,8 @@ final class PreferencesStoreTests: XCTestCase {
         XCTAssertFalse(prefs.downscaleRetinaTo1x)
         XCTAssertEqual(prefs.filenameTemplate, "JIEST-%Y%m%d-%H%M%S")
 
-        // Tab 3: Hotkeys (12 actions defined, unassigned by default)
-        XCTAssertEqual(HotkeyAction.allCases.count, 19)
+        // Tab 3: Hotkeys (18 actions defined after merging captureAnyWindow into captureArea, unassigned by default)
+        XCTAssertEqual(HotkeyAction.allCases.count, 18)
         XCTAssertTrue(prefs.hotkeys.isEmpty)
 
         // Tab 4: Advanced

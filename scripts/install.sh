@@ -226,13 +226,30 @@ read_bundle_identifier() {
 sign_nested_code_if_present() {
   local app_path="$1"
   local identity="$2"
+  local helper_entitlements="$ROOT_DIR/Config/JiestHelper.entitlements"
   local nested_dir
 
   for sub in MacOS Frameworks PlugIns XPCServices Helpers Library/LoginItems; do
     nested_dir="$app_path/Contents/$sub"
     if [ -d "$nested_dir" ]; then
       while IFS= read -r -d '' item; do
-        codesign --force --sign "$identity" --timestamp=none "$item"
+        if [[ "$item" == *.app ]]; then
+          local nested_id
+          nested_id="$(read_bundle_identifier "$item")"
+          local nested_args=(
+            --force
+            --deep
+            --sign "$identity"
+            --identifier "$nested_id"
+            --timestamp=none
+          )
+          if [[ "$(basename "$item")" == "JiestHelper.app" ]] && [ -f "$helper_entitlements" ]; then
+            nested_args+=(--entitlements "$helper_entitlements")
+          fi
+          codesign "${nested_args[@]}" "$item"
+        else
+          codesign --force --sign "$identity" --timestamp=none "$item"
+        fi
       done < <(find "$nested_dir" \( -name "*.dylib" -o -name "*.framework" -o -name "*.xpc" -o -name "*.app" -o -name "*.bundle" \) -print0 | sort -rz)
     fi
   done
@@ -263,7 +280,6 @@ sign_and_verify_app() {
 
   local sign_args=(
     --force
-    --deep
     --sign "$resolved_identity"
     --identifier "$bundle_id"
     --timestamp=none
@@ -310,10 +326,12 @@ fi
 
 echo "==> Source bundle: $APP_SRC (built $(app_binary_timestamp "$APP_SRC"))"
 
-echo "==> Stopping running Jiest instance (if any)..."
+echo "==> Stopping running Jiest / JiestHelper instances (if any)..."
+launchctl bootout "gui/$(id -u)/com.jiest.helper" 2>/dev/null || true
 pkill -x "Jiest" 2>/dev/null || true
+pkill -x "JiestHelper" 2>/dev/null || true
 for _ in 1 2 3 4 5 6 7 8 9 10; do
-  if ! pgrep -x "Jiest" >/dev/null 2>&1; then
+  if ! pgrep -x "Jiest" >/dev/null 2>&1 && ! pgrep -x "JiestHelper" >/dev/null 2>&1; then
     break
   fi
   sleep 0.2

@@ -3,20 +3,24 @@ import Combine
 import Foundation
 import SwiftUI
 
-// MARK: - Permission Onboarding ViewModel (`SPEC §15`)
+// MARK: - Permission Onboarding ViewModel (`SPEC §15` + Helper Subprocess Hot-Reload)
 
 @MainActor
 final class PermissionOnboardingViewModel: ObservableObject {
     @Published var screenRecordingGranted: Bool
     @Published var accessibilityGranted: Bool
-    @Published var hasTriggeredScreenRecordingFlow = false
+    @Published var waitingForScreenRecording = false
+    @Published var waitingForAccessibility = false
+    @Published var isRestartingHelper = false
     @Published var manualScrollingModeEnabled: Bool
 
     private let preferencesStore: PreferencesStore
     private weak var coordinator: (any AppCoordinating)?
+    private let dragDockController = PermissionDragDockPanelController()
     private var pollingTask: Task<Void, Never>?
     private var activeObserverCancellable: AnyCancellable?
     private var preferencesCancellable: AnyCancellable?
+    private var screenRecordingProbeCounter: Int = 0
 
     init(
         missingScreenRecording: Bool,
@@ -42,9 +46,30 @@ final class PermissionOnboardingViewModel: ObservableObject {
         screenRecordingGranted && accessibilityGranted
     }
 
+    /// Backwards-compatible alias used by unit tests.
+    var hasTriggeredScreenRecordingFlow: Bool {
+        waitingForScreenRecording
+    }
+
+    var helperAppDisplayName: String {
+        HelperProcessSupervisor.shared.dragTargetAppURL.lastPathComponent
+    }
+
+    var usesHelperSubprocess: Bool {
+        HelperProcessSupervisor.shared.isHelperAvailable
+    }
+
     func updateMissingFlags(missingScreenRecording: Bool, missingAccessibility: Bool) {
         screenRecordingGranted = !missingScreenRecording
         accessibilityGranted = !missingAccessibility
+        if screenRecordingGranted {
+            waitingForScreenRecording = false
+            dragDockController.updateGrantedStatus(pane: .screenRecording, isGranted: true)
+        }
+        if accessibilityGranted {
+            waitingForAccessibility = false
+            dragDockController.updateGrantedStatus(pane: .accessibility, isGranted: true)
+        }
         if allGranted {
             stopPolling()
         }
@@ -58,7 +83,8 @@ final class PermissionOnboardingViewModel: ObservableObject {
             .publisher(for: NSApplication.didBecomeActiveNotification)
             .sink { [weak self] _ in
                 Task { @MainActor [weak self] in
-                    await self?.refreshStatusAsync()
+                    guard let self else { return }
+                    await self.refreshStatusAsync(restartHelperIfWaitingForScreenRecording: true)
                 }
             }
 
@@ -67,7 +93,14 @@ final class PermissionOnboardingViewModel: ObservableObject {
             while let self, !Task.isCancelled {
                 try? await Task.sleep(for: .milliseconds(1500))
                 guard !Task.isCancelled else { return }
-                await self.refreshStatusAsync()
+                let shouldProbeRestart = self.waitingForScreenRecording && !self.screenRecordingGranted
+                if shouldProbeRestart {
+                    self.screenRecordingProbeCounter += 1
+                }
+                // Restart the helper subprocess every ~3s while waiting for Screen Recording so newly granted
+                // TCC state is picked up live without ever restarting the main Jiest app or this panel.
+                let restartHelper = shouldProbeRestart && (self.screenRecordingProbeCounter % 2 == 0)
+                await self.refreshStatusAsync(restartHelperIfWaitingForScreenRecording: restartHelper)
                 if self.allGranted {
                     return
                 }
@@ -82,60 +115,84 @@ final class PermissionOnboardingViewModel: ObservableObject {
         activeObserverCancellable = nil
     }
 
+    func dismissDragDock() {
+        dragDockController.dismiss()
+    }
+
     func refreshStatus() {
         Task { @MainActor [weak self] in
-            await self?.refreshStatusAsync()
+            await self?.refreshStatusAsync(restartHelperIfWaitingForScreenRecording: true)
         }
     }
 
-    func refreshStatusAsync() async {
-        guard let capture = coordinator?.captureServices.screenCapture else { return }
-        let status = await capture.checkPermissions()
+    func refreshStatusAsync(restartHelperIfWaitingForScreenRecording: Bool = false) async {
+        let status: PermissionStatus
+        if restartHelperIfWaitingForScreenRecording,
+           !screenRecordingGranted,
+           HelperProcessSupervisor.shared.isHelperAvailable {
+            isRestartingHelper = true
+            status = await HelperProcessSupervisor.shared.restartHelperAndCheckPermissions()
+            isRestartingHelper = false
+        } else if let capture = coordinator?.captureServices.screenCapture {
+            status = await capture.checkPermissions()
+        } else if HelperProcessSupervisor.shared.isHelperAvailable {
+            status = await HelperProcessSupervisor.shared.checkPermissions()
+        } else {
+            return
+        }
+
         screenRecordingGranted = status.screenRecordingGranted
         accessibilityGranted = status.accessibilityGranted
+
+        if screenRecordingGranted {
+            waitingForScreenRecording = false
+            dragDockController.updateGrantedStatus(pane: .screenRecording, isGranted: true)
+        }
+        if accessibilityGranted {
+            waitingForAccessibility = false
+            dragDockController.updateGrantedStatus(pane: .accessibility, isGranted: true)
+        }
         if allGranted {
             stopPolling()
         }
     }
 
-    func requestScreenRecording() {
-        hasTriggeredScreenRecordingFlow = true
-        guard let capture = coordinator?.captureServices.screenCapture else { return }
-        Task { @MainActor [weak self] in
-            guard let self else { return }
-            let granted = await capture.requestScreenRecordingPermission()
-            self.screenRecordingGranted = granted
-            if self.allGranted {
-                self.stopPolling()
-            }
-        }
-    }
-
-    func requestAccessibility() {
-        guard let capture = coordinator?.captureServices.screenCapture else { return }
-        accessibilityGranted = capture.requestAccessibilityPermission(prompt: true)
-        if allGranted {
-            stopPolling()
-        }
-    }
-
+    /// Single-step Screen Recording flow:
+    /// 1) Jump directly to System Settings -> Privacy & Security -> Screen & System Audio Recording,
+    /// 2) Show the floating draggable `JiestHelper.app` guide dock directly underneath the apps list.
     func openScreenRecordingSettings() {
-        hasTriggeredScreenRecordingFlow = true
-        guard !UIRuntimeEnvironment.isUnitTestHost,
-              let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture") else {
-            return
+        waitingForScreenRecording = true
+        screenRecordingProbeCounter = 0
+
+        if !UIRuntimeEnvironment.isUnitTestHost {
+            SystemSettingsNavigator.open(.screenRecording)
+            dragDockController.show(
+                for: .screenRecording,
+                targetAppURL: HelperProcessSupervisor.shared.dragTargetAppURL,
+                isGranted: screenRecordingGranted
+            )
         }
-        NSWorkspace.shared.open(url)
+        startPolling()
     }
 
+    /// Single-step Accessibility flow:
+    /// 1) Jump directly to System Settings -> Privacy & Security -> Accessibility,
+    /// 2) Show the floating draggable `JiestHelper.app` guide dock directly underneath the apps list.
     func openAccessibilitySettings() {
-        guard !UIRuntimeEnvironment.isUnitTestHost,
-              let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility") else {
-            return
+        waitingForAccessibility = true
+
+        if !UIRuntimeEnvironment.isUnitTestHost {
+            SystemSettingsNavigator.open(.accessibility)
+            dragDockController.show(
+                for: .accessibility,
+                targetAppURL: HelperProcessSupervisor.shared.dragTargetAppURL,
+                isGranted: accessibilityGranted
+            )
         }
-        NSWorkspace.shared.open(url)
+        startPolling()
     }
 
+    /// Fallback relaunch only used when `JiestHelper.app` is unavailable (e.g. standalone dev binary).
     func relaunchApp() {
         guard !UIRuntimeEnvironment.isUnitTestHost else { return }
         let bundleURL = Bundle.main.bundleURL
@@ -158,7 +215,7 @@ final class PermissionOnboardingViewModel: ObservableObject {
 
 @MainActor
 final class PermissionOnboardingWindowController: NSWindowController, NSWindowDelegate {
-    static let defaultContentSize = NSSize(width: 480, height: 436)
+    static let defaultContentSize = NSSize(width: 492, height: 424)
 
     let viewModel: PermissionOnboardingViewModel
     private var languageCancellable: AnyCancellable?
@@ -216,7 +273,7 @@ final class PermissionOnboardingWindowController: NSWindowController, NSWindowDe
 
     @available(*, unavailable)
     required init?(coder: NSCoder) {
-        fatalError("init(coder:) has not been implemented")
+        fatalError("init(coder:) is not supported")
     }
 
     func updateLocalizedWindowTitle() {
@@ -234,6 +291,7 @@ final class PermissionOnboardingWindowController: NSWindowController, NSWindowDe
 
     func windowWillClose(_ notification: Notification) {
         viewModel.stopPolling()
+        viewModel.dismissDragDock()
     }
 }
 
@@ -253,10 +311,14 @@ private struct PermissionOnboardingView: View {
                 VStack(alignment: .leading, spacing: 2) {
                     Text(L10n.tr("permissions.header_title"))
                         .font(.system(size: 15, weight: .semibold))
-                    Text(L10n.tr("permissions.header_subtitle"))
-                        .font(.system(size: 11.5))
-                        .foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
+                    Text(
+                        viewModel.usesHelperSubprocess
+                            ? L10n.tr("permissions.header_subtitle_helper", viewModel.helperAppDisplayName)
+                            : L10n.tr("permissions.header_subtitle")
+                    )
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
                 }
                 Spacer(minLength: 4)
                 if viewModel.allGranted {
@@ -274,10 +336,11 @@ private struct PermissionOnboardingView: View {
                 title: L10n.tr("permissions.screen_recording.title"),
                 description: L10n.tr("permissions.screen_recording.description"),
                 isGranted: viewModel.screenRecordingGranted,
-                showRelaunch: true,
-                emphasizeRelaunch: viewModel.hasTriggeredScreenRecordingFlow,
-                relaunchHint: viewModel.hasTriggeredScreenRecordingFlow ? L10n.tr("permissions.screen_recording.relaunch_hint") : nil,
-                onRequest: { viewModel.requestScreenRecording() },
+                isWaiting: viewModel.waitingForScreenRecording,
+                waitingHint: viewModel.usesHelperSubprocess
+                    ? L10n.tr("permissions.screen_recording.helper_waiting_hint", viewModel.helperAppDisplayName)
+                    : L10n.tr("permissions.screen_recording.relaunch_hint"),
+                showFallbackRelaunch: !viewModel.usesHelperSubprocess && viewModel.waitingForScreenRecording,
                 onOpenSettings: { viewModel.openScreenRecordingSettings() },
                 onRelaunch: { viewModel.relaunchApp() }
             )
@@ -286,10 +349,9 @@ private struct PermissionOnboardingView: View {
                 title: L10n.tr("permissions.accessibility.title"),
                 description: L10n.tr("permissions.accessibility.description"),
                 isGranted: viewModel.accessibilityGranted,
-                showRelaunch: false,
-                emphasizeRelaunch: false,
-                relaunchHint: nil,
-                onRequest: { viewModel.requestAccessibility() },
+                isWaiting: viewModel.waitingForAccessibility,
+                waitingHint: L10n.tr("permissions.accessibility.helper_waiting_hint", viewModel.helperAppDisplayName),
+                showFallbackRelaunch: false,
                 onOpenSettings: { viewModel.openAccessibilitySettings() },
                 onRelaunch: nil
             )
@@ -323,7 +385,14 @@ private struct PermissionOnboardingView: View {
                     viewModel.refreshStatus()
                 }
                 .controlSize(.regular)
+                .disabled(viewModel.isRestartingHelper)
                 .fixedSize()
+
+                if viewModel.isRestartingHelper {
+                    ProgressView()
+                        .controlSize(.small)
+                        .padding(.leading, 4)
+                }
 
                 Spacer()
 
@@ -342,14 +411,13 @@ private struct PermissionOnboardingView: View {
         title: String,
         description: String,
         isGranted: Bool,
-        showRelaunch: Bool,
-        emphasizeRelaunch: Bool,
-        relaunchHint: String?,
-        onRequest: @escaping () -> Void,
+        isWaiting: Bool,
+        waitingHint: String,
+        showFallbackRelaunch: Bool,
         onOpenSettings: @escaping () -> Void,
         onRelaunch: (() -> Void)?
     ) -> some View {
-        VStack(alignment: .leading, spacing: 7) {
+        VStack(alignment: .leading, spacing: 8) {
             HStack {
                 Text(title)
                     .font(.system(size: 13, weight: .semibold))
@@ -374,42 +442,37 @@ private struct PermissionOnboardingView: View {
                 .fixedSize(horizontal: false, vertical: true)
 
             if !isGranted {
-                if let relaunchHint {
-                    Text(relaunchHint)
-                        .font(.system(size: 10.5))
-                        .foregroundStyle(Color.orange)
-                        .fixedSize(horizontal: false, vertical: true)
+                if isWaiting {
+                    HStack(spacing: 6) {
+                        Image(systemName: "hand.draw")
+                            .font(.system(size: 11))
+                            .foregroundStyle(Color.accentColor)
+                        Text(waitingHint)
+                            .font(.system(size: 10.5))
+                            .foregroundStyle(Color.accentColor)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
                 }
 
                 HStack(spacing: 8) {
-                    if emphasizeRelaunch {
-                        Button(L10n.tr("permissions.action.request"), action: onRequest)
+                    Button(L10n.tr("permissions.action.open_settings_guide"), action: onOpenSettings)
+                        .controlSize(.small)
+                        .buttonStyle(.borderedProminent)
+                        .fixedSize()
+
+                    if showFallbackRelaunch, let onRelaunch {
+                        Button(L10n.tr("permissions.action.relaunch"), action: onRelaunch)
                             .controlSize(.small)
                             .buttonStyle(.bordered)
                             .fixedSize()
-                    } else {
-                        Button(L10n.tr("permissions.action.request"), action: onRequest)
-                            .controlSize(.small)
-                            .buttonStyle(.borderedProminent)
-                            .fixedSize()
                     }
+                }
+            } else {
+                HStack(spacing: 8) {
                     Button(L10n.tr("permissions.action.open_settings"), action: onOpenSettings)
                         .controlSize(.small)
                         .buttonStyle(.bordered)
                         .fixedSize()
-                    if showRelaunch, let onRelaunch {
-                        if emphasizeRelaunch {
-                            Button(L10n.tr("permissions.action.relaunch"), action: onRelaunch)
-                                .controlSize(.small)
-                                .buttonStyle(.borderedProminent)
-                                .fixedSize()
-                        } else {
-                            Button(L10n.tr("permissions.action.relaunch"), action: onRelaunch)
-                                .controlSize(.small)
-                                .buttonStyle(.bordered)
-                                .fixedSize()
-                        }
-                    }
                 }
             }
         }
@@ -420,7 +483,10 @@ private struct PermissionOnboardingView: View {
         )
         .overlay(
             RoundedRectangle(cornerRadius: BSTheme.cornerRadiusMedium, style: .continuous)
-                .strokeBorder(Color.primary.opacity(0.1), lineWidth: 1)
+                .strokeBorder(
+                    isWaiting && !isGranted ? Color.accentColor.opacity(0.4) : Color.primary.opacity(0.1),
+                    lineWidth: 1
+                )
         )
     }
 }

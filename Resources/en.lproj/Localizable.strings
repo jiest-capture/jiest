@@ -175,6 +175,7 @@
 // MARK: - Global Hotkey Actions
 "hotkey_action.capture_fullscreen" = "Fullscreen screenshot";
 "hotkey_action.capture_area" = "Area screenshot";
+"preferences.hotkeys.capture_area_hint" = "Click to capture window, ⌃/⌘+Click to stack windows, drag to select area";
 "hotkey_action.capture_active_window" = "Active window screenshot";
 "hotkey_action.capture_any_window" = "Any window screenshot";
 "hotkey_action.capture_scrolling_down" = "Scrolling screenshot (Down)";
@@ -292,7 +293,7 @@
 "menubar.tooltip" = "Jiest — Left-click for menu, Right-click for Library";
 "menubar.completed" = "Completed";
 "menubar.capture_fullscreen" = "Capture Fullscreen";
-"menubar.capture_area" = "Capture Area";
+"menubar.capture_area" = "Capture Area / Window";
 "menubar.repeat_area" = "Repeat Area";
 "menubar.capture_active_window" = "Capture Active Window";
 "menubar.capture_any_window" = "Capture Any Window";
@@ -324,7 +325,7 @@
 "library.title" = "Library";
 "library.item_count_singular" = "%d item";
 "library.item_count_plural" = "%d items";
-"library.tooltip.area_capture" = "Area Capture";
+"library.tooltip.area_capture" = "Capture Area / Window";
 "library.tooltip.fullscreen_capture" = "Fullscreen Capture";
 "library.tooltip.active_window" = "Active Window";
 "library.tooltip.any_window" = "Any Window";
@@ -773,8 +774,10 @@
 // MARK: - Capture Overlays & HUDs
 "capture_hud.slow_tag" = "⌘ Slow";
 "capture_hud.area.window_hint" = "Click: Capture Window  ·  Space: Area Mode  ·  Esc: Cancel";
-"capture_hud.area.advanced_hint" = "Drag: Select  ·  L: Loupe  ·  Z: 10× Zoom  ·  ⌘: Slow  ·  Shift: Square  ·  Space: Window  ·  P: %@  ·  Esc: Cancel";
-"capture_hud.area.legacy_hint" = "Drag: Select (Live)  ·  Shift: Square  ·  Space: Window  ·  P: %@  ·  Esc: Cancel";
+"capture_hud.area.advanced_hint" = "Click: Window  ·  ⌃/⌘+Click: Stack Windows  ·  Drag: Area  ·  Tab: Cycle Windows  ·  L: Loupe  ·  Z: 10× Zoom  ·  ⌘+Drag: Slow  ·  Shift: Square  ·  Space: Toggle Window Frame  ·  P: %@  ·  Esc: Cancel";
+"capture_hud.area.legacy_hint" = "Click: Window  ·  ⌃/⌘+Click: Stack Windows  ·  Drag: Area (Live)  ·  Tab: Cycle Windows  ·  Shift: Square  ·  Space: Toggle Window Frame  ·  P: %@  ·  Esc: Cancel";
+"capture_hud.area.advanced_hint_no_window" = "Drag: Select  ·  L: Loupe  ·  Z: 10× Zoom  ·  ⌘: Slow  ·  Shift: Square  ·  P: %@  ·  Esc: Cancel";
+"capture_hud.area.legacy_hint_no_window" = "Drag: Select (Live)  ·  Shift: Square  ·  P: %@  ·  Esc: Cancel";
 "capture_hud.window_picker.hint" = "Click window to capture  ·  ⌃/⌘+Click: Multi-select  ·  Tab: Cycle  ·  Esc: Cancel";
 "capture_hud.window_picker.multi_hint" = "Multi-select (%d)  ·  Click: Add/Remove  ·  Return: Capture  ·  ⌫: Undo Last  ·  Esc: Cancel";
 "capture_hud.window_picker.confirm_button" = "Capture (%d) ↵";
@@ -1224,3 +1227,19 @@
 "preferences.editor.compact_menu" = "Use compact menu bar layout";
 "preferences.portability.export" = "Export Preferences JSON…";
 "preferences.portability.import" = "Import Preferences JSON…";
+
+/* Companion Helper & Permission Drag Dock */
+"permissions.header_subtitle_helper" = "Permissions are handled by %@ in the background, so granting access won't restart Jiest.";
+"permissions.action.open_settings_guide" = "Open Settings & Drag Guide";
+"permissions.screen_recording.helper_waiting_hint" = "Drag %@ into the list in System Settings (or toggle it on). Jiest will refresh the background helper automatically without restarting this window.";
+"permissions.accessibility.helper_waiting_hint" = "Drag %@ into the Accessibility list in System Settings (or toggle it on). Changes take effect automatically.";
+"permissions.microphone.title" = "Microphone";
+"permissions.automation.title" = "Automation";
+"permissions.drag_dock.title" = "Grant %@ Permission";
+"permissions.drag_dock.subtitle" = "Drag %@ into the list above, then toggle it on.";
+"permissions.drag_dock.drag_me" = "Drag into list ↑";
+"permissions.drag_dock.chip_tooltip" = "Drag %@ directly into the System Settings apps list";
+"permissions.drag_dock.reveal_in_finder" = "Show in Finder";
+"permissions.drag_dock.granted_title" = "%@ Granted";
+"permissions.drag_dock.granted_subtitle" = "All set — closing automatically.";
+
