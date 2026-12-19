@@ -87,8 +87,11 @@ open .build/DerivedData/Build/Products/Debug/Jiest.app
 # Sign and install to /Applications/Jiest.app (auto-detects Keychain identity or falls back to ad-hoc)
 ./scripts/install.sh
 
-# Clean Release build, strip debug symbols, and package into a compressed DMG (outputs to .build/dist/)
+# Clean Release build for both Apple Silicon (arm64) and Intel (x86_64), strip debug symbols, and package DMGs into .build/dist/
 ./scripts/package-dmg.sh
+
+# Package a single architecture (arm64, x86_64/x64, or universal)
+./scripts/package-dmg.sh --arch x86_64
 
 # Package with Apple notarization (requires pre-configured notarytool keychain profile)
 ./scripts/package-dmg.sh --notarize-profile <keychain-profile>

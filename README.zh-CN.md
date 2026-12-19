@@ -87,8 +87,11 @@ open .build/DerivedData/Build/Products/Debug/Jiest.app
 # 签名并安装至 /Applications/Jiest.app（自动探测钥匙串证书，无则回退 ad-hoc）
 ./scripts/install.sh
 
-# 从头清理编译 Release、剥离调试符号并打包为压缩 DMG（默认输出到 .build/dist/）
+# 从头清理编译 Apple Silicon (arm64) 与 Intel (x86_64) Release 版本、剥离调试符号并打包为压缩 DMG（默认输出到 .build/dist/）
 ./scripts/package-dmg.sh
+
+# 仅打包单个架构（arm64、x86_64/x64 或 universal）
+./scripts/package-dmg.sh --arch x86_64
 
 # 附带 Apple 公证（需预先配置 notarytool 钥匙串凭据）
 ./scripts/package-dmg.sh --notarize-profile <keychain-profile>
