@@ -434,19 +434,24 @@ public struct CaptureResult: Sendable, Identifiable {
     public let metadata: CaptureMetadata
     /// Editable annotations layered on top of `image` (e.g. area quick-markup or auto-redaction regions).
     public let initialAnnotations: [Annotation]
+    public let quickAction: AreaQuickAction?
+    /// Only complete frames were retained. Require the user to review the partial capture.
+    public var scrollingTimedOut = false
 
     public init(
         id: UUID = UUID(),
         image: CGImage,
         scaleFactor: CGFloat = 2.0,
         metadata: CaptureMetadata = CaptureMetadata(),
-        initialAnnotations: [Annotation] = []
+        initialAnnotations: [Annotation] = [],
+        quickAction: AreaQuickAction? = nil
     ) {
         self.id = id
         self.image = image
         self.scaleFactor = max(scaleFactor, 1.0)
         self.metadata = metadata
         self.initialAnnotations = initialAnnotations
+        self.quickAction = quickAction
     }
 
     public var pixelSize: CGSize {

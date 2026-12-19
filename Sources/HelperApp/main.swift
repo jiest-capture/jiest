@@ -30,16 +30,12 @@ final class HelperAppDelegate: NSObject, NSApplicationDelegate {
 
     private func startParentWatchdogIfNeeded() {
         guard let parentPID, parentPID > 1 else { return }
-        parentWatchdogTask = Task.detached(priority: .utility) {
-            while !Task.isCancelled {
-                try? await Task.sleep(for: .seconds(2))
-                if Darwin.kill(parentPID, 0) != 0 && errno == ESRCH {
-                    await MainActor.run {
-                        NSApp.terminate(nil)
-                    }
-                    return
-                }
-            }
+        parentWatchdogTask = Task.detached(priority: .utility) { [server] in
+            await HelperParentWatchdog.run(
+                parentIsGone: { Darwin.kill(parentPID, 0) != 0 && errno == ESRCH },
+                shutdown: { await server.shutdown() },
+                terminate: { NSApp.terminate(nil) }
+            )
         }
     }
 }

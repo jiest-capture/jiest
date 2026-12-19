@@ -17,6 +17,10 @@ final class HelperIPCServer: @unchecked Sendable {
         self.socketPath = socketPath
     }
 
+    func shutdown() async {
+        await engine.shutdown()
+    }
+
     func start() {
         lock.lock()
         if isRunning {

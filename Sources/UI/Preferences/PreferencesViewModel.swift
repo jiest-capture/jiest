@@ -98,12 +98,12 @@ enum PreferencesSidebarGroup: String, CaseIterable, Identifiable, Hashable {
         case .capture, .recording: return .captureAndRecording
         case .saveAndExport: return .saveAndNaming
         case .hotkeys: return .hotkeys
-        case .advanced: return .automationAndAdvanced
+        case .privacy, .advanced: return .automationAndAdvanced
         }
     }
 }
 
-// MARK: - 4-Tab Preferences ViewModel (`SPEC §13`)
+// MARK: - Preferences ViewModel
 
 @MainActor
 final class PreferencesViewModel: ObservableObject {
@@ -160,6 +160,7 @@ final class PreferencesViewModel: ObservableObject {
     @Published var libraryIndexStats: LibraryIndexStats = LibraryIndexStats()
     @Published var automationRules: [CaptureAutomationRule] = []
     @Published var editingAutomationRule: CaptureAutomationRule? = nil
+    @Published var editingCustomRedactionRule: CustomRedactionRule?
 
     // Hotkeys — Live conflict diagnostics, one-click unbind & tutorial sheet state
     @Published var registrationStatuses: [HotkeyAction: HotkeyRegistrationStatus] = [:]
@@ -451,6 +452,76 @@ final class PreferencesViewModel: ObservableObject {
 
     func cancelEditingAutomationRule() {
         editingAutomationRule = nil
+    }
+
+    // MARK: - Privacy and redaction
+
+    static let maxCustomRedactionRules = 50
+    static let maxCustomSensitiveKeywords = 200
+    static let maxCustomKeywordLength = 64
+
+    func startCreatingCustomRedactionRule() {
+        editingCustomRedactionRule = CustomRedactionRule(name: "", pattern: "")
+    }
+
+    func startEditingCustomRedactionRule(_ rule: CustomRedactionRule) {
+        editingCustomRedactionRule = rule
+    }
+
+    @discardableResult
+    func saveCustomRedactionRule(_ rule: CustomRedactionRule) -> Bool {
+        guard rule.patternValidationError == nil else { return false }
+        var rules = preferencesStore.preferences.customRedactionRules
+        var trimmed = rule
+        trimmed.name = rule.name.trimmingCharacters(in: .whitespacesAndNewlines)
+        trimmed.pattern = rule.pattern.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let index = rules.firstIndex(where: { $0.id == rule.id }) {
+            rules[index] = trimmed
+        } else {
+            guard rules.count < Self.maxCustomRedactionRules else { return false }
+            rules.append(trimmed)
+        }
+        mutate { $0.customRedactionRules = rules }
+        editingCustomRedactionRule = nil
+        return true
+    }
+
+    func cancelEditingCustomRedactionRule() {
+        editingCustomRedactionRule = nil
+    }
+
+    func toggleCustomRedactionRule(id: UUID) {
+        mutate { preferences in
+            guard let index = preferences.customRedactionRules.firstIndex(where: { $0.id == id }) else { return }
+            preferences.customRedactionRules[index].isEnabled.toggle()
+        }
+    }
+
+    func deleteCustomRedactionRule(id: UUID) {
+        mutate { $0.customRedactionRules.removeAll { $0.id == id } }
+    }
+
+    func applyCustomSensitiveKeywords(_ raw: String) -> (applied: Int, removed: Int) {
+        var normalized: [String] = []
+        var seen = Set<String>()
+        var removed = 0
+        for line in raw.split(whereSeparator: \.isNewline) {
+            let word = line.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !word.isEmpty else { continue }
+            guard normalized.count < Self.maxCustomSensitiveKeywords,
+                  word.count <= Self.maxCustomKeywordLength,
+                  seen.insert(word.lowercased()).inserted else {
+                removed += 1
+                continue
+            }
+            normalized.append(word)
+        }
+        mutate { $0.customSensitiveKeywords = normalized }
+        return (normalized.count, removed)
+    }
+
+    func clearCustomSensitiveKeywords() {
+        mutate { $0.customSensitiveKeywords = [] }
     }
 
     // MARK: - Global preference search

@@ -300,3 +300,22 @@ private struct RecordingControlHUDView: View {
         .overlay(Capsule().strokeBorder(Color.white.opacity(0.2), lineWidth: 1))
     }
 }
+
+enum RecordingExitChoice {
+    case save, keep, discard
+
+    @MainActor static func ask() -> Self {
+        NSApp.activate(ignoringOtherApps: true)
+        let alert = NSAlert()
+        alert.messageText = L10n.tr("recording.exit.title")
+        alert.informativeText = L10n.tr("recording.exit.detail")
+        alert.addButton(withTitle: L10n.tr("recording.exit.save")).keyEquivalent = "\r"
+        alert.addButton(withTitle: L10n.tr("recording.exit.keep")).keyEquivalent = "\u{1b}"
+        alert.addButton(withTitle: L10n.tr("recording.exit.discard")).hasDestructiveAction = true
+        switch alert.runModal() {
+        case .alertFirstButtonReturn: return .save
+        case .alertThirdButtonReturn: return .discard
+        default: return .keep
+        }
+    }
+}

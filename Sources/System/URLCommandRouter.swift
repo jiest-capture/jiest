@@ -15,7 +15,7 @@ import Foundation
 /// - `jiest://load/clipboard`
 /// - `jiest://load/file` (optional `?path=/abs/path.png`)
 /// - `jiest://uploads`
-/// - `jiest://settings` (optional `?tab=general|saveAndExport|hotkeys|advanced`)
+/// - `jiest://settings` (optional `?tab=general|capture|recording|editor|saveAndExport|hotkeys|privacy|advanced`)
 /// - `jiest://settings/scrolling/manual/enable`
 /// - `jiest://settings/scrolling/manual/disable`
 ///

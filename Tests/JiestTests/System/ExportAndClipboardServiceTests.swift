@@ -138,6 +138,19 @@ final class ExportAndClipboardServiceTests: XCTestCase {
         XCTAssertEqual(noExtTarget.format, .jpeg)
     }
 
+    func testDefaultTestPasteboardIsPrivateAndRespectsExplicitInjection() {
+        let board = UIRuntimeEnvironment.pasteboard
+        guard board.name != .general else { return XCTFail("Tests must isolate the system clipboard") }
+        defer { board.clearContents() }
+        let defaultService = ExportAndClipboardService(
+            imageEncoding: tools.imageEncoding, imageProcessing: tools.imageProcessing
+        )
+        defaultService.copyTextToClipboard("Default")
+        service.copyTextToClipboard("Injected")
+        XCTAssertEqual(board.string(forType: .string), "Default")
+        XCTAssertEqual(isolatedPasteboard.string(forType: .string), "Injected")
+    }
+
     func testCopyImageWritesPNGAndTIFFWithAccurateDPIAndRespects1xDownscale() throws {
         let image = makeTestImage(width: 200, height: 100)
         var prefs = AppPreferences()

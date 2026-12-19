@@ -548,7 +548,9 @@ final class HotkeyConflictServiceTests: XCTestCase {
         let manager = GlobalHotkeyManager(backend: DiagnosticMockCarbonBackend(), conflictService: service)
 
         let presets = manager.probeMacOSScreenshotShortcuts()
-        XCTAssertEqual(presets.map(\.id), [28, 29, 30, 31, 184])
+        // ID 184 still conflicts, but the removed captureAnyWindow action has no takeover preset.
+        XCTAssertEqual(presets.map(\.id), [28, 29, 30, 31])
+        guard presets.count == 4 else { return }
 
         XCTAssertTrue(presets[0].isSystemEnabled)
         XCTAssertEqual(presets[0].combo, KeyCombo(keyCode: UInt32(kVK_ANSI_3), modifiers: [.command, .shift]))
@@ -566,19 +568,20 @@ final class HotkeyConflictServiceTests: XCTestCase {
         XCTAssertFalse(presets[3].isSystemEnabled)
         XCTAssertNil(presets[3].conflict)
 
-        XCTAssertTrue(presets[4].isSystemEnabled)
-        XCTAssertEqual(presets[4].combo, KeyCombo(keyCode: UInt32(kVK_ANSI_5), modifiers: [.command, .shift]))
-        XCTAssertNotNil(presets[4].conflict)
+        let panel = KeyCombo(keyCode: UInt32(kVK_ANSI_5), modifiers: [.command, .shift])
+        XCTAssertEqual(service.detectSystemConflicts(for: panel).first?.symbolicHotKeyID, 184)
 
         // Unbinding preset 30 updates subsequent probe cleanly.
         if let conflict30 = presets[2].conflict {
             let result = await manager.unbindSystemConflict(conflict30)
             if case .success = result {
                 let updated = manager.probeMacOSScreenshotShortcuts()
+                XCTAssertEqual(updated.map(\.id), [28, 29, 30, 31])
+                guard updated.count == 4 else { return }
                 XCTAssertFalse(updated[2].isSystemEnabled)
                 XCTAssertNil(updated[2].conflict)
                 XCTAssertTrue(updated[0].isSystemEnabled)
-                XCTAssertTrue(updated[4].isSystemEnabled)
+                XCTAssertEqual(service.detectSystemConflicts(for: panel).first?.symbolicHotKeyID, 184)
             } else {
                 XCTFail("Expected .success unbinding preset 30")
             }

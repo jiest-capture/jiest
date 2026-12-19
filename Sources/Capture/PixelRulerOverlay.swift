@@ -102,7 +102,7 @@ internal final class PixelRulerOverlayCoordinator {
     }
 
     func run() async -> PixelMeasurement? {
-        guard !layers.isEmpty else { return nil }
+        guard !CaptureRuntimeEnvironment.isUnitTestHost, !layers.isEmpty else { return nil }
         return await withCheckedContinuation { continuation in
             self.continuation = continuation
             self.present()
@@ -115,13 +115,11 @@ internal final class PixelRulerOverlayCoordinator {
 
     private func present() {
         previousFrontmostApp = CaptureRuntimeEnvironment.capturePreviousFrontmostApp()
-        if !CaptureRuntimeEnvironment.isUnitTestHost {
-            cursorQuartz = CaptureCoordinateConverter.appKitToQuartz(
-                point: NSEvent.mouseLocation,
-                primaryDisplayHeight: primaryDisplayHeight
-            )
-            recomputeDetectedBounds()
-        }
+        cursorQuartz = CaptureCoordinateConverter.appKitToQuartz(
+            point: NSEvent.mouseLocation,
+            primaryDisplayHeight: primaryDisplayHeight
+        )
+        recomputeDetectedBounds()
         installMonitors()
         CaptureRuntimeEnvironment.activateAppForInteractiveOverlay()
         var focusLayer = layers.first
@@ -166,7 +164,7 @@ internal final class PixelRulerOverlayCoordinator {
     }
 
     fileprivate func updateCursorFromLiveMouse() {
-        guard !isFinished else { return }
+        guard !isFinished, !CaptureRuntimeEnvironment.isUnitTestHost else { return }
         let rawQuartz = CaptureCoordinateConverter.appKitToQuartz(
             point: NSEvent.mouseLocation,
             primaryDisplayHeight: primaryDisplayHeight

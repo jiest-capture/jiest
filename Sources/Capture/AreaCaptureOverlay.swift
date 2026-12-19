@@ -280,7 +280,7 @@ internal final class AreaCaptureOverlayCoordinator {
         allowWindowSwitch: Bool = true,
         confirmBeforeFinish: Bool = false,
         enableSmartElementDetection: Bool = false,
-        initialModifierFlags: NSEvent.ModifierFlags = NSEvent.modifierFlags,
+        initialModifierFlags: NSEvent.ModifierFlags = CaptureRuntimeEnvironment.isUnitTestHost ? [] : NSEvent.modifierFlags,
         escapeCarbonBackend: (any EscapeCarbonHotKeyBackend)? = nil,
         showQuickActionBar: Bool = true,
         onQuickAction: (@MainActor (CGRect, AreaQuickAction) -> Void)? = nil
@@ -483,6 +483,10 @@ internal final class AreaCaptureOverlayCoordinator {
             updateHoveredWindow(at: cursorQuartz)
         }
 
+        escapeKeyMonitor.start { [weak self] in
+            self?.complete(with: .cancelled)
+        }
+        guard !CaptureRuntimeEnvironment.isUnitTestHost else { return }
         installEventMonitors()
 
         CaptureRuntimeEnvironment.activateAppForInteractiveOverlay()
@@ -503,8 +507,7 @@ internal final class AreaCaptureOverlayCoordinator {
                       NSEvent.pressedMouseButtons == 0 else {
                     continue
                 }
-                if !CaptureRuntimeEnvironment.isUnitTestHost,
-                   (!NSApp.isActive || !self.layers.contains(where: { $0.window.isKeyWindow })) {
+                if !NSApp.isActive || !self.layers.contains(where: { $0.window.isKeyWindow }) {
                     CaptureRuntimeEnvironment.activateAppForInteractiveOverlay()
                     self.focusFocusLayerOnly()
                 }
@@ -535,11 +538,6 @@ internal final class AreaCaptureOverlayCoordinator {
     }
 
     private func installEventMonitors() {
-        // Bind dedicated ESC listener immediately upon entering Area Capture.
-        escapeKeyMonitor.start { [weak self] in
-            self?.complete(with: .cancelled)
-        }
-
         let mask: NSEvent.EventTypeMask = [
             .mouseMoved,
             .leftMouseDown,
@@ -1595,7 +1593,8 @@ internal final class AreaCaptureOverlayCoordinator {
     }
 
     private func currentHardwareMouseQuartz() -> CGPoint {
-        CaptureCoordinateConverter.appKitToQuartz(
+        guard !CaptureRuntimeEnvironment.isUnitTestHost else { return lastRawMouseQuartz }
+        return CaptureCoordinateConverter.appKitToQuartz(
             point: NSEvent.mouseLocation,
             primaryDisplayHeight: primaryDisplayHeight
         )
@@ -2067,7 +2066,8 @@ internal final class AreaCaptureOverlayCoordinator {
             cursorQuartz = rawQuartz
             lastRawMouseQuartz = rawQuartz
         }
-        if let activeLayer = layers.first(where: { $0.display.frame.contains(rawQuartz) }),
+        if !CaptureRuntimeEnvironment.isUnitTestHost,
+           let activeLayer = layers.first(where: { $0.display.frame.contains(rawQuartz) }),
            !activeLayer.window.isKeyWindow {
             activeLayer.window.makeKeyAndOrderFront(nil)
             activeLayer.window.makeFirstResponder(activeLayer.view)

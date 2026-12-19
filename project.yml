@@ -8,6 +8,11 @@ options:
   groupSortPosition: top
   defaultConfig: Debug
 
+configs:
+  Debug: debug
+  TestOptimized: debug
+  Release: release
+
 settings:
   base:
     SWIFT_VERSION: "6.0"
@@ -27,6 +32,12 @@ settings:
   configs:
     Debug:
       SWIFT_OPTIMIZATION_LEVEL: "-Onone"
+      ENABLE_TESTABILITY: YES
+      ONLY_ACTIVE_ARCH: YES
+    TestOptimized:
+      SWIFT_OPTIMIZATION_LEVEL: "-O"
+      SWIFT_COMPILATION_MODE: wholemodule
+      SWIFT_ACTIVE_COMPILATION_CONDITIONS: "$(inherited) DEBUG JIEST_OPTIMIZED_TESTS"
       ENABLE_TESTABILITY: YES
       ONLY_ACTIVE_ARCH: YES
     Release:
@@ -130,7 +141,7 @@ schemes:
     run:
       config: Debug
     test:
-      config: Debug
+      config: TestOptimized
       targets:
         - JiestTests
     profile:

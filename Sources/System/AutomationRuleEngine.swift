@@ -10,6 +10,9 @@ public final class AutomationRuleEngine {
     public init(rulesFileURL: URL? = nil) {
         if let rulesFileURL {
             self.rulesFileURL = rulesFileURL
+        } else if UIRuntimeEnvironment.isUnitTestHost {
+            self.rulesFileURL = FileManager.default.temporaryDirectory
+                .appendingPathComponent("jiest-rules-\(UUID().uuidString).json")
         } else {
             let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
                 ?? URL(fileURLWithPath: NSTemporaryDirectory())
@@ -56,42 +59,21 @@ public final class AutomationRuleEngine {
         return matched
     }
 
-    /// Executes matched rules on a captured image, returning the (possibly auto-redacted) image
-    /// and list of executed action descriptions.
-    @discardableResult
-    public func execute(
-        rules matchedRules: [CaptureAutomationRule],
-        image: CGImage,
-        scaleFactor: CGFloat,
-        metadata: CaptureMetadata,
+    // Check all privacy rules before any external action, regardless of rule order.
+    func executeOutputs(
+        rules matchedRules: [CaptureAutomationRule], rendered: CaptureResult,
         coordinator: any AppCoordinating
-    ) async -> CGImage {
-        var workingImage = image
+    ) {
+        let workingImage = rendered.image
+        let scaleFactor = rendered.scaleFactor
+        let metadata = rendered.metadata
         let prefs = coordinator.preferencesStore.preferences
 
         for rule in matchedRules {
             for action in rule.actions {
                 switch action {
                 case .autoRedact:
-                    let customPatterns = prefs.customRedactionRules.filter { $0.isEnabled }.map { $0.pattern }
-                    if let regions = try? await coordinator.toolsServices.ocr.detectSensitiveRegions(
-                        in: workingImage,
-                        config: prefs.autoRedactionConfig,
-                        primaryLanguage: prefs.primaryOCRLanguage,
-                        customRegexPatterns: customPatterns,
-                        customKeywords: []
-                    ), !regions.isEmpty {
-                        let boxes = regions.map { $0.imageBoundingBox }
-                        if let redacted = try? coordinator.toolsServices.imageProcessing.applyTextConceal(
-                            to: workingImage,
-                            textBoxes: boxes,
-                            mode: prefs.autoRedactionConfig.concealMode,
-                            intensity: prefs.autoRedactionConfig.concealIntensity
-                        ) {
-                            workingImage = redacted
-                        }
-                    }
-
+                    continue
                 case .saveToFolder(let path):
                     let expanded = (path as NSString).expandingTildeInPath
                     let folderURL = URL(fileURLWithPath: expanded, isDirectory: true)
@@ -124,7 +106,5 @@ public final class AutomationRuleEngine {
                 }
             }
         }
-
-        return workingImage
     }
 }

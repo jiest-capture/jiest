@@ -53,6 +53,7 @@ public extension CanvasRendering {
 public protocol CanvasSessionControlling: AnyObject {
     var sessionID: UUID { get }
     var document: ScreenshotDocument { get }
+    func setOutputBlocked(_ blocked: Bool)
     var activeTool: ToolType { get set }
     var currentStyle: AnnotationStyle { get set }
     var selectedAnnotationID: UUID? { get set }

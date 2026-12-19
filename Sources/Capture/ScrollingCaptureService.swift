@@ -2,10 +2,6 @@ import AppKit
 import CoreGraphics
 import Foundation
 
-/// Production `@MainActor` implementation of `ScrollingCaptureServicing` (SPEC §2.6).
-/// Supports downward and upward (reverse) scrolling, Auto mode (`CGEvent` scroll wheel ticks at
-/// `options.scrollingSpeedLevel` 0...3 with automatic bottom/top unchanged detection and
-/// `scrollingMaxHeight` clamping) AND Manual mode (continuous frame stitching while user scrolls).
 @MainActor
 internal final class ScrollingCaptureService: ScrollingCaptureServicing {
     private let preferencesStore: PreferencesStore
@@ -13,31 +9,125 @@ internal final class ScrollingCaptureService: ScrollingCaptureServicing {
     private let presentInteractiveUI: Bool
     private let autoStepIntervalOverride: TimeInterval?
     private let manualPollIntervalSeconds: TimeInterval
+    private let frameBudget: Duration
+    private let onFrameProcessing: (@Sendable (Int) -> Void)?
+    private var active: Run?
+    var isCapturing: Bool { active != nil }
 
-    private(set) var isCapturing: Bool = false
+    @MainActor
+    private final class Run {
+        var worker = ScrollingCaptureWorker()
+        let notify: @Sendable (ScrollingCaptureState) -> Void
+        var selector: AreaCaptureOverlayCoordinator?
+        var hud: ScrollingCaptureHUDOverlay?
+        var capturingFrames = false
+        var hasFrame = false
+        var assembling = false
+        var finish = false
+        var cancelled = false
+        var restart = false
+        var switchToManual = false
+        var toggleMode = false
+        var undo = false
+        var paused = false
+        private var cancelStep: (() -> Void)?
+        private var preview: Task<Void, Never>?
+        private var nextPreview = ContinuousClock.now
+        private(set) var revision = 0
 
-    private var finishRequested: Bool = false
-    private var cancelRequested: Bool = false
-    private var restartRequested: Bool = false
-    private var switchToManualRequested: Bool = false
-    private var toggleModeRequested: Bool = false
-    private var undoLastFrameRequested: Bool = false
-    private var isPaused: Bool = false
-    private var activeSelectionOverlay: AreaCaptureOverlayCoordinator?
-    private var activeHUD: ScrollingCaptureHUDOverlay?
+        init(notify: @escaping @Sendable (ScrollingCaptureState) -> Void) {
+            self.notify = notify
+        }
+
+        func check() throws {
+            guard !cancelled, !Task.isCancelled else { throw CancellationError() }
+        }
+
+        func step<T: Sendable>(
+            deadline: ContinuousClock.Instant? = nil,
+            _ operation: @escaping @MainActor () async throws -> T
+        ) async throws -> T {
+            try check()
+            let version = revision
+            let pending = ScrollingCaptureStep<T>()
+            cancelStep = { pending.cancel() }
+            defer { cancelStep = nil }
+            let value = try await pending.run(deadline: deadline, operation: operation)
+            try check()
+            guard version == revision else { throw CancellationError() }
+            if let deadline, ContinuousClock.now >= deadline { throw ScrollingStitchError.timedOut }
+            return value
+        }
+
+        func sleep(seconds: TimeInterval) async throws {
+            guard seconds > 0 else { return }
+            try await step { try await Task.sleep(for: .seconds(seconds)) }
+        }
+
+        func interrupt() {
+            guard capturingFrames, !assembling, hasFrame || restart else { return }
+            revision += 1
+            if restart || undo { preview?.cancel() }
+            cancelStep?()
+        }
+
+        func dismiss() {
+            cancelStep?()
+            preview?.cancel()
+            selector?.cancel()
+            selector = nil
+            hud?.dismiss()
+            hud = nil
+        }
+
+        func report(_ snapshot: ScrollingImageStitcher, maxHeight: Int, manual: Bool, changed: Bool) {
+            notify(.capturing(frameCount: snapshot.frameCount, stitchedPixelHeight: snapshot.currentHeight,
+                              maxHeight: maxHeight, isManual: manual))
+            guard changed, let hud, !cancelled else { return }
+            let width = snapshot.width
+            let height = snapshot.currentHeight
+            let count = snapshot.frameCount
+            hud.update(widthPixels: width, heightPixels: height, frameCount: count, maxHeight: maxHeight)
+            preview?.cancel()
+            let due = nextPreview
+            preview = Task(priority: .utility) { [weak self, weak hud, worker] in
+                do {
+                    if due > .now { try await Task.sleep(until: due, clock: .continuous) }
+                    try Task.checkCancellation()
+                    self?.nextPreview = .now.advanced(by: .milliseconds(250))
+                    let image = try await worker.preview(snapshot)
+                    try Task.checkCancellation()
+                    hud?.update(widthPixels: width, heightPixels: height, frameCount: count,
+                                maxHeight: maxHeight, previewImage: image)
+                } catch {
+                    // A slow or superseded preview must not fail the capture.
+                }
+            }
+        }
+
+        func beginAssembly() {
+            assembling = true
+            preview?.cancel()
+            notify(.stitching)
+        }
+    }
 
     init(
         preferencesStore: PreferencesStore,
         backend: any ScreenCaptureBackend = LiveScreenCaptureBackend(),
         presentInteractiveUI: Bool = true,
         autoStepIntervalOverride: TimeInterval? = nil,
-        manualPollIntervalSeconds: TimeInterval = 0.12
+        manualPollIntervalSeconds: TimeInterval = 0.12,
+        frameBudget: Duration = ScrollingCaptureWorker.defaultFrameBudget,
+        onFrameProcessing: (@Sendable (Int) -> Void)? = nil
     ) {
         self.preferencesStore = preferencesStore
         self.backend = backend
         self.presentInteractiveUI = presentInteractiveUI
         self.autoStepIntervalOverride = autoStepIntervalOverride
         self.manualPollIntervalSeconds = max(0.005, manualPollIntervalSeconds)
+        self.frameBudget = frameBudget
+        self.onFrameProcessing = onFrameProcessing
     }
 
     func startScrollingCapture(
@@ -46,598 +136,354 @@ internal final class ScrollingCaptureService: ScrollingCaptureServicing {
         options: CaptureOptions,
         onStateChange: @escaping @Sendable (ScrollingCaptureState) -> Void
     ) async throws -> CaptureResult {
-        // Guard against overlapping runs cleanly.
-        if isCapturing {
-            cancelScrollingCapture()
+        guard active == nil else { throw JiestError.captureCancelled }
+        let run = Run(notify: onStateChange)
+        active = run
+        defer {
+            if active === run {
+                active = nil
+                run.dismiss()
+            }
         }
-
-        let permissions = backend.checkPermissions()
-        guard permissions.screenRecordingGranted else {
-            onStateChange(.failed(JiestError.screenRecordingPermissionDenied.localizedDescription))
-            throw JiestError.screenRecordingPermissionDenied
-        }
-
-        let fellBackToManualNoAccessibility = !options.manualScrollingMode && !permissions.accessibilityGranted
-
-        // Step 1: Resolve scrollable target region (interactive selection if `rect == nil`).
-        let targetRect: CGRect
-        if let providedRect = rect {
-            let standardized = providedRect.standardized
-            guard standardized.width >= 8, standardized.height >= 8 else {
-                onStateChange(.failed(JiestError.invalidCaptureRect.localizedDescription))
-                throw JiestError.invalidCaptureRect
-            }
-            targetRect = standardized
-        } else {
-            guard presentInteractiveUI else {
-                onStateChange(.cancelled)
-                throw JiestError.captureCancelled
-            }
-            onStateChange(.selectingArea)
-            let displays = try await backend.availableDisplays()
-            guard !displays.isEmpty else {
-                onStateChange(.failed(JiestError.noDisplayAvailable.localizedDescription))
-                throw JiestError.noDisplayAvailable
-            }
-
-            let prefs = preferencesStore.preferences
-            let selector = AreaCaptureOverlayCoordinator(
-                mode: .legacy,
-                displays: displays,
-                frozenSnapshots: [],
-                availableWindows: [],
-                primaryDisplayHeight: backend.primaryDisplayHeight(),
-                initialMouseQuartz: backend.currentMouseLocationQuartz(),
-                unit: prefs.measurementUnit,
-                colorFormat: prefs.defaultColorFormat,
-                allowWindowSwitch: false,
-                showQuickActionBar: false
-            )
-            activeSelectionOverlay = selector
-            let outcome = await selector.run()
-            activeSelectionOverlay = nil
-
-            switch outcome {
-            case .rect(let selectedRect), .quickAction(let selectedRect, _):
-                let standardized = selectedRect.standardized
-                guard standardized.width >= 8, standardized.height >= 8 else {
-                    onStateChange(.failed(JiestError.invalidCaptureRect.localizedDescription))
-                    throw JiestError.invalidCaptureRect
-                }
-                targetRect = standardized
-                try? await Task.sleep(for: .milliseconds(35))
-            case .window(let win):
-                targetRect = win.frame.standardized
-                try? await Task.sleep(for: .milliseconds(35))
-            case .windows(let wins):
-                guard let first = wins.first else {
-                    onStateChange(.cancelled)
+        return try await withTaskCancellationHandler {
+            do {
+                let result = try await capture(run, direction: direction, rect: rect, options: options)
+                try run.check()
+                onStateChange(.completed)
+                return result
+            } catch {
+                if run.cancelled || Task.isCancelled || error is CancellationError || (error as? JiestError) == .captureCancelled {
+                    cancel(run)
                     throw JiestError.captureCancelled
                 }
-                targetRect = wins.dropFirst().reduce(first.frame.standardized) { $0.union($1.frame.standardized) }
-                try? await Task.sleep(for: .milliseconds(35))
+                if case ScrollingStitchError.timedOut = error {
+                    let failure = JiestError.scrollingCaptureFailed(L10n.tr("error.scrolling_timeout"))
+                    onStateChange(.failed(failure.localizedDescription))
+                    throw failure
+                }
+                onStateChange(.failed(error.localizedDescription))
+                throw error
+            }
+        } onCancel: {
+            Task { @MainActor [weak self] in self?.cancel(run) }
+        }
+    }
+
+    private func selectTarget(_ run: Run, rect: CGRect?) async throws -> CGRect {
+        let region: CGRect
+        if let rect {
+            region = rect.standardized
+        } else {
+            guard presentInteractiveUI else { throw JiestError.captureCancelled }
+            run.notify(.selectingArea)
+            let displays = try await run.step(deadline: .now.advanced(by: .seconds(10))) { [backend] in
+                try await backend.availableDisplays()
+            }
+            guard !displays.isEmpty else { throw JiestError.noDisplayAvailable }
+            let prefs = preferencesStore.preferences
+            let selector = AreaCaptureOverlayCoordinator(
+                mode: .legacy, displays: displays, frozenSnapshots: [], availableWindows: [],
+                primaryDisplayHeight: backend.primaryDisplayHeight(),
+                initialMouseQuartz: backend.currentMouseLocationQuartz(),
+                unit: prefs.measurementUnit, colorFormat: prefs.defaultColorFormat,
+                allowWindowSwitch: false, showQuickActionBar: false
+            )
+            run.selector = selector
+            let outcome = await selector.run()
+            run.selector = nil
+            try run.check()
+            switch outcome {
+            case .rect(let selectedRect), .quickAction(let selectedRect, _):
+                region = selectedRect.standardized
+            case .window(let window):
+                region = window.frame.standardized
+            case .windows(let windows):
+                guard let first = windows.first else { throw JiestError.captureCancelled }
+                region = windows.dropFirst().reduce(first.frame.standardized) { $0.union($1.frame.standardized) }
             case .cancelled:
-                onStateChange(.cancelled)
                 throw JiestError.captureCancelled
             }
+            try await run.sleep(seconds: 0.035)
         }
+        guard region.width >= 8, region.height >= 8 else { throw JiestError.invalidCaptureRect }
+        return region
+    }
 
-        isCapturing = true
-        finishRequested = false
-        cancelRequested = false
-        restartRequested = false
-        switchToManualRequested = false
-        toggleModeRequested = false
-        undoLastFrameRequested = false
-        isPaused = false
-
-        var isManualMode = options.manualScrollingMode || fellBackToManualNoAccessibility
-        var excludedWindowIDs: Set<CGWindowID> = []
-        var hudOverlay: ScrollingCaptureHUDOverlay?
-
-        if presentInteractiveUI {
-            let displays = (try? await backend.availableDisplays()) ?? []
-            let owningDisplay = CaptureCoordinateConverter.displayIntersectingMost(
-                quartzRect: targetRect,
-                displays: displays
-            ) ?? displays.first
-            let displayFrame = owningDisplay?.frame ?? CGRect(x: 0, y: 0, width: 1440, height: 900)
-
-            let hud = ScrollingCaptureHUDOverlay(
-                targetRectQuartz: targetRect,
-                displayFrameQuartz: displayFrame,
-                primaryDisplayHeight: backend.primaryDisplayHeight(),
-                direction: direction,
-                isManual: isManualMode,
-                maxHeight: options.scrollingMaxHeight,
-                onStopOrDone: { [weak self] in
-                    self?.finishScrollingCapture()
-                },
-                onCancel: { [weak self] in
-                    self?.cancelScrollingCapture()
-                },
-                onRestart: { [weak self] in
-                    self?.requestRestartScrollingCapture()
-                },
-                onToggleMode: { [weak self] in
-                    self?.requestToggleScrollingMode()
-                },
-                onTogglePause: { [weak self] in
-                    self?.requestTogglePauseScrolling()
-                },
-                onUndoLastFrame: { [weak self] in
-                    self?.requestUndoLastFrame()
-                }
-            )
-            activeHUD = hud
-            hudOverlay = hud
-            hud.show()
-            if fellBackToManualNoAccessibility {
-                hud.showStatusBanner(
-                    message: L10n.tr("capture_hud.scrolling.fallback_manual_accessibility"),
-                    isWarning: true
-                )
-            }
-            for wid in hud.excludedWindowIDs {
-                excludedWindowIDs.insert(wid)
+    private func showHUD(
+        _ run: Run, target: CGRect, direction: ScrollDirection, manual: Bool, fallback: Bool, maxHeight: Int
+    ) async throws -> Set<CGWindowID> {
+        guard presentInteractiveUI else { return [] }
+        let displays = try await run.step(deadline: .now.advanced(by: .seconds(10))) { [backend] in
+            (try? await backend.availableDisplays()) ?? []
+        }
+        let display = CaptureCoordinateConverter.displayIntersectingMost(quartzRect: target, displays: displays) ?? displays.first
+        func control(_ action: @escaping @MainActor (ScrollingCaptureService) -> Void) -> @MainActor () -> Void {
+            { [weak self, weak run] in
+                guard let self, let run, self.active === run else { return }
+                action(self)
             }
         }
-
-        defer {
-            hudOverlay?.dismiss()
-            if activeHUD === hudOverlay {
-                activeHUD = nil
-            }
-            isCapturing = false
-        }
-
-        // Step 2: Capture initial frame and initialize stitcher.
-        let initialCapture = try await backend.captureScreenRect(
-            targetRect,
-            includeCursor: false,
-            excludeSelfWindows: options.excludeSelfWindows,
-            additionalExcludedWindowIDs: excludedWindowIDs
+        let hud = ScrollingCaptureHUDOverlay(
+            targetRectQuartz: target,
+            displayFrameQuartz: display?.frame ?? CGRect(x: 0, y: 0, width: 1440, height: 900),
+            primaryDisplayHeight: backend.primaryDisplayHeight(),
+            direction: direction, isManual: manual, maxHeight: maxHeight,
+            onStopOrDone: control { $0.finishScrollingCapture() },
+            onCancel: control { $0.cancelScrollingCapture() },
+            onRestart: control { $0.requestRestartScrollingCapture() },
+            onToggleMode: control { $0.requestToggleScrollingMode() },
+            onTogglePause: control { $0.requestTogglePauseScrolling() },
+            onUndoLastFrame: control { $0.requestUndoLastFrame() }
         )
+        run.hud = hud
+        hud.show()
+        if fallback { warnManual(run) }
+        return Set(hud.excludedWindowIDs)
+    }
 
+    private func warnManual(_ run: Run) {
+        run.hud?.showStatusBanner(
+            message: L10n.tr("capture_hud.scrolling.fallback_manual_accessibility"), isWarning: true
+        )
+    }
+
+    private func capture(
+        _ run: Run, direction: ScrollDirection, rect: CGRect?, options: CaptureOptions
+    ) async throws -> CaptureResult {
+        let permissions = try await run.step(deadline: .now.advanced(by: .seconds(10))) { [backend] in
+            await backend.scrollingPermissions()
+        }
+        guard permissions.screenRecordingGranted else { throw JiestError.screenRecordingPermissionDenied }
+        let target = try await selectTarget(run, rect: rect)
+        try run.check()
+        let fallback = !options.manualScrollingMode && !permissions.accessibilityGranted
+        var manual = options.manualScrollingMode || fallback
+        let maxHeight = options.scrollingMaxHeight
+        let excluded = try await showHUD(run, target: target, direction: direction, manual: manual,
+                                        fallback: fallback, maxHeight: maxHeight)
         let horizontal = direction == .right
-        func orient(_ image: CGImage) -> CGImage {
-            guard horizontal else { return image }
-            return CaptureImageTransform.rotated90Clockwise(image) ?? image
-        }
-        var stitcher = ScrollingImageStitcher(
-            direction: horizontal ? .down : direction,
-            maxHeight: options.scrollingMaxHeight
-        )
-        let initOutcome = stitcher.append(frame: orient(initialCapture.image))
-        updateHUD(
-            hudOverlay,
-            stitcher: stitcher,
-            heightPixels: stitcher.currentHeight,
-            maxHeight: options.scrollingMaxHeight,
-            includePreview: true
-        )
-        onStateChange(
-            .capturing(
-                frameCount: stitcher.frameCount,
-                stitchedPixelHeight: stitcher.currentHeight,
-                maxHeight: options.scrollingMaxHeight,
-                isManual: isManualMode
-            )
-        )
-
-        if case .reachedMaxHeight = initOutcome {
-            finishRequested = true
-        }
-
-        // Step 3: Auto or Manual frame acquisition + live stitching loop.
-        let scrollCenter = CGPoint(x: targetRect.midX, y: targetRect.midY)
-        let autoInterval = autoStepIntervalOverride ?? options.scrollingStepIntervalSeconds
-
-        var consecutiveUnchanged = 0
-        var consecutiveNoOverlap = 0
-        let maxAutoSteps = 400
-
-        var stepCounter = 0
-        while !finishRequested && !cancelRequested && !Task.isCancelled {
-            if switchToManualRequested {
-                switchToManualRequested = false
-                if !isManualMode {
-                    isManualMode = true
-                    hudOverlay?.setManualMode(true)
-                    onStateChange(
-                        .capturing(
-                            frameCount: stitcher.frameCount,
-                            stitchedPixelHeight: stitcher.currentHeight,
-                            maxHeight: options.scrollingMaxHeight,
-                            isManual: true
-                        )
-                    )
-                }
-            }
-
-            if toggleModeRequested {
-                toggleModeRequested = false
-                if isManualMode {
-                    if backend.checkPermissions().accessibilityGranted {
-                        isManualMode = false
-                        consecutiveUnchanged = 0
-                        consecutiveNoOverlap = 0
-                        hudOverlay?.setManualMode(false)
-                        hudOverlay?.clearStatusBanner()
+        let empty = ScrollingImageStitcher(direction: horizontal ? .down : direction, maxHeight: maxHeight)
+        var snapshot = empty
+        var displayID: CGDirectDisplayID?
+        var scale: CGFloat = 1
+        var unchanged = 0
+        var noOverlap = 0
+        var autoSteps = 0
+        var timedOut = false
+        var nextProcessing = ContinuousClock.now
+        run.capturingFrames = true
+        while !run.finish || !run.hasFrame {
+            try run.check()
+            let version = run.revision
+            do {
+                if run.switchToManual || run.toggleMode {
+                    let wantsManual = run.switchToManual || !manual
+                    run.switchToManual = false
+                    run.toggleMode = false
+                    if wantsManual {
+                        manual = true
                     } else {
-                        hudOverlay?.showStatusBanner(
-                            message: L10n.tr("capture_hud.scrolling.fallback_manual_accessibility"),
-                            isWarning: true
-                        )
+                        let current = try await run.step(deadline: .now.advanced(by: .seconds(10))) { [backend] in
+                            await backend.scrollingPermissions()
+                        }
+                        if current.accessibilityGranted {
+                            manual = false
+                            run.hud?.clearStatusBanner()
+                        } else { warnManual(run) }
                     }
-                } else {
-                    isManualMode = true
-                    hudOverlay?.setManualMode(true)
+                    unchanged = 0
+                    noOverlap = 0
+                    run.hud?.setManualMode(manual)
+                    if run.hasFrame { run.report(snapshot, maxHeight: maxHeight, manual: manual, changed: false) }
                 }
-                onStateChange(
-                    .capturing(
-                        frameCount: stitcher.frameCount,
-                        stitchedPixelHeight: stitcher.currentHeight,
-                        maxHeight: options.scrollingMaxHeight,
-                        isManual: isManualMode
-                    )
-                )
-            }
 
-            if undoLastFrameRequested {
-                undoLastFrameRequested = false
-                if stitcher.undoLastAcceptedFrame() {
-                    consecutiveUnchanged = 0
-                    consecutiveNoOverlap = 0
-                    hudOverlay?.clearStatusBanner()
-                    updateHUD(
-                        hudOverlay,
-                        stitcher: stitcher,
-                        heightPixels: stitcher.currentHeight,
-                        maxHeight: options.scrollingMaxHeight,
-                        includePreview: true
-                    )
-                    onStateChange(
-                        .capturing(
-                            frameCount: stitcher.frameCount,
-                            stitchedPixelHeight: stitcher.currentHeight,
-                            maxHeight: options.scrollingMaxHeight,
-                            isManual: isManualMode
+                if run.undo {
+                    run.undo = false
+                    if snapshot.canUndo {
+                        snapshot = try await run.step(deadline: .now.advanced(by: frameBudget)) { [worker = run.worker, snapshot] in
+                            try await worker.undo(snapshot)
+                        }
+                        unchanged = 0
+                        noOverlap = 0
+                        run.hud?.clearStatusBanner()
+                        run.report(snapshot, maxHeight: maxHeight, manual: manual, changed: true)
+                    }
+                }
+
+                let reset = !run.hasFrame || run.restart
+                if run.paused && !reset {
+                    try await run.sleep(seconds: 60)
+                    continue
+                }
+                if !reset {
+                    if manual {
+                        try await run.sleep(seconds: manualPollIntervalSeconds)
+                    } else {
+                        autoSteps += 1
+                        if autoSteps > 400 { break }
+                        let delta = computeScrollWheelDeltaPixels(
+                            viewportHeightPoints: horizontal ? target.width : target.height,
+                            direction: direction, reverseScrollDirection: options.scrollingReverseDirection,
+                            scrollableBodyRatio: snapshot.effectiveScrollableBodyRatio,
+                            isInitialStep: snapshot.frameCount <= 1
                         )
-                    )
-                }
-            }
-
-            if isPaused {
-                try await sleepResponsive(seconds: 0.08)
-                continue
-            }
-
-            if restartRequested {
-                restartRequested = false
-                consecutiveUnchanged = 0
-                consecutiveNoOverlap = 0
-                stepCounter = 0
-                let freshCapture = try await backend.captureScreenRect(
-                    targetRect,
-                    includeCursor: false,
-                    excludeSelfWindows: options.excludeSelfWindows,
-                    additionalExcludedWindowIDs: excludedWindowIDs
-                )
-                stitcher = ScrollingImageStitcher(
-                    direction: horizontal ? .down : direction,
-                    maxHeight: options.scrollingMaxHeight
-                )
-                let restartOutcome = stitcher.append(frame: orient(freshCapture.image))
-                updateHUD(
-                    hudOverlay,
-                    stitcher: stitcher,
-                    heightPixels: stitcher.currentHeight,
-                    maxHeight: options.scrollingMaxHeight,
-                    includePreview: true
-                )
-                onStateChange(
-                    .capturing(
-                        frameCount: stitcher.frameCount,
-                        stitchedPixelHeight: stitcher.currentHeight,
-                        maxHeight: options.scrollingMaxHeight,
-                        isManual: isManualMode
-                    )
-                )
-                if case .reachedMaxHeight = restartOutcome {
-                    finishRequested = true
-                }
-                continue
-            }
-
-            if isManualMode {
-                try await sleepResponsive(seconds: manualPollIntervalSeconds)
-                if finishRequested || cancelRequested || Task.isCancelled { break }
-                if restartRequested { continue }
-
-                let nextCapture = try await backend.captureScreenRect(
-                    targetRect,
-                    includeCursor: false,
-                    excludeSelfWindows: options.excludeSelfWindows,
-                    additionalExcludedWindowIDs: excludedWindowIDs
-                )
-                let outcome = stitcher.append(frame: orient(nextCapture.image))
-                switch outcome {
-                case .stitched(_, let totalHeight):
-                    consecutiveNoOverlap = 0
-                    hudOverlay?.clearStatusBanner()
-                    updateHUD(
-                        hudOverlay,
-                        stitcher: stitcher,
-                        heightPixels: totalHeight,
-                        maxHeight: options.scrollingMaxHeight,
-                        includePreview: true
-                    )
-                    onStateChange(
-                        .capturing(
-                            frameCount: stitcher.frameCount,
-                            stitchedPixelHeight: totalHeight,
-                            maxHeight: options.scrollingMaxHeight,
-                            isManual: true
-                        )
-                    )
-                case .reachedMaxHeight(let totalHeight):
-                    hudOverlay?.clearStatusBanner()
-                    updateHUD(
-                        hudOverlay,
-                        stitcher: stitcher,
-                        heightPixels: totalHeight,
-                        maxHeight: options.scrollingMaxHeight,
-                        includePreview: true
-                    )
-                    onStateChange(
-                        .capturing(
-                            frameCount: stitcher.frameCount,
-                            stitchedPixelHeight: totalHeight,
-                            maxHeight: options.scrollingMaxHeight,
-                            isManual: true
-                        )
-                    )
-                    finishRequested = true
-                case .noOverlapFound:
-                    consecutiveNoOverlap += 1
-                    hudOverlay?.showStatusBanner(
-                        message: L10n.tr("capture_hud.scrolling.no_overlap_warning"),
-                        isWarning: true
-                    )
-                case .unchanged, .initialized:
-                    break
-                }
-            } else {
-                // Auto mode: synthesize scroll wheel ticks and wait for scroll settle.
-                stepCounter += 1
-                if stepCounter > maxAutoSteps {
-                    break
+                        let interval = autoStepIntervalOverride ?? options.scrollingStepIntervalSeconds
+                        let center = CGPoint(x: target.midX, y: target.midY)
+                        for (index, part) in [delta / 2, delta - delta / 2].enumerated() {
+                            let posted = try await run.step(deadline: .now.advanced(by: .seconds(3))) { [backend] in
+                                await backend.postScrollingEvent(
+                                    at: center, deltaPixelsX: horizontal ? part : 0, deltaPixelsY: horizontal ? 0 : part
+                                )
+                            }
+                            guard posted else {
+                                manual = true
+                                run.hud?.setManualMode(true)
+                                warnManual(run)
+                                run.report(snapshot, maxHeight: maxHeight, manual: true, changed: false)
+                                break
+                            }
+                            if index == 0, interval >= 0.05 { try await run.sleep(seconds: min(0.03, interval * 0.2)) }
+                        }
+                        if manual { continue }
+                        try await run.sleep(seconds: interval)
+                    }
                 }
 
-                let stepDelta = computeScrollWheelDeltaPixels(
-                    viewportHeightPoints: targetRect.height,
-                    direction: direction,
-                    reverseScrollDirection: options.scrollingReverseDirection,
-                    scrollableBodyRatio: stitcher.effectiveScrollableBodyRatio,
-                    isInitialStep: stitcher.frameCount <= 1
-                )
-                let firstHalf = stepDelta / 2
-                let secondHalf = stepDelta - firstHalf
-                if direction == .right {
-                    _ = backend.postScrollWheelEvent(at: scrollCenter, deltaPixelsX: firstHalf, deltaPixelsY: 0)
-                } else {
-                    _ = backend.postScrollWheelEvent(at: scrollCenter, deltaPixelsY: firstHalf)
-                }
-                if autoInterval >= 0.05 {
-                    try await sleepResponsive(seconds: min(0.03, autoInterval * 0.2))
-                }
-                if finishRequested || cancelRequested || Task.isCancelled { break }
-                if restartRequested || switchToManualRequested || toggleModeRequested || undoLastFrameRequested || isPaused { continue }
-                if direction == .right {
-                    _ = backend.postScrollWheelEvent(at: scrollCenter, deltaPixelsX: secondHalf, deltaPixelsY: 0)
-                } else {
-                    _ = backend.postScrollWheelEvent(at: scrollCenter, deltaPixelsY: secondHalf)
-                }
-
-                try await sleepResponsive(seconds: autoInterval)
-                if finishRequested || cancelRequested || Task.isCancelled { break }
-                if restartRequested || switchToManualRequested || toggleModeRequested || undoLastFrameRequested || isPaused { continue }
-
-                let nextCapture = try await backend.captureScreenRect(
-                    targetRect,
-                    includeCursor: false,
-                    excludeSelfWindows: options.excludeSelfWindows,
-                    additionalExcludedWindowIDs: excludedWindowIDs
-                )
-
-                let outcome = stitcher.append(frame: orient(nextCapture.image))
-                switch outcome {
-                case .stitched(_, let totalHeight):
-                    consecutiveUnchanged = 0
-                    consecutiveNoOverlap = 0
-                    hudOverlay?.clearStatusBanner()
-                    updateHUD(
-                        hudOverlay,
-                        stitcher: stitcher,
-                        heightPixels: totalHeight,
-                        maxHeight: options.scrollingMaxHeight,
-                        includePreview: true
+                let captured = try await run.step(deadline: .now.advanced(by: .seconds(10))) { [backend] in
+                    try await backend.captureScreenRect(
+                        target, includeCursor: false, excludeSelfWindows: options.excludeSelfWindows,
+                        additionalExcludedWindowIDs: excluded
                     )
-                    onStateChange(
-                        .capturing(
-                            frameCount: stitcher.frameCount,
-                            stitchedPixelHeight: totalHeight,
-                            maxHeight: options.scrollingMaxHeight,
-                            isManual: false
-                        )
-                    )
-
+                }
+                // Wheel settle and capture time count towards the idle interval between expensive frames.
+                if !reset, nextProcessing > .now {
+                    try await run.step { [nextProcessing] in
+                        try await Task.sleep(until: nextProcessing, clock: .continuous)
+                    }
+                }
+                let deadline = ContinuousClock.now.advanced(by: frameBudget)
+                let prior = reset ? empty : snapshot
+                let frame = try await run.step(deadline: deadline) { [worker = run.worker, onFrameProcessing] in
+                    try await worker.append(captured.image, to: prior, horizontal: horizontal,
+                                            deadline: deadline, onFrameProcessing: onFrameProcessing)
+                }
+                nextProcessing = .now.advanced(by: frame.elapsed * 0.4)
+                if reset {
+                    guard frame.stitcher.frameCount > 0 else {
+                        throw JiestError.scrollingCaptureFailed(L10n.tr("error.scrolling_stitch_failed"))
+                    }
+                    displayID = captured.displayID
+                    scale = captured.scaleFactor
+                    autoSteps = 0
+                    run.restart = false
+                }
+                snapshot = frame.stitcher
+                run.hasFrame = true
+                switch frame.outcome {
+                case .initialized, .stitched, .reachedMaxHeight:
+                    unchanged = 0
+                    noOverlap = 0
+                    if !reset || !fallback { run.hud?.clearStatusBanner() }
+                    run.report(snapshot, maxHeight: maxHeight, manual: manual, changed: true)
+                    if case .reachedMaxHeight = frame.outcome { run.finish = true }
                 case .unchanged:
-                    consecutiveUnchanged += 1
-                    // SPEC §2.6: stop automatically when two consecutive scroll steps produce zero visual change.
-                    if consecutiveUnchanged >= 2 {
-                        finishRequested = true
-                    }
-
+                    noOverlap = 0
+                    unchanged += 1
+                    if !manual, unchanged >= 2 { run.finish = true }
                 case .noOverlapFound:
-                    consecutiveNoOverlap += 1
-                    hudOverlay?.showStatusBanner(
-                        message: L10n.tr("capture_hud.scrolling.no_overlap_warning"),
-                        isWarning: true
+                    unchanged = 0
+                    noOverlap += 1
+                    run.hud?.showStatusBanner(
+                        message: L10n.tr("capture_hud.scrolling.no_overlap_warning"), isWarning: true
                     )
-                    if consecutiveNoOverlap >= 3 {
+                    if !manual, noOverlap >= 3 {
                         if presentInteractiveUI {
-                            isPaused = true
-                            hudOverlay?.setPaused(true)
+                            run.paused = true
+                            run.hud?.setPaused(true)
                         } else {
-                            finishRequested = true
+                            run.finish = true
                         }
                     }
-
-                case .reachedMaxHeight(let totalHeight):
-                    updateHUD(
-                        hudOverlay,
-                        stitcher: stitcher,
-                        heightPixels: totalHeight,
-                        maxHeight: options.scrollingMaxHeight,
-                        includePreview: true
-                    )
-                    onStateChange(
-                        .capturing(
-                            frameCount: stitcher.frameCount,
-                            stitchedPixelHeight: totalHeight,
-                            maxHeight: options.scrollingMaxHeight,
-                            isManual: false
-                        )
-                    )
-                    finishRequested = true
-
-                case .initialized:
+                }
+            } catch {
+                try run.check()
+                if version != run.revision { continue }
+                if case ScrollingStitchError.timedOut = error, run.hasFrame {
+                    timedOut = true
                     break
                 }
+                throw error
             }
         }
 
-        if cancelRequested || Task.isCancelled {
-            onStateChange(.cancelled)
-            throw JiestError.captureCancelled
+        try run.check()
+        run.beginAssembly()
+        // A cancelled frame may still be inside a system draw. Finish from the immutable committed snapshot.
+        let deadline = ContinuousClock.now.advanced(by: .seconds(10))
+        let image = try await run.step(deadline: deadline) { [snapshot] in
+            try await ScrollingCaptureWorker().assemble(snapshot, horizontal: horizontal, deadline: deadline)
         }
-
-        // Step 4: Assemble final stitched image.
-        onStateChange(.stitching)
-        guard var stitchedImage = stitcher.buildStitchedImage() else {
-            let err = JiestError.scrollingCaptureFailed(L10n.tr("error.scrolling_stitch_failed"))
-            onStateChange(.failed(err.localizedDescription))
-            throw err
-        }
-
-        if horizontal, let restored = CaptureImageTransform.rotated90CounterClockwise(stitchedImage) {
-            stitchedImage = restored
-        }
-
-        onStateChange(.completed)
         let metadata = CaptureMetadata(
             capturedAt: Date(),
-            mode: direction == .down ? .scrollingDown : (direction == .right ? .scrollingRight : .scrollingUp),
-            displayID: initialCapture.displayID,
-            captureRect: targetRect,
-            backingScaleFactor: initialCapture.scaleFactor,
-            isScrollingCapture: true
+            mode: direction == .down ? .scrollingDown : (horizontal ? .scrollingRight : .scrollingUp),
+            displayID: displayID, captureRect: target, backingScaleFactor: scale, isScrollingCapture: true
         )
-        return CaptureResult(
-            image: stitchedImage,
-            scaleFactor: initialCapture.scaleFactor,
-            metadata: metadata
-        )
+        var result = CaptureResult(image: image, scaleFactor: scale, metadata: metadata)
+        result.scrollingTimedOut = timedOut
+        return result
     }
 
     func finishScrollingCapture() {
-        finishRequested = true
+        guard let run = active else { return }
+        run.finish = true
+        run.interrupt()
     }
 
     func requestRestartScrollingCapture() {
-        restartRequested = true
+        guard let run = active, !run.assembling else { return }
+        run.restart = true
+        run.interrupt()
+        run.worker = ScrollingCaptureWorker()
     }
 
     func requestSwitchToManualScrolling() {
-        switchToManualRequested = true
+        guard let run = active else { return }
+        run.switchToManual = true
+        run.interrupt()
     }
 
     func requestToggleScrollingMode() {
-        toggleModeRequested = true
+        guard let run = active else { return }
+        run.toggleMode = true
+        run.interrupt()
     }
 
     func requestTogglePauseScrolling() {
-        isPaused.toggle()
-        activeHUD?.setPaused(isPaused)
+        guard let run = active, !run.assembling else { return }
+        run.paused.toggle()
+        run.hud?.setPaused(run.paused)
+        run.interrupt()
     }
 
     func requestUndoLastFrame() {
-        undoLastFrameRequested = true
+        guard let run = active else { return }
+        run.undo = true
+        run.interrupt()
     }
 
     func cancelScrollingCapture() {
-        cancelRequested = true
-        activeSelectionOverlay?.cancel()
-        activeSelectionOverlay = nil
+        if let active { cancel(active) }
     }
 
-    // MARK: - Helpers
-
-    private func updateHUD(
-        _ hudOverlay: ScrollingCaptureHUDOverlay?,
-        stitcher: ScrollingImageStitcher,
-        heightPixels: Int,
-        maxHeight: Int,
-        includePreview: Bool
-    ) {
-        guard let hudOverlay else { return }
-        let preview: CGImage?
-        if includePreview, let stitched = stitcher.buildStitchedImage() {
-            preview = Self.makePreviewImage(from: stitched, maxDimension: 260)
-        } else {
-            preview = nil
-        }
-        hudOverlay.update(
-            widthPixels: stitcher.width,
-            heightPixels: heightPixels,
-            frameCount: stitcher.frameCount,
-            maxHeight: maxHeight,
-            previewImage: preview
-        )
+    private func cancel(_ run: Run) {
+        guard active === run else { return }
+        active = nil
+        run.cancelled = true
+        run.dismiss()
+        run.notify(.cancelled)
     }
 
-    private static func makePreviewImage(from image: CGImage, maxDimension: Int = 260) -> CGImage? {
-        let srcWidth = image.width
-        let srcHeight = image.height
-        guard srcWidth > 0, srcHeight > 0, maxDimension > 0 else { return nil }
-        let longestEdge = max(srcWidth, srcHeight)
-        if longestEdge <= maxDimension {
-            return image
-        }
-        let scale = Double(maxDimension) / Double(longestEdge)
-        let targetWidth = max(1, Int((Double(srcWidth) * scale).rounded()))
-        let targetHeight = max(1, Int((Double(srcHeight) * scale).rounded()))
-        let colorSpace = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
-        let bitmapInfo = CGBitmapInfo.byteOrder32Big.rawValue | CGImageAlphaInfo.premultipliedLast.rawValue
-        guard let context = CGContext(
-            data: nil,
-            width: targetWidth,
-            height: targetHeight,
-            bitsPerComponent: 8,
-            bytesPerRow: 0,
-            space: colorSpace,
-            bitmapInfo: bitmapInfo
-        ) else {
-            return nil
-        }
-        context.interpolationQuality = .low
-        context.draw(image, in: CGRect(x: 0, y: 0, width: targetWidth, height: targetHeight))
-        return context.makeImage()
-    }
-
-    /// Computes vertical pixel delta for `CGEvent(scrollWheelEvent2Source:units:.pixel)`.
+    /// Computes the active axis delta for `CGEvent(scrollWheelEvent2Source:units:.pixel)`.
     /// Uses a conservative initial step before sticky bar thickness is known and then adapts to the
     /// inner scrollable body height so thick sticky headers/footers always retain generous overlap.
     internal func computeScrollWheelDeltaPixels(
@@ -652,26 +498,11 @@ internal final class ScrollingCaptureService: ScrollingCaptureServicing {
         let fraction: CGFloat = isInitialStep ? 0.32 : (clampedRatio < 0.95 ? 0.42 : 0.45)
         let minStep: CGFloat = clampedRatio < 0.95 ? 40 : (isInitialStep ? 56 : 100)
         let magnitude = Int32(min(420, max(minStep, (effectiveViewport * fraction).rounded())))
-        // Standard macOS pixel wheel: negative delta scrolls content down (reveals lower rows),
-        // positive delta scrolls content up (reveals higher rows).
-        var sign: Int32 = (direction == .down) ? -1 : 1
+        // Negative deltas reveal lower rows on wheel 1 and right-hand columns on wheel 2.
+        var sign: Int32 = direction == .up ? 1 : -1
         if reverseScrollDirection {
             sign = -sign
         }
         return magnitude * sign
-    }
-
-    private func sleepResponsive(seconds: TimeInterval) async throws {
-        let totalMillis = max(1, Int((seconds * 1000.0).rounded()))
-        let chunkMillis = min(35, totalMillis)
-        var elapsed = 0
-        while elapsed < totalMillis {
-            if finishRequested || cancelRequested || restartRequested || switchToManualRequested || toggleModeRequested || undoLastFrameRequested || Task.isCancelled {
-                return
-            }
-            let step = min(chunkMillis, totalMillis - elapsed)
-            try? await Task.sleep(for: .milliseconds(step))
-            elapsed += step
-        }
     }
 }

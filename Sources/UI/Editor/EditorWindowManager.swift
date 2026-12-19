@@ -70,6 +70,11 @@ final class EditorWindowManager: EditorWindowManaging {
             openEditorTabbed(for: document)
             return
         case .singleReuse:
+            if activeSession?.document.outputBlocked == true || activeEditorController?.isSavingToClose == true ||
+               activeEditorController?.window?.attachedSheet != nil {
+                openEditorInNewWindow(for: document)
+                return
+            }
             break
         }
         dismissQuickPreviewThumbnail()
@@ -137,6 +142,7 @@ final class EditorWindowManager: EditorWindowManaging {
             activeEditorController = controller
             if let newWindow = controller.window {
                 host.addTabbedWindow(newWindow, ordered: .above)
+                host.tabGroup?.selectedWindow = newWindow
             }
             controller.presentWindow()
             return
@@ -183,13 +189,16 @@ final class EditorWindowManager: EditorWindowManaging {
             let latestDoc = controller.session.document
             self.coordinator?.uiServices.captureStack.updateDocument(latestDoc)
             let wasActive = (self.activeEditorController === controller)
-            if wasActive {
+            if wasActive || self.system.sessionHistory.allDocuments().contains(where: { $0.id == latestDoc.id }) {
                 self.system.sessionHistory.updateCurrent(latestDoc)
             }
             self.editorControllers.removeAll { $0 === controller }
             self.sessionCancellables.removeValue(forKey: controllerKey)
             if wasActive {
-                self.activeEditorController = self.editorControllers.last
+                let selected = controller.window?.tabGroup?.selectedWindow?.windowController as? EditorWindowController
+                let sibling = controller.tabControllers.first { !$0.isWindowClosed }
+                self.activeEditorController = selected?.isWindowClosed == false
+                    ? selected : (sibling ?? self.editorControllers.last)
                 if let nextActive = self.activeEditorController {
                     self.lastOpenedID = nextActive.session.document.id
                 }

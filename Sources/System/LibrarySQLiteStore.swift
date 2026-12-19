@@ -150,6 +150,15 @@ public actor LibrarySQLiteStore {
         execute(sql: "PRAGMA temp_store = MEMORY;", on: handle)
 
         migrateSchemaIfNeeded(on: handle)
+        // File ownership and exclusions survive OCR index rebuilds.
+        execute(sql: """
+            CREATE TABLE IF NOT EXISTS library_files (
+                file_path TEXT PRIMARY KEY,
+                identity TEXT NOT NULL,
+                managed INTEGER NOT NULL,
+                hidden INTEGER NOT NULL
+            );
+            """, on: handle)
         hardenDatabaseFiles()
 
         self.handleBox = SQLiteHandleBox(handle)
@@ -362,17 +371,63 @@ public actor LibrarySQLiteStore {
 
     // MARK: - CRUD Operations
 
-    public func upsert(_ record: StoredRecord) {
-        guard let db = openIfNeeded() else { return }
+    func fileStates(path: String? = nil) -> [String: LibraryFileState] {
+        guard let db = openIfNeeded() else { return [:] }
+        let sql = "SELECT file_path, identity, managed, hidden FROM library_files"
+            + (path == nil ? ";" : " WHERE file_path = ?;")
+        var statement: OpaquePointer?
+        guard sqlite3_prepare_v2(db, sql, -1, &statement, nil) == SQLITE_OK, let statement else { return [:] }
+        defer { sqlite3_finalize(statement) }
+        if let path { bindText(statement, 1, path) }
+        var states: [String: LibraryFileState] = [:]
+        while sqlite3_step(statement) == SQLITE_ROW {
+            guard let key = columnText(statement, 0), let identity = columnText(statement, 1) else { continue }
+            states[key] = LibraryFileState(
+                identity: identity,
+                managed: sqlite3_column_int(statement, 2) != 0,
+                hidden: sqlite3_column_int(statement, 3) != 0
+            )
+        }
+        return states
+    }
 
-        execute(sql: "BEGIN IMMEDIATE;", on: db)
+    func setFileState(_ state: LibraryFileState, for path: String) throws {
+        guard let db = openIfNeeded() else { throw LibraryRemovalError.storage }
+        let sql = "INSERT OR REPLACE INTO library_files (file_path, identity, managed, hidden) VALUES (?, ?, ?, ?);"
+        var statement: OpaquePointer?
+        guard sqlite3_prepare_v2(db, sql, -1, &statement, nil) == SQLITE_OK, let statement else {
+            throw LibraryRemovalError.storage
+        }
+        defer { sqlite3_finalize(statement) }
+        bindText(statement, 1, path)
+        bindText(statement, 2, state.identity)
+        sqlite3_bind_int(statement, 3, state.managed ? 1 : 0)
+        sqlite3_bind_int(statement, 4, state.hidden ? 1 : 0)
+        guard sqlite3_step(statement) == SQLITE_DONE else { throw LibraryRemovalError.storage }
+    }
+
+    public func upsert(_ record: StoredRecord) {
+        try? upsert(record, fileState: nil)
+    }
+
+    func upsert(_ record: StoredRecord, fileState: LibraryFileState?, replacing expectedID: UUID? = nil) throws {
+        guard let db = openIfNeeded(), execute(sql: "BEGIN IMMEDIATE;", on: db) else {
+            throw LibraryRemovalError.storage
+        }
+        var committed = false
         defer {
-            execute(sql: "COMMIT;", on: db)
+            if !committed { execute(sql: "ROLLBACK;", on: db) }
             hardenWALFilesIfNeeded()
         }
 
-        // Read existing row inside transaction so conflict-preserved fields never wipe search_tokens or tags_plain.
-        let existing = fetchRecordInternal(forPath: record.filePath, includeLayoutBlob: false, on: db)
+        // A path can be reused. Only merge OCR, tags, vectors and sidecar flags for the same file.
+        var existing = fetchRecordInternal(forPath: record.filePath, includeLayoutBlob: false, on: db)
+        if let expectedID, existing?.id != expectedID { throw LibraryRemovalError.changed }
+        if let previous = existing, previous.id != record.id {
+            try deleteCapture(filePath: record.filePath, on: db)
+            existing = nil
+        }
+        if let fileState { try setFileState(fileState, for: record.filePath) }
         let filename = URL(fileURLWithPath: record.filePath).lastPathComponent
         let mergedSourceApp = record.sourceAppName ?? existing?.sourceAppName
         let mergedBundleID = record.sourceBundleID ?? existing?.sourceBundleID
@@ -449,8 +504,14 @@ public actor LibrarySQLiteStore {
             sqlite3_bind_int(stmt, 22, Int32(record.ocrGeneration))
             bindText(stmt, 23, searchTokens)
             bindOptionalText(stmt, 24, mergedOCRDisplayText)
-            sqlite3_step(stmt)
+            let result = sqlite3_step(stmt)
             sqlite3_finalize(stmt)
+            guard result == SQLITE_DONE, execute(sql: "COMMIT;", on: db) else {
+                throw LibraryRemovalError.storage
+            }
+            committed = true
+        } else {
+            throw LibraryRemovalError.storage
         }
     }
 
@@ -723,12 +784,16 @@ public actor LibrarySQLiteStore {
             execute(sql: "COMMIT;", on: db)
             hardenWALFilesIfNeeded()
         }
+        try? deleteCapture(filePath: filePath, on: db)
+    }
+
+    private func deleteCapture(filePath: String, on db: OpaquePointer) throws {
         var stmt: OpaquePointer?
-        if sqlite3_prepare_v2(db, "DELETE FROM captures WHERE file_path = ?;", -1, &stmt, nil) == SQLITE_OK, let stmt {
-            bindText(stmt, 1, filePath)
-            sqlite3_step(stmt)
-            sqlite3_finalize(stmt)
-        }
+        guard sqlite3_prepare_v2(db, "DELETE FROM captures WHERE file_path = ?;", -1, &stmt, nil) == SQLITE_OK,
+              let stmt else { throw LibraryRemovalError.storage }
+        defer { sqlite3_finalize(stmt) }
+        bindText(stmt, 1, filePath)
+        guard sqlite3_step(stmt) == SQLITE_DONE else { throw LibraryRemovalError.storage }
     }
 
     public func deleteVectors(forFilePath filePath: String) {

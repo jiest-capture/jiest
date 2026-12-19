@@ -63,6 +63,19 @@ internal protocol ScreenCaptureBackend: AnyObject {
 
     @discardableResult
     func postScrollWheelEvent(at quartzPoint: CGPoint, deltaPixelsX: Int32, deltaPixelsY: Int32) -> Bool
+
+    func scrollingPermissions() async -> PermissionStatus
+    func postScrollingEvent(at point: CGPoint, deltaPixelsX: Int32, deltaPixelsY: Int32) async -> Bool
+}
+
+extension ScreenCaptureBackend {
+    func scrollingPermissions() async -> PermissionStatus { checkPermissions() }
+
+    func postScrollingEvent(at point: CGPoint, deltaPixelsX: Int32, deltaPixelsY: Int32) async -> Bool {
+        guard !Task.isCancelled else { return false }
+        if deltaPixelsX == 0 { return postScrollWheelEvent(at: point, deltaPixelsY: deltaPixelsY) }
+        return postScrollWheelEvent(at: point, deltaPixelsX: deltaPixelsX, deltaPixelsY: deltaPixelsY)
+    }
 }
 
 /// Resolved target geometry, DPI scale, and fullscreen classification for single-window captures.
@@ -620,10 +633,12 @@ internal final class LiveScreenCaptureBackend: ScreenCaptureBackend {
     }
 
     func requestScreenRecordingPermission() -> Bool {
-        CGRequestScreenCaptureAccess()
+        guard !CaptureRuntimeEnvironment.isUnitTestHost else { return false }
+        return CGRequestScreenCaptureAccess()
     }
 
     func requestAccessibilityPermission(prompt: Bool) -> Bool {
+        guard !CaptureRuntimeEnvironment.isUnitTestHost else { return false }
         // String key avoids Swift 6 strict-concurrency warning on mutable C global `kAXTrustedCheckOptionPrompt`.
         let options = ["AXTrustedCheckOptionPrompt": prompt] as CFDictionary
         return AXIsProcessTrustedWithOptions(options)
@@ -940,7 +955,7 @@ internal final class LiveScreenCaptureBackend: ScreenCaptureBackend {
 
     @discardableResult
     func postScrollWheelEvent(at quartzPoint: CGPoint, deltaPixelsY: Int32) -> Bool {
-        guard AXIsProcessTrusted() else { return false }
+        guard !CaptureRuntimeEnvironment.isUnitTestHost, AXIsProcessTrusted() else { return false }
 
         // Ensure cursor hovers over the scrollable region so macOS dispatches the wheel event to the target view.
         if let moveEvent = CGEvent(
@@ -969,7 +984,7 @@ internal final class LiveScreenCaptureBackend: ScreenCaptureBackend {
 
     @discardableResult
     func postScrollWheelEvent(at quartzPoint: CGPoint, deltaPixelsX: Int32, deltaPixelsY: Int32) -> Bool {
-        guard AXIsProcessTrusted() else { return false }
+        guard !CaptureRuntimeEnvironment.isUnitTestHost, AXIsProcessTrusted() else { return false }
         guard let scrollEvent = CGEvent(
             scrollWheelEvent2Source: nil,
             units: .pixel,

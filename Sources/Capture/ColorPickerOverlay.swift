@@ -89,7 +89,7 @@ internal final class ColorPickerOverlayCoordinator {
     }
 
     func run() async -> ColorSample? {
-        guard !layers.isEmpty else { return nil }
+        guard !CaptureRuntimeEnvironment.isUnitTestHost, !layers.isEmpty else { return nil }
         return await withCheckedContinuation { continuation in
             self.continuation = continuation
             self.present()
@@ -102,12 +102,10 @@ internal final class ColorPickerOverlayCoordinator {
 
     private func present() {
         previousFrontmostApp = CaptureRuntimeEnvironment.capturePreviousFrontmostApp()
-        if !CaptureRuntimeEnvironment.isUnitTestHost {
-            cursorQuartz = CaptureCoordinateConverter.appKitToQuartz(
-                point: NSEvent.mouseLocation,
-                primaryDisplayHeight: primaryDisplayHeight
-            )
-        }
+        cursorQuartz = CaptureCoordinateConverter.appKitToQuartz(
+            point: NSEvent.mouseLocation,
+            primaryDisplayHeight: primaryDisplayHeight
+        )
         installMonitors()
         CaptureRuntimeEnvironment.activateAppForInteractiveOverlay()
         var focusLayer = layers.first
@@ -152,7 +150,7 @@ internal final class ColorPickerOverlayCoordinator {
     }
 
     fileprivate func updateCursorFromLiveMouse() {
-        guard !isFinished else { return }
+        guard !isFinished, !CaptureRuntimeEnvironment.isUnitTestHost else { return }
         let rawQuartz = CaptureCoordinateConverter.appKitToQuartz(
             point: NSEvent.mouseLocation,
             primaryDisplayHeight: primaryDisplayHeight

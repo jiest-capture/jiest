@@ -68,11 +68,11 @@ enum AreaMarkupCompositor {
         lassoLocalPoints: [CGPoint],
         strokes: [AreaOverlayAnnotationStroke],
         roundedRadiusPoints: CGFloat = 16
-    ) -> CGImage {
+    ) throws -> CGImage {
         let width = image.width
         let height = image.height
-        guard width > 1, height > 1 else { return image }
         guard shape != .rectangle || !strokes.isEmpty else { return image }
+        guard shape != .freehandLasso || lassoLocalPoints.count >= 3 else { throw JiestError.invalidCaptureRect }
         guard let ctx = CGContext(
             data: nil,
             width: width,
@@ -82,7 +82,7 @@ enum AreaMarkupCompositor {
             space: CGColorSpaceCreateDeviceRGB(),
             bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
         ) else {
-            return image
+            throw JiestError.imageProcessingFailed(L10n.tr("redact.output_failed"))
         }
 
         let scaleX = CGFloat(width) / max(selectionPointSize.width, 1)
@@ -108,7 +108,7 @@ enum AreaMarkupCompositor {
             )
         }
         if !mosaicPixelRects.isEmpty {
-            let pixelated = mosaicRects(on: ctx.makeImage() ?? image, pixelRects: mosaicPixelRects)
+            let pixelated = try mosaicRects(on: image, pixelRects: mosaicPixelRects)
             ctx.clear(bounds)
             ctx.draw(pixelated, in: bounds)
         }
@@ -127,7 +127,9 @@ enum AreaMarkupCompositor {
                 }
                 mask.closeSubpath()
             }
-            let painted = ctx.makeImage() ?? image
+            guard let painted = ctx.makeImage() else {
+                throw JiestError.imageProcessingFailed(L10n.tr("redact.output_failed"))
+            }
             ctx.clear(bounds)
             ctx.addPath(mask)
             ctx.clip()
@@ -142,11 +144,14 @@ enum AreaMarkupCompositor {
             draw(stroke, scaleX: scaleX, scaleY: scaleY, in: ctx)
         }
         ctx.restoreGState()
-        return ctx.makeImage() ?? image
+        guard let rendered = ctx.makeImage() else {
+            throw JiestError.imageProcessingFailed(L10n.tr("redact.output_failed"))
+        }
+        return rendered
     }
 
-    static func mosaicRects(on image: CGImage, pixelRects: [CGRect], block: Int = 14) -> CGImage {
-        guard !pixelRects.isEmpty, image.width > 1, image.height > 1 else { return image }
+    static func mosaicRects(on image: CGImage, pixelRects: [CGRect], block: Int = 14) throws -> CGImage {
+        guard !pixelRects.isEmpty else { return image }
         guard let ctx = CGContext(
             data: nil,
             width: image.width,
@@ -156,10 +161,12 @@ enum AreaMarkupCompositor {
             space: CGColorSpaceCreateDeviceRGB(),
             bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
         ) else {
-            return image
+            throw JiestError.imageProcessingFailed(L10n.tr("redact.output_failed"))
         }
         ctx.draw(image, in: CGRect(x: 0, y: 0, width: image.width, height: image.height))
-        guard let pixels = ctx.data?.assumingMemoryBound(to: UInt8.self) else { return image }
+        guard let pixels = ctx.data?.assumingMemoryBound(to: UInt8.self) else {
+            throw JiestError.imageProcessingFailed(L10n.tr("redact.output_failed"))
+        }
         let bytesPerRow = ctx.bytesPerRow
         let blockSize = max(4, block)
         for rect in pixelRects {
@@ -215,7 +222,10 @@ enum AreaMarkupCompositor {
                 y += blockSize
             }
         }
-        return ctx.makeImage() ?? image
+        guard let rendered = ctx.makeImage() else {
+            throw JiestError.imageProcessingFailed(L10n.tr("redact.output_failed"))
+        }
+        return rendered
     }
 
     private static func draw(
@@ -322,7 +332,8 @@ enum CaptureImageTransform {
         ) else {
             return nil
         }
-        if clockwise {
+        // Quartz uses a bottom-left origin, so clockwise image rotation needs a negative angle.
+        if !clockwise {
             ctx.translateBy(x: CGFloat(height), y: 0)
             ctx.rotate(by: .pi / 2)
         } else {

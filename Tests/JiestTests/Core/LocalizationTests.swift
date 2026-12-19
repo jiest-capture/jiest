@@ -318,6 +318,9 @@ final class LocalizationTests: XCTestCase {
 
         XCTAssertEqual(L10n.tr("preferences.tab.hotkeys", language: .simplifiedChinese), "快捷键")
         XCTAssertEqual(L10n.tr("preferences.tab.hotkeys", language: .traditionalChinese), "快速鍵")
+        XCTAssertEqual(L10n.tr("preferences.tab.privacy", language: .english), "Privacy")
+        XCTAssertEqual(L10n.tr("preferences.tab.privacy", language: .simplifiedChinese), "隐私与打码")
+        XCTAssertEqual(L10n.tr("preferences.tab.privacy", language: .traditionalChinese), "隱私與遮蔽")
 
         XCTAssertEqual(L10n.tr("hud.copied_to_clipboard", language: .simplifiedChinese), "已复制到剪贴板")
         XCTAssertEqual(L10n.tr("hud.copied_to_clipboard", language: .traditionalChinese), "已複製到剪貼簿")
@@ -360,6 +363,9 @@ final class LocalizationTests: XCTestCase {
             for tab in PreferencesTab.allCases {
                 XCTAssertFalse(tab.displayName.isEmpty)
                 XCTAssertFalse(tab.displayName.hasPrefix("preferences."))
+            }
+            for key in ["editor.redact.select_all", "editor.redact.deselect_all", "editor.redact.scan_now", "editor.redact.rescan"] {
+                XCTAssertNotEqual(L10n.tr(key), key)
             }
             for action in HotkeyAction.allCases {
                 XCTAssertFalse(action.displayName.isEmpty)

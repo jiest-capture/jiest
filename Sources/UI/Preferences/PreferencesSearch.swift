@@ -26,6 +26,7 @@ enum PreferencesSearchCatalog {
         results.append(contentsOf: saveItems())
         results.append(contentsOf: cloudItems())
         results.append(contentsOf: hotkeyItems())
+        results.append(contentsOf: privacyItems())
         results.append(contentsOf: advancedItems())
         return results
     }
@@ -568,11 +569,58 @@ enum PreferencesSearchCatalog {
         return results
     }
 
+    private static func privacyItems() -> [PreferencesSearchItem] {
+        let redaction = L10n.tr("preferences.redaction.section.title")
+        let rules = L10n.tr("preferences.privacy.rules.section.title")
+        let keywords = L10n.tr("preferences.privacy.keywords.section.title")
+        let ruleTerms = ["regex", "regexp", "regular expression", "正则", "正則", "正規表示式"]
+        let keywordTerms = ["keyword", "sensitive words", "敏感词", "敏感詞", "词库", "詞庫", "關鍵字"]
+        var results = [
+            item(
+                "privacy.redaction.auto_on_capture", tab: .privacy, sectionID: "privacy.redaction",
+                section: redaction, title: L10n.tr("preferences.redaction.auto_on_capture"),
+                keywords: ["redact", "auto", "打码", "自动打码", "自动脱敏", "隱私", "隐私", "自動遮蔽"]
+            ),
+            item(
+                "privacy.redaction.mode", tab: .privacy, sectionID: "privacy.redaction",
+                section: redaction, title: L10n.tr("preferences.redaction.conceal_mode"),
+                keywords: ["mosaic", "blur", "erase", "马赛克", "馬賽克", "模糊", "擦除", "脱敏", "遮蔽"]
+            )
+        ]
+        for kind in SensitiveEntityKind.allCases {
+            results.append(
+                item(
+                    "privacy.redaction.\(kind.rawValue)", tab: .privacy, sectionID: "privacy.redaction",
+                    section: redaction, title: kind.displayName,
+                    keywords: ["redact", "privacy", "脱敏", "脫敏", "遮蔽", kind.rawValue]
+                )
+            )
+        }
+        results.append(contentsOf: [
+            item(
+                "privacy.rules.add", tab: .privacy, sectionID: "privacy.rules",
+                section: rules, title: L10n.tr("preferences.privacy.rules.add"), keywords: ruleTerms
+            ),
+            item(
+                "privacy.rules.list", tab: .privacy, sectionID: "privacy.rules",
+                section: rules, title: rules, keywords: ruleTerms
+            ),
+            item(
+                "privacy.keywords.editor", tab: .privacy, sectionID: "privacy.keywords",
+                section: keywords, title: keywords, keywords: keywordTerms
+            ),
+            item(
+                "privacy.keywords.apply", tab: .privacy, sectionID: "privacy.keywords",
+                section: keywords, title: L10n.tr("preferences.privacy.keywords.apply"), keywords: keywordTerms
+            )
+        ])
+        return results
+    }
+
     private static func advancedItems() -> [PreferencesSearchItem] {
         let scrolling = L10n.tr("preferences.advanced.section.scrolling")
         let windowBG = L10n.tr("preferences.advanced.section.window_bg")
         let urlAPI = L10n.tr("preferences.advanced.section.url_api")
-        let redaction = L10n.tr("preferences.redaction.section.title")
         let automation = L10n.tr("preferences.automation.section.title")
         let history = L10n.tr("preferences.advanced.section.history_reset")
         var results: [PreferencesSearchItem] = [
@@ -582,8 +630,6 @@ enum PreferencesSearchCatalog {
             item("advanced.scroll.reverse", tab: .advanced, sectionID: "advanced.scrolling", section: scrolling, title: L10n.tr("preferences.advanced.reverse_scrolling_direction"), keywords: ["reverse", "direction", "反转", "反轉", "方向"]),
             item("advanced.window_bg.hex", tab: .advanced, sectionID: "advanced.window_bg", section: windowBG, title: L10n.tr("preferences.advanced.solid_hex"), keywords: ["hex", "color", "solid", "纯色", "純色", "背景"]),
             item("advanced.deeplink.enable", tab: .advanced, sectionID: "advanced.url_api", section: urlAPI, title: L10n.tr("preferences.advanced.enable_deeplinks"), keywords: ["url", "deeplink", "jiest://", "raycast", "alfred", "链接", "連結"]),
-            item("advanced.redaction.auto_on_capture", tab: .advanced, sectionID: "advanced.redaction", section: redaction, title: "截图后自动打码", keywords: ["redact", "mosaic", "auto", "打码", "自动打码", "脱敏", "自动脱敏", "隐私"]),
-            item("advanced.redaction.mode", tab: .advanced, sectionID: "advanced.redaction", section: redaction, title: "默认脱敏遮罩方式", keywords: ["mosaic", "blur", "erase", "马赛克", "馬賽克", "模糊", "擦除", "脱敏", "脫敏"]),
             item("advanced.automation", tab: .advanced, sectionID: "advanced.automation", section: automation, title: automation, keywords: ["automation", "rule", "workflow", "自动化", "自動化", "规则", "規則"]),
             item("advanced.history_limit", tab: .advanced, sectionID: "advanced.history", section: history, title: L10n.tr("preferences.advanced.history_limit"), keywords: ["history", "session", "历史", "歷史", "上限"]),
             item("advanced.splash", tab: .advanced, sectionID: "advanced.history", section: history, title: L10n.tr("preferences.advanced.dont_show_splash"), keywords: ["splash", "welcome", "欢迎", "歡迎", "启动"]),
@@ -610,18 +656,6 @@ enum PreferencesSearchCatalog {
                     section: urlAPI,
                     title: example.title,
                     keywords: ["deeplink", "url", "jiest://", example.url]
-                )
-            )
-        }
-        for kind in SensitiveEntityKind.allCases {
-            results.append(
-                item(
-                    "advanced.redaction.\(kind.rawValue)",
-                    tab: .advanced,
-                    sectionID: "advanced.redaction",
-                    section: redaction,
-                    title: kind.displayName,
-                    keywords: ["redact", "privacy", "脱敏", "脫敏", kind.rawValue]
                 )
             )
         }

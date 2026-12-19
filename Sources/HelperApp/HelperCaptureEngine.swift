@@ -18,6 +18,10 @@ final class HelperCaptureEngine: @unchecked Sendable {
     private let axBackoffTracker = HelperPIDBackoffTracker()
     private let recorder = HelperScreenRecorder()
 
+    func shutdown() async {
+        await recorder.shutdown()
+    }
+
     func handle(_ request: HelperIPCRequest) async -> HelperIPCResponse {
         do {
             switch request.command {
@@ -121,34 +125,39 @@ final class HelperCaptureEngine: @unchecked Sendable {
             case .isPasswordInputFocused:
                 return HelperIPCResponse(id: request.id, ok: true, payload: .bool(isPasswordInputFocused()))
 
-            case .recordingStart(let startReq):
+            case .recordingBegin(let startReq):
                 try await recorder.start(request: startReq)
-                return HelperIPCResponse(id: request.id, ok: true, payload: .empty)
+                return HelperIPCResponse(id: request.id, ok: true, payload: .recordingStatus(try await recorder.status(startReq.sessionID)))
 
-            case .recordingStatus:
-                let status = await recorder.status()
-                return HelperIPCResponse(id: request.id, ok: true, payload: .recordingStatus(status))
+            case .recordingConfirm(let id):
+                try await recorder.confirm(id)
+                return HelperIPCResponse(id: request.id, ok: true, payload: .recordingStatus(try await recorder.status(id)))
 
-            case .recordingPause:
-                await recorder.pause()
-                return HelperIPCResponse(id: request.id, ok: true, payload: .empty)
+            case .recordingStatus(let id):
+                return HelperIPCResponse(id: request.id, ok: true, payload: .recordingStatus(try await recorder.status(id)))
 
-            case .recordingResume:
-                await recorder.resume()
-                return HelperIPCResponse(id: request.id, ok: true, payload: .empty)
+            case .recordingPause(let id), .recordingResume(let id):
+                if case .recordingPause = request.command {
+                    try await recorder.setPaused(true, for: id)
+                } else {
+                    try await recorder.setPaused(false, for: id)
+                }
+                return HelperIPCResponse(id: request.id, ok: true, payload: .recordingStatus(try await recorder.status(id)))
 
-            case .recordingStop:
-                let path = try await recorder.stop()
-                return HelperIPCResponse(id: request.id, ok: true, payload: .string(path))
+            case .recordingStop(let id):
+                let (path, reason) = try await recorder.stop(id)
+                return HelperIPCResponse(id: request.id, ok: true, payload: .recordingSaved(sessionID: id, path: path, interruption: reason))
 
-            case .recordingCancel:
-                await recorder.cancel()
+            case .recordingCancel(let id):
+                try await recorder.discard(id)
                 return HelperIPCResponse(id: request.id, ok: true, payload: .empty)
 
             case .shutdown:
-                await recorder.cancel()
+                await shutdown()
                 return HelperIPCResponse(id: request.id, ok: true, payload: .empty)
             }
+        } catch is RecordingTarget.Missing {
+            return HelperIPCResponse(id: request.id, ok: false, errorCode: "recording_target_lost")
         } catch let helperError as HelperEngineError {
             return HelperIPCResponse(
                 id: request.id,
@@ -1099,116 +1108,76 @@ private actor HelperScreenRecorder {
     private var activeStream: SCStream?
     private var streamOutput: HelperRecordingOutput?
     private var activeOutputURL: URL?
-    private var isRecordingFlag = false
+    private var startup = RecordingStartup()
+    private var sessionID: UUID? { startup.sessionID }
+    private var target: RecordingTarget?
+    private var shuttingDown = false
+    private var streamDelegate: RecordingStreamDelegate?
+    private var monitor: Task<Void, Never>?
+    private var heartbeat = ContinuousClock.now
+    private var interruption: RecordingInterruption?
+    private var finalization: Task<String, Error>?
+    private var finished = false
 
-    func status() -> HelperRecordingStatusDTO {
-        guard isRecordingFlag, let output = streamOutput else {
-            return HelperRecordingStatusDTO(isRecording: false, isPaused: false, frameCount: 0, elapsedSeconds: 0)
+    private func check(_ id: UUID) throws {
+        guard sessionID == id else {
+            throw HelperEngineError(code: "recording_session_lost", message: "Recording session unavailable.")
         }
-        let snap = output.snapshotStatus()
+    }
+
+    func status(_ id: UUID) throws -> HelperRecordingStatusDTO {
+        try check(id)
+        heartbeat = .now
+        let snap = streamOutput?.snapshotStatus()
         return HelperRecordingStatusDTO(
-            isRecording: true,
-            isPaused: snap.isPaused,
-            frameCount: snap.frameCount,
-            elapsedSeconds: snap.elapsedSeconds
+            sessionID: id,
+            interruption: interruption,
+            isRecording: activeStream != nil && finalization == nil,
+            isPaused: snap?.isPaused ?? false,
+            frameCount: snap?.frameCount ?? 0,
+            elapsedSeconds: snap?.elapsedSeconds ?? 0
         )
     }
 
-    func pause() {
-        streamOutput?.pause()
-    }
-
-    func resume() {
-        streamOutput?.resume()
+    func setPaused(_ paused: Bool, for id: UUID) throws {
+        try check(id)
+        if paused { streamOutput?.pause() } else { streamOutput?.resume() }
     }
 
     func start(request: HelperRecordingStartRequestDTO) async throws {
-        guard !isRecordingFlag else {
+        guard !shuttingDown, sessionID == nil || finished else {
             throw HelperEngineError(code: "recording_active", message: "A screen recording is already in progress.")
         }
         guard CGPreflightScreenCaptureAccess() else {
             throw HelperEngineError(code: "screen_recording_denied", message: "Screen Recording permission is required.")
         }
+        let id = request.sessionID
+        startup.begin(id)
+        finished = false
+        finalization = nil
+        interruption = nil
+        defer {
+            if activeStream == nil && finalization == nil { startup.cancel(id) }
+        }
 
         let shareable = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
-        guard !shareable.displays.isEmpty else {
-            throw HelperEngineError(code: "no_display", message: "No display available.")
+        try startup.checkPending(id)
+        let streamConfig = SCStreamConfiguration()
+        let (filter, targetPointSize) = try request.target.resolve(in: shareable, config: streamConfig)
+        let scaleFactor = await MainActor.run {
+            NSScreen.screens.first {
+                ($0.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value == request.target.displayID
+            }?.backingScaleFactor ?? 1
         }
-
-        let (snapshots, mouseLocation) = await MainActor.run { () -> ([(id: CGDirectDisplayID, frame: CGRect, scale: CGFloat)], CGPoint) in
-            let list = NSScreen.screens.compactMap { screen -> (CGDirectDisplayID, CGRect, CGFloat)? in
-                guard let num = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber else {
-                    return nil
-                }
-                return (CGDirectDisplayID(num.uint32Value), screen.frame, max(1.0, screen.backingScaleFactor))
-            }
-            return (list, NSEvent.mouseLocation)
-        }
-
-        let region = request.regionAppKit?.cgRect
-        let selectedSnapshot: (id: CGDirectDisplayID, frame: CGRect, scale: CGFloat)?
-        if let region, region.width >= 16, region.height >= 16 {
-            selectedSnapshot = snapshots.max { lhs, rhs in
-                let a = lhs.frame.intersection(region)
-                let b = rhs.frame.intersection(region)
-                let areaA = a.isNull ? 0 : (a.width * a.height)
-                let areaB = b.isNull ? 0 : (b.width * b.height)
-                return areaA < areaB
-            }
-        } else {
-            selectedSnapshot = snapshots.first(where: { $0.frame.contains(mouseLocation) }) ?? snapshots.first
-        }
-
-        let display: SCDisplay
-        if let targetID = selectedSnapshot?.id,
-           let matched = shareable.displays.first(where: { $0.displayID == targetID }) {
-            display = matched
-        } else if let fallback = shareable.displays.first {
-            display = fallback
-        } else {
-            throw HelperEngineError(code: "no_display", message: "No display available.")
-        }
-
-        let lockedWindow = request.lockedWindowID.flatMap { id in
-            shareable.windows.first { $0.windowID == id }
-        }
-        let filter: SCContentFilter
-        if let lockedWindow {
-            filter = SCContentFilter(desktopIndependentWindow: lockedWindow)
-        } else {
-            filter = SCContentFilter(display: display, excludingWindows: [])
-        }
+        try startup.checkPending(id)
 
         let isGIF = request.format.lowercased() == "gif"
         let effectiveFPS = isGIF ? min(max(1, request.fps), 15) : max(1, request.fps)
-        let streamConfig = SCStreamConfiguration()
         streamConfig.showsCursor = request.showCursor
         streamConfig.pixelFormat = kCVPixelFormatType_32BGRA
         streamConfig.colorSpaceName = CGColorSpace.sRGB
         streamConfig.preservesAspectRatio = false
         streamConfig.minimumFrameInterval = CMTime(value: 1, timescale: CMTimeScale(effectiveFPS))
-
-        let scaleFactor = selectedSnapshot?.scale ?? 2.0
-        let targetPointSize: CGSize
-        if let lockedWindow {
-            targetPointSize = lockedWindow.frame.size
-        } else if let region, region.width >= 16, region.height >= 16, let snap = selectedSnapshot {
-            let clipped = region.standardized.intersection(snap.frame)
-            if !clipped.isNull, clipped.width >= 16, clipped.height >= 16 {
-                let sourceRect = CGRect(
-                    x: clipped.minX - snap.frame.minX,
-                    y: snap.frame.maxY - clipped.maxY,
-                    width: clipped.width,
-                    height: clipped.height
-                )
-                streamConfig.sourceRect = sourceRect
-                targetPointSize = sourceRect.size
-            } else {
-                targetPointSize = CGSize(width: CGFloat(display.width), height: CGFloat(display.height))
-            }
-        } else {
-            targetPointSize = CGSize(width: CGFloat(display.width), height: CGFloat(display.height))
-        }
 
         var pixelWidth = max(16, Int((targetPointSize.width * scaleFactor).rounded()))
         var pixelHeight = max(16, Int((targetPointSize.height * scaleFactor).rounded()))
@@ -1230,7 +1199,7 @@ private actor HelperScreenRecorder {
         }
 
         let outputURL = URL(fileURLWithPath: request.outputPath)
-        let output = try HelperRecordingOutput(
+        let output = HelperRecordingOutput(
             outputURL: outputURL,
             width: pixelWidth,
             height: pixelHeight,
@@ -1240,46 +1209,127 @@ private actor HelperScreenRecorder {
             maxDurationSeconds: request.maxDurationSeconds
         )
 
-        let stream = SCStream(filter: filter, configuration: streamConfig, delegate: nil)
+        let delegate = RecordingStreamDelegate { [weak self] in
+            Task { await self?.interrupt(id, reason: .streamFailed) }
+        }
+        let stream = SCStream(filter: filter, configuration: streamConfig, delegate: delegate)
         let videoQueue = DispatchQueue(label: "com.jiest.helper.recording.video", qos: .userInitiated)
         try stream.addStreamOutput(output, type: .screen, sampleHandlerQueue: videoQueue)
         if captureAudio {
             let audioQueue = DispatchQueue(label: "com.jiest.helper.recording.audio", qos: .userInitiated)
             try? stream.addStreamOutput(output, type: .audio, sampleHandlerQueue: audioQueue)
         }
-        try await stream.startCapture()
-
+        guard request.target.isAvailable() else { throw RecordingTarget.Missing() }
+        do {
+            try await stream.startCapture()
+        } catch {
+            guard request.target.isAvailable() else { throw RecordingTarget.Missing() }
+            throw error
+        }
+        do {
+            try startup.checkPending(id)
+            guard request.target.isAvailable() else { throw RecordingTarget.Missing() }
+        } catch {
+            try? await stream.stopCapture()
+            throw error
+        }
+        target = request.target
         self.activeStream = stream
         self.streamOutput = output
         self.activeOutputURL = outputURL
-        self.isRecordingFlag = true
+        self.streamDelegate = delegate
+        heartbeat = .now
+        monitor = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .milliseconds(500))
+                guard !Task.isCancelled, let self else { return }
+                await self.checkStream(id)
+            }
+        }
+        if let interruption { await interrupt(id, reason: interruption) }
     }
 
-    func stop() async throws -> String {
-        guard let stream = activeStream, let output = streamOutput, let outputURL = activeOutputURL else {
+    func confirm(_ id: UUID) throws {
+        try check(id)
+        guard let output = streamOutput, activeStream != nil, target?.isAvailable() == true else {
+            throw RecordingTarget.Missing()
+        }
+        try startup.confirm(id) { try output.openWriter() }
+    }
+
+    private func checkStream(_ id: UUID) async {
+        guard sessionID == id, finalization == nil else { return }
+        if !startup.confirmed, (try? startup.checkPending(id)) == nil {
+            try? await discard(id)
+        } else if streamOutput?.hasReachedGIFLimit == true {
+            await interrupt(id, reason: .gifLimit)
+        } else if target?.isAvailable() != true {
+            await interrupt(id, reason: .targetLost)
+        } else if heartbeat.duration(to: .now) > .seconds(10) {
+            await interrupt(id, reason: .disconnected)
+        }
+    }
+
+    private func interrupt(_ id: UUID, reason: RecordingInterruption) async {
+        guard sessionID == id, finalization == nil else { return }
+        guard startup.confirmed else {
+            try? await discard(id)
+            return
+        }
+        interruption = reason
+        if activeStream != nil { _ = try? await stop(id) }
+    }
+
+    func stop(_ id: UUID) async throws -> (String, RecordingInterruption?) {
+        try check(id)
+        let reason = interruption
+        if let finalization { return (try await finalization.value, reason) }
+        guard startup.confirmed, let stream = activeStream, let output = streamOutput, let outputURL = activeOutputURL else {
             throw HelperEngineError(code: "no_recording", message: "No active screen recording to stop.")
         }
-        isRecordingFlag = false
-        try? await stream.stopCapture()
-        activeStream = nil
-        streamOutput = nil
-        activeOutputURL = nil
-        try await output.finish()
-        return outputURL.path
+        monitor?.cancel()
+        monitor = nil
+        let work = Task {
+            try? await stream.stopCapture()
+            try await output.finish()
+            return outputURL.path
+        }
+        finalization = work
+        defer { releaseResources() }
+        return (try await work.value, reason)
     }
 
-    func cancel() async {
-        isRecordingFlag = false
-        if let stream = activeStream {
-            try? await stream.stopCapture()
+    func discard(_ id: UUID) async throws {
+        try check(id)
+        guard finalization == nil else {
+            throw HelperEngineError(code: "no_recording", message: "No active recording to discard.")
         }
-        streamOutput?.cancel()
-        if let url = activeOutputURL {
-            try? FileManager.default.removeItem(at: url)
-        }
+        let stream = activeStream
+        let output = streamOutput
+        let url = startup.confirmed ? activeOutputURL : nil
+        startup.cancel(id)
+        releaseResources()
+        output?.cancel()
+        try? await stream?.stopCapture()
+        if let url, FileManager.default.fileExists(atPath: url.path) { try FileManager.default.removeItem(at: url) }
+    }
+
+    private func releaseResources() {
+        monitor?.cancel()
+        monitor = nil
+        streamDelegate = nil
         activeStream = nil
         streamOutput = nil
         activeOutputURL = nil
+        target = nil
+        finished = true
+    }
+
+    func shutdown() async {
+        shuttingDown = true
+        guard let id = sessionID else { return }
+        if startup.confirmed { _ = try? await stop(id) }
+        else { try? await discard(id) }
     }
 }
 
@@ -1289,6 +1339,7 @@ private final class HelperRecordingOutput: NSObject, SCStreamOutput, @unchecked 
     private let fps: Int
     private let pixelWidth: Int
     private let pixelHeight: Int
+    private let captureSystemAudio: Bool
     private let maxGIFDurationSeconds: TimeInterval
     private let gifFrameCapacity: Int
     private let maxGIFEstimatedBytes: Int = 50 * 1024 * 1024
@@ -1328,9 +1379,10 @@ private final class HelperRecordingOutput: NSObject, SCStreamOutput, @unchecked 
         isGIF: Bool,
         captureSystemAudio: Bool,
         maxDurationSeconds: Int
-    ) throws {
+    ) {
         self.outputURL = outputURL
         self.isGIF = isGIF
+        self.captureSystemAudio = captureSystemAudio
         self.fps = max(1, fps)
         self.pixelWidth = width
         self.pixelHeight = height
@@ -1338,8 +1390,16 @@ private final class HelperRecordingOutput: NSObject, SCStreamOutput, @unchecked 
         self.maxGIFDurationSeconds = resolvedMaxGIF
         self.gifFrameCapacity = max(1, self.fps * Int(resolvedMaxGIF.rounded(.up)) + self.fps)
         super.init()
+    }
 
-        try? FileManager.default.removeItem(at: outputURL)
+    var hasReachedGIFLimit: Bool { lock.withLock { gifLimitReached } }
+
+    func openWriter() throws {
+        lock.lock()
+        defer { lock.unlock() }
+        let width = pixelWidth
+        let height = pixelHeight
+        guard !FileManager.default.fileExists(atPath: outputURL.path) else { throw CocoaError(.fileWriteFileExists) }
         try FileManager.default.createDirectory(
             at: outputURL.deletingLastPathComponent(),
             withIntermediateDirectories: true
@@ -1347,7 +1407,7 @@ private final class HelperRecordingOutput: NSObject, SCStreamOutput, @unchecked 
 
         if !isGIF {
             let writer = try AVAssetWriter(outputURL: outputURL, fileType: .mp4)
-            writer.shouldOptimizeForNetworkUse = true
+            writer.movieFragmentInterval = CMTime(seconds: 1, preferredTimescale: 600)
             let settings: [String: Any] = [
                 AVVideoCodecKey: AVVideoCodecType.h264,
                 AVVideoWidthKey: width,
@@ -1523,7 +1583,7 @@ private final class HelperRecordingOutput: NSObject, SCStreamOutput, @unchecked 
 
     private func handleGIF(_ imageBuffer: CVPixelBuffer, rawPTS: CMTime) {
         let shouldEncode: (TimeInterval, Int)? = lock.withLock {
-            guard !isStopped, !gifLimitReached, !isEncodingGIFFrame,
+            guard !isStopped, gifDestination != nil, !gifLimitReached, !isEncodingGIFFrame,
                   let adjustedPTS = nextVideoPTSLocked(rawPTS) else { return nil }
             lastAppendedVideoPTS = adjustedPTS
             let elapsed = max(0, CMTimeSubtract(adjustedPTS, firstAdjustedPTS).seconds)
@@ -1647,23 +1707,23 @@ private final class HelperRecordingOutput: NSObject, SCStreamOutput, @unchecked 
             return (assetWriter, videoInput, audioInput, gifDestination, hasStartedSession, frameCount, lastWriteError)
         }
         if !isGIF {
-            guard let writer else { return }
+            guard let writer else { throw CocoaError(.fileWriteUnknown) }
             if started, count > 0 {
+                guard writer.status == .writing else {
+                    throw writer.error ?? err ?? CocoaError(.fileWriteUnknown)
+                }
                 vIn?.markAsFinished()
                 aIn?.markAsFinished()
                 await writer.finishWriting()
                 if writer.status != .completed {
-                    try? FileManager.default.removeItem(at: outputURL)
                     throw HelperEngineError(code: "mp4_finish_failed", message: writer.error?.localizedDescription ?? err?.localizedDescription ?? "MP4 finalization failed.")
                 }
             } else {
                 writer.cancelWriting()
-                try? FileManager.default.removeItem(at: outputURL)
                 throw HelperEngineError(code: "no_frames", message: err?.localizedDescription ?? "No video frames were captured.")
             }
         } else {
             guard let gif, count > 0, CGImageDestinationFinalize(gif) else {
-                try? FileManager.default.removeItem(at: outputURL)
                 throw HelperEngineError(code: "gif_finish_failed", message: "GIF finalization failed.")
             }
         }

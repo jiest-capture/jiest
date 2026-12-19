@@ -1,5 +1,10 @@
+import Accelerate
 import CoreGraphics
 import Foundation
+
+internal enum ScrollingStitchError: Error, Equatable {
+    case timedOut
+}
 
 /// Outcome of feeding a sequential frame into `ScrollingImageStitcher`.
 internal enum ScrollingStitchStepResult: Sendable, Equatable {
@@ -20,7 +25,17 @@ internal enum ScrollingStitchStepResult: Sendable, Equatable {
 /// sticky footer isolation, active-column sidebar/scrollbar immunity, coarse-to-fine SAD + NCC
 /// core alignment, identical-frame detection, and exact `maxHeight` clamping (SPEC §2.6).
 internal struct ScrollingImageStitcher: Sendable {
-    /// Compact horizontal RGB row signature used for fast overlap matching (<2ms/frame).
+    private struct Budget {
+        let deadline: ContinuousClock.Instant?
+
+        @inline(__always)
+        func check() throws {
+            try Task.checkCancellation()
+            if let deadline, ContinuousClock.now >= deadline { throw ScrollingStitchError.timedOut }
+        }
+    }
+
+    /// Compact horizontal RGB row signature used for overlap matching.
     private struct RowSignature: Sendable {
         let width: Int
         let height: Int
@@ -32,7 +47,7 @@ internal struct ScrollingImageStitcher: Sendable {
         /// Per-row horizontal contrast (mean absolute deviation from the row's RGB mean).
         let rowDetail: [Float]
 
-        init?(cgImage: CGImage) {
+        init?(cgImage: CGImage, budget: Budget) throws {
             guard let buffer = CapturePixelBuffer(cgImage: cgImage) else { return nil }
             let w = buffer.width
             let h = buffer.height
@@ -63,6 +78,7 @@ internal struct ScrollingImageStitcher: Sendable {
             var details = [Float](repeating: 0, count: h)
 
             for y in 0..<h {
+                if y.isMultiple(of: 64) { try budget.check() }
                 let rowOffset = y * buffer.bytesPerRow
                 let dstRowOffset = y * targetSamples * 3
                 var sumR: Float = 0
@@ -105,87 +121,72 @@ internal struct ScrollingImageStitcher: Sendable {
             self.rowDetail = details
         }
 
-        /// Builds a column-filtered projection (plus 2-row vertically smoothed RGB for coarse search).
-        func projected(columns: [Int]?) -> ProjectedSignature {
-            let cols: [Int]
-            if let columns, !columns.isEmpty, columns.count < sampleCount {
-                cols = columns
-            } else {
-                return ProjectedSignature(
-                    height: height,
-                    sampleCount: sampleCount,
-                    rgb: rgb,
-                    smoothedRGB: Self.makeVerticallySmoothed(rgb: rgb, height: height, strideBytes: sampleCount * 3),
-                    rowMean: rowMean,
-                    rowDetail: rowDetail
-                )
-            }
-
-            let cCount = cols.count
-            let dstStride = cCount * 3
+        func packedRGB(columns: [Int]?, budget: Budget) throws -> [UInt8] {
+            guard let columns, !columns.isEmpty, columns.count < sampleCount else { return rgb }
             let srcStride = sampleCount * 3
+            let dstStride = columns.count * 3
+            // Active columns generally form a few contiguous runs beside the static sidebars.
+            var runs: [(start: Int, length: Int)] = []
+            for col in columns {
+                if let last = runs.last, last.start + last.length == col * 3 {
+                    runs[runs.count - 1].length += 3
+                } else {
+                    runs.append((col * 3, 3))
+                }
+            }
             var packed = [UInt8](repeating: 0, count: height * dstStride)
+            try rgb.withUnsafeBufferPointer { source in
+                try packed.withUnsafeMutableBufferPointer { dst in
+                    var target = dst.baseAddress!
+                    for y in 0..<height {
+                        if y.isMultiple(of: 64) { try budget.check() }
+                        let row = source.baseAddress! + y * srcStride
+                        for run in runs {
+                            target.update(from: row + run.start, count: run.length)
+                            target += run.length
+                        }
+                    }
+                }
+            }
+            return packed
+        }
+
+        func projected(columns: [Int]?, budget: Budget) throws -> ProjectedSignature {
+            guard let columns, !columns.isEmpty, columns.count < sampleCount else {
+                return ProjectedSignature(height: height, rgb: rgb, rowMean: rowMean, rowDetail: rowDetail)
+            }
+            let packed = try packedRGB(columns: columns, budget: budget)
+            let count = columns.count
+            let stride = count * 3
+            let inv = 1.0 / Float(count)
             var means = [Float](repeating: 0, count: height)
             var details = [Float](repeating: 0, count: height)
-
             for y in 0..<height {
-                let srcBase = y * srcStride
-                let dstBase = y * dstStride
+                if y.isMultiple(of: 64) { try budget.check() }
+                let base = y * stride
                 var sumR: Float = 0
                 var sumG: Float = 0
                 var sumB: Float = 0
-                for (dstCol, srcCol) in cols.enumerated() {
-                    let sIdx = srcBase + srcCol * 3
-                    let dIdx = dstBase + dstCol * 3
-                    let r = rgb[sIdx]
-                    let g = rgb[sIdx + 1]
-                    let b = rgb[sIdx + 2]
-                    packed[dIdx] = r
-                    packed[dIdx + 1] = g
-                    packed[dIdx + 2] = b
-                    sumR += Float(r)
-                    sumG += Float(g)
-                    sumB += Float(b)
+                for col in 0..<count {
+                    let i = base + col * 3
+                    sumR += Float(packed[i])
+                    sumG += Float(packed[i + 1])
+                    sumB += Float(packed[i + 2])
                 }
-                let inv = 1.0 / Float(cCount)
                 let mR = sumR * inv
                 let mG = sumG * inv
                 let mB = sumB * inv
                 means[y] = (mR + mG + mB) / 3.0
-
                 var devSum: Float = 0
-                for dstCol in 0..<cCount {
-                    let dIdx = dstBase + dstCol * 3
-                    devSum += abs(Float(packed[dIdx]) - mR)
-                    devSum += abs(Float(packed[dIdx + 1]) - mG)
-                    devSum += abs(Float(packed[dIdx + 2]) - mB)
+                for col in 0..<count {
+                    let i = base + col * 3
+                    devSum += abs(Float(packed[i]) - mR)
+                    devSum += abs(Float(packed[i + 1]) - mG)
+                    devSum += abs(Float(packed[i + 2]) - mB)
                 }
-                details[y] = devSum / Float(dstStride)
+                details[y] = devSum / Float(stride)
             }
-
-            return ProjectedSignature(
-                height: height,
-                sampleCount: cCount,
-                rgb: packed,
-                smoothedRGB: Self.makeVerticallySmoothed(rgb: packed, height: height, strideBytes: dstStride),
-                rowMean: means,
-                rowDetail: details
-            )
-        }
-
-        private static func makeVerticallySmoothed(rgb: [UInt8], height: Int, strideBytes: Int) -> [UInt8] {
-            guard height >= 2 else { return rgb }
-            var out = [UInt8](repeating: 0, count: height * strideBytes)
-            for y in 0..<(height - 1) {
-                let base0 = y * strideBytes
-                let base1 = (y + 1) * strideBytes
-                for i in 0..<strideBytes {
-                    out[base0 + i] = UInt8((Int(rgb[base0 + i]) + Int(rgb[base1 + i]) + 1) >> 1)
-                }
-            }
-            let lastBase = (height - 1) * strideBytes
-            out.replaceSubrange(lastBase..<(lastBase + strideBytes), with: rgb[lastBase..<(lastBase + strideBytes)])
-            return out
+            return ProjectedSignature(height: height, rgb: packed, rowMean: means, rowDetail: details)
         }
 
         @inline(__always)
@@ -214,24 +215,91 @@ internal struct ScrollingImageStitcher: Sendable {
 
     private struct ProjectedSignature: Sendable {
         let height: Int
-        let sampleCount: Int
         let rgb: [UInt8]
-        let smoothedRGB: [UInt8]
         let rowMean: [Float]
         let rowDetail: [Float]
+    }
+
+    /// Temporary aligned RGB rows, shared by all windows of a frame pair.
+    private struct RowComparison {
+        let previous: UnsafePointer<Float>
+        let current: UnsafePointer<Float>
+        let stride: Int
+        let scratch: UnsafeMutablePointer<Float>
+
+        static func withRows<T>(
+            _ a: [UInt8], _ b: [UInt8], height: Int, _ body: (RowComparison) throws -> T
+        ) rethrows -> T {
+            precondition(a.count == b.count && a.count.isMultiple(of: height))
+            let stride = a.count / height
+            return try withUnsafeTemporaryAllocation(of: Float.self, capacity: a.count + b.count + stride) { buffer in
+                let left = buffer.baseAddress!
+                let right = left + a.count
+                vDSP_vfltu8(a, 1, left, 1, vDSP_Length(a.count))
+                vDSP_vfltu8(b, 1, right, 1, vDSP_Length(b.count))
+                return try body(RowComparison(previous: left, current: right, stride: stride, scratch: right + b.count))
+            }
+        }
+
+        func withSmoothedRows<T>(height: Int, _ body: (RowComparison) throws -> T) rethrows -> T {
+            guard height >= 140 else { return try body(self) }
+            let count = stride * height
+            let last = count - stride
+            func smooth(_ input: UnsafePointer<Float>, _ output: UnsafeMutablePointer<Float>) {
+                // Match integer (a + b + 1) >> 1, including odd-valued sums.
+                var scale: Float = 0.5
+                var bias: Float = 0.5
+                var length = Int32(last)
+                vDSP_vadd(input, 1, input + stride, 1, output, 1, vDSP_Length(last))
+                vDSP_vsmsa(output, 1, &scale, &bias, output, 1, vDSP_Length(last))
+                vvfloorf(output, output, &length)
+                (output + last).initialize(from: input + last, count: stride)
+            }
+            return try withUnsafeTemporaryAllocation(of: Float.self, capacity: count * 2) { buffer in
+                let left = buffer.baseAddress!
+                let right = left + count
+                smooth(previous, left)
+                smooth(current, right)
+                return try body(RowComparison(previous: left, current: right, stride: stride, scratch: scratch))
+            }
+        }
+
+        static func changedRows(_ a: [UInt8], _ b: [UInt8], height: Int, budget: Budget) throws -> [Float]? {
+            try withRows(a, b, height: height) { rows in
+                var diffs = [Float](repeating: 0, count: height)
+                var sum: Float = 0
+                var changed = 0
+                for y in 0..<height {
+                    if y.isMultiple(of: 64) { try budget.check() }
+                    let d = rows.mad(y, y)
+                    diffs[y] = d
+                    sum += d
+                    if d >= 1.5 { changed += 1 }
+                }
+                try budget.check()
+                if sum / Float(height) < 1.0 && Float(changed) / Float(height) < 0.015 { return nil }
+                return diffs
+            }
+        }
 
         @inline(__always)
-        func rowMAD(row yA: Int, to other: ProjectedSignature, row yB: Int, smoothed: Bool = false) -> Float {
-            let stride = sampleCount * 3
-            let baseA = yA * stride
-            let baseB = yB * stride
-            let bufA = smoothed ? smoothedRGB : rgb
-            let bufB = smoothed ? other.smoothedRGB : other.rgb
-            var sum = 0
-            for i in 0..<stride {
-                sum += abs(Int(bufA[baseA + i]) - Int(bufB[baseB + i]))
-            }
-            return Float(sum) / Float(stride)
+        func mad(_ yA: Int, _ yB: Int) -> Float {
+            let count = vDSP_Length(stride)
+            vDSP_vsub(previous + yA * stride, 1, current + yB * stride, 1, scratch, 1, count)
+            var total: Float = 0
+            vDSP_svemg(scratch, 1, &total, count)
+            return total / Float(stride)
+        }
+
+        // Up to 256 products of two RGB bytes fit exactly in a Float. Sum the blocks as Doubles.
+        @inline(__always)
+        func dot(_ a: UnsafePointer<Float>, _ b: UnsafePointer<Float>) -> Double {
+            var first: Float = 0
+            vDSP_dotpr(a, 1, b, 1, &first, vDSP_Length(min(256, stride)))
+            guard stride > 256 else { return Double(first) }
+            var last: Float = 0
+            vDSP_dotpr(a + 256, 1, b + 256, 1, &last, vDSP_Length(stride - 256))
+            return Double(first) + Double(last)
         }
     }
 
@@ -311,15 +379,22 @@ internal struct ScrollingImageStitcher: Sendable {
 
     /// Feeds the next sequential captured frame into the stitcher.
     mutating func append(frame: CGImage) -> ScrollingStitchStepResult {
+        (try? append(frame: frame, deadline: nil)) ?? .noOverlapFound
+    }
+
+    mutating func append(frame: CGImage, deadline: ContinuousClock.Instant?) throws -> ScrollingStitchStepResult {
+        let budget = Budget(deadline: deadline)
+        try budget.check()
         guard frame.width > 0, frame.height > 0 else {
             return .noOverlapFound
         }
 
         // First frame initializes the stitcher.
         if acceptedFrames.isEmpty {
-            guard let sig = RowSignature(cgImage: frame) else {
+            guard let sig = try RowSignature(cgImage: frame, budget: budget) else {
                 return .noOverlapFound
             }
+            try budget.check()
             self.width = frame.width
             self.frameHeight = frame.height
             self.frameCount = 1
@@ -350,52 +425,32 @@ internal struct ScrollingImageStitcher: Sendable {
         guard frame.width == width,
               frame.height == frameHeight,
               let prevAccepted = acceptedFrames.last,
-              let currSig = RowSignature(cgImage: frame) else {
+              let currSig = try RowSignature(cgImage: frame, budget: budget) else {
             return .noOverlapFound
         }
         let prevSig = prevAccepted.signature
         let h = frame.height
 
         // Step 1: Full-width identical-frame check before active-column filtering.
-        var fullDiffSum: Float = 0
-        var fullChangedRows = 0
-        for y in 0..<h {
-            let d = prevSig.rowMAD(row: y, to: currSig, row: y)
-            fullDiffSum += d
-            if d >= 1.5 {
-                fullChangedRows += 1
-            }
-        }
-        if (fullDiffSum / Float(h)) < 1.0 && (Float(fullChangedRows) / Float(h)) < 0.015 {
-            return .unchanged
-        }
+        guard var activeRowDiffs = try RowComparison.changedRows(prevSig.rgb, currSig.rgb, height: h, budget: budget)
+        else { return .unchanged }
 
-        // Step 2: Detect active scrolling columns so fixed left/right sidebars or scrollbars
-        // do not dilute row differences or corrupt vertical shift alignment.
-        let activeCols = detectActiveScrollingColumns(prev: prevSig, curr: currSig)
-        let prevActive = prevSig.projected(columns: activeCols)
-        let currActive = currSig.projected(columns: activeCols)
-
-        var activeRowDiffs = [Float](repeating: 0, count: h)
-        var activeDiffSum: Float = 0
-        var activeChangedRows = 0
-        for y in 0..<h {
-            let d = prevActive.rowMAD(row: y, to: currActive, row: y)
-            activeRowDiffs[y] = d
-            activeDiffSum += d
-            if d >= 1.5 {
-                activeChangedRows += 1
-            }
-        }
-        if (activeDiffSum / Float(h)) < 1.0 && (Float(activeChangedRows) / Float(h)) < 0.015 {
-            return .unchanged
+        // Step 2: Project only moving columns, and recheck for changes if the projection differs.
+        let activeCols = try detectActiveScrollingColumns(prev: prevSig, curr: currSig, budget: budget)
+        let prevActive = try prevSig.projected(columns: activeCols, budget: budget)
+        let currActive = try currSig.projected(columns: activeCols, budget: budget)
+        if activeCols != nil {
+            guard let diffs = try RowComparison.changedRows(prevActive.rgb, currActive.rgb, height: h, budget: budget)
+            else { return .unchanged }
+            activeRowDiffs = diffs
         }
 
         // Step 3: Preliminary noise-tolerant static band estimate + sticky-immune core shift search.
         let maxBand = max(0, min(Int(Double(h) * 0.46), h - 36))
         let (prelimTop, prelimBot) = detectPreliminaryStaticBands(rowDiffs: activeRowDiffs, maxBand: maxBand)
 
-        guard let initialShiftMatch = findBestShift(
+        guard let initialShiftMatch = try findBestShift(
+            budget: budget,
             prev: prevActive,
             curr: currActive,
             unshiftedRowDiffs: activeRowDiffs,
@@ -410,6 +465,7 @@ internal struct ScrollingImageStitcher: Sendable {
 
         // Step 4: Using the verified body shift, extract exact sticky header & sticky footer heights
         // by solving the stationary-vs-scrolled boundary cost optimization across non-sidebar columns.
+        try budget.check()
         let stage2Cols = filterOutNonScrollingSidebarColumns(
             prev: prevSig,
             curr: currSig,
@@ -417,8 +473,8 @@ internal struct ScrollingImageStitcher: Sendable {
             coreTopInCurr: initialShiftMatch.coreTopInCurr,
             coreBotInCurr: initialShiftMatch.coreBotInCurr
         )
-        let prevStage2 = prevSig.projected(columns: stage2Cols)
-        let currStage2 = currSig.projected(columns: stage2Cols)
+        let prevStage2 = try stage2Cols == activeCols ? prevActive.rgb : prevSig.packedRGB(columns: stage2Cols, budget: budget)
+        let currStage2 = try stage2Cols == activeCols ? currActive.rgb : currSig.packedRGB(columns: stage2Cols, budget: budget)
 
         var (exactTop, exactBot) = extractExactStickyBands(
             prev: prevStage2,
@@ -430,7 +486,8 @@ internal struct ScrollingImageStitcher: Sendable {
         // Refine shift by ±2px on the isolated scrollable body [exactTop ..< h - exactBot] for 1px precision.
         var finalShift = initialShiftMatch.shift
         if exactTop > 0 || exactBot > 0 {
-            if let refined = refineShiftOnIsolatedBody(
+            if let refined = try refineShiftOnIsolatedBody(
+                budget: budget,
                 prev: prevActive,
                 curr: currActive,
                 centerShift: initialShiftMatch.shift,
@@ -449,6 +506,8 @@ internal struct ScrollingImageStitcher: Sendable {
             }
         }
 
+        // No cancellation points between this check and committing the accepted frame.
+        try budget.check()
         guard finalShift > 0 else {
             return .unchanged
         }
@@ -492,61 +551,78 @@ internal struct ScrollingImageStitcher: Sendable {
     /// Assembles all accumulated frames into the final continuous `CGImage` with multi-frame
     /// sticky header and sticky footer consensus stripping.
     func buildStitchedImage() -> CGImage? {
+        try? buildStitchedImage(deadline: nil)
+    }
+
+    func buildStitchedImage(deadline: ContinuousClock.Instant?) throws -> CGImage? {
+        try renderSlices(maxDimension: nil, budget: Budget(deadline: deadline))
+    }
+
+    func buildPreview(maxDimension: Int, deadline: ContinuousClock.Instant? = nil) throws -> CGImage? {
+        guard maxDimension > 0 else { return nil }
+        return try renderSlices(maxDimension: maxDimension, budget: Budget(deadline: deadline))
+    }
+
+    private func renderSlices(maxDimension: Int?, budget: Budget) throws -> CGImage? {
+        try budget.check()
         guard width > 0, frameHeight > 0, !acceptedFrames.isEmpty else { return nil }
 
-        // Single-frame capture (including single-frame maxHeight clamping).
+        let slices: [CGImage]
         if acceptedFrames.count == 1 {
             let only = acceptedFrames[0].image
             if only.height > maxHeight {
-                let rect = direction == .down
-                    ? CGRect(x: 0, y: 0, width: width, height: maxHeight)
-                    : CGRect(x: 0, y: only.height - maxHeight, width: width, height: maxHeight)
-                return only.cropping(to: rect) ?? only
+                let y = direction == .down ? 0 : only.height - maxHeight
+                let rect = CGRect(x: 0, y: y, width: width, height: maxHeight)
+                slices = [only.cropping(to: rect) ?? only]
+            } else {
+                slices = [only]
             }
-            return only
+        } else {
+            let (top, bottom) = try resolveMultiFrameStickyBands(budget: budget)
+            slices = try buildOrderedSlices(resolvedTop: top, resolvedBot: bottom, budget: budget)
         }
 
-        let (resolvedTop, resolvedBot) = resolveMultiFrameStickyBands()
-        let orderedSlices = buildOrderedSlices(resolvedTop: resolvedTop, resolvedBot: resolvedBot)
-
-        guard !orderedSlices.isEmpty else { return nil }
-        if orderedSlices.count == 1 {
-            return orderedSlices[0]
-        }
-
-        let totalHeight = orderedSlices.reduce(0) { $0 + $1.height }
-        guard totalHeight > 0,
-              let colorSpace = CGColorSpace(name: CGColorSpace.sRGB),
+        try budget.check()
+        let totalHeight = slices.reduce(0) { $0 + $1.height }
+        guard totalHeight > 0 else { return nil }
+        let scale = maxDimension.map { min(1, Double($0) / Double(max(width, totalHeight))) } ?? 1
+        if scale == 1, slices.count == 1 { return slices[0] }
+        let outputWidth = max(1, Int((Double(width) * scale).rounded()))
+        let outputHeight = max(1, Int((Double(totalHeight) * scale).rounded()))
+        guard let colorSpace = CGColorSpace(name: CGColorSpace.sRGB),
               let ctx = CGContext(
                 data: nil,
-                width: width,
-                height: totalHeight,
+                width: outputWidth,
+                height: outputHeight,
                 bitsPerComponent: 8,
-                bytesPerRow: width * 4,
+                bytesPerRow: outputWidth * 4,
                 space: colorSpace,
                 bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue
-              ) else {
-            return nil
-        }
+              ) else { return nil }
 
-        ctx.interpolationQuality = .none
+        ctx.interpolationQuality = scale == 1 ? .none : .low
         ctx.setBlendMode(.copy)
-
-        // Draw top-to-bottom in CGContext (bottom-left origin: first slice goes at the highest Y).
-        var cursorFromTop = 0
-        for slice in orderedSlices {
-            let sliceH = slice.height
-            let destBottomY = totalHeight - cursorFromTop - sliceH
-            ctx.draw(slice, in: CGRect(x: 0, y: destBottomY, width: width, height: sliceH))
-            cursorFromTop += sliceH
+        // Round cumulative edges so thin slices cannot leave gaps in the preview.
+        var sourceY = 0
+        var outputY = 0
+        for slice in slices {
+            try budget.check()
+            sourceY += slice.height
+            let nextY = Int((Double(sourceY) * Double(outputHeight) / Double(totalHeight)).rounded())
+            if nextY > outputY {
+                ctx.draw(slice, in: CGRect(x: 0, y: outputHeight - nextY, width: outputWidth, height: nextY - outputY))
+                outputY = nextY
+            }
         }
-
-        return ctx.makeImage()
+        try budget.check()
+        let image = ctx.makeImage()
+        try budget.check()
+        return image
     }
 
     // MARK: - Multi-Frame Sticky Consensus & Slice Assembly
 
-    private func resolveMultiFrameStickyBands() -> (top: [Int], bottom: [Int]) {
+    private func resolveMultiFrameStickyBands(budget: Budget) throws -> (top: [Int], bottom: [Int]) {
         let n = acceptedFrames.count
         let h = frameHeight
         var top = [Int](repeating: 0, count: n)
@@ -555,6 +631,7 @@ internal struct ScrollingImageStitcher: Sendable {
 
         // 1. Direct transition adjacency: transition `i` (between `i-1` and `i`) proves both frames share that band.
         for i in 0..<n {
+            try budget.check()
             let fromPrevTop = i >= 1 ? acceptedFrames[i].observedTopSticky : 0
             let fromNextTop = (i + 1 < n) ? acceptedFrames[i + 1].observedTopSticky : 0
             top[i] = max(fromPrevTop, fromNextTop)
@@ -566,6 +643,7 @@ internal struct ScrollingImageStitcher: Sendable {
 
         // 2. Backward propagation when frame `i`'s header/footer already matched frame `i+1`.
         for i in stride(from: n - 2, through: 0, by: -1) {
+            try budget.check()
             if top[i + 1] > top[i] {
                 let cand = top[i + 1]
                 if h - cand - bot[i] >= 24 {
@@ -596,6 +674,7 @@ internal struct ScrollingImageStitcher: Sendable {
 
         // 3. Forward propagation through trailing frames when visually matching.
         for i in 1..<n {
+            try budget.check()
             if top[i - 1] > top[i] {
                 let cand = top[i - 1]
                 if h - cand - bot[i] >= 24 {
@@ -627,7 +706,7 @@ internal struct ScrollingImageStitcher: Sendable {
         return (top, bot)
     }
 
-    private func buildOrderedSlices(resolvedTop: [Int], resolvedBot: [Int]) -> [CGImage] {
+    private func buildOrderedSlices(resolvedTop: [Int], resolvedBot: [Int], budget: Budget) throws -> [CGImage] {
         let n = acceptedFrames.count
         let h = frameHeight
         let targetTotalHeight = accumulatedHeight
@@ -654,6 +733,7 @@ internal struct ScrollingImageStitcher: Sendable {
             var frontierY = f0H
 
             for i in 1..<n {
+                try budget.check()
                 let remainingBodyBudget = totalBodyAndHeaderBudget - usedBudget
                 if remainingBodyBudget <= 0 { break }
 
@@ -713,6 +793,7 @@ internal struct ScrollingImageStitcher: Sendable {
             var frontierY = f0ActualStart
 
             for i in 1..<n {
+                try budget.check()
                 let remainingBodyBudget = totalBodyAndFooterBudget - usedBudget
                 if remainingBodyBudget <= 0 { break }
 
@@ -759,7 +840,7 @@ internal struct ScrollingImageStitcher: Sendable {
 
     // MARK: - Active Column & Sidebar Filtering
 
-    private func detectActiveScrollingColumns(prev: RowSignature, curr: RowSignature) -> [Int]? {
+    private func detectActiveScrollingColumns(prev: RowSignature, curr: RowSignature, budget: Budget) throws -> [Int]? {
         let cols = prev.sampleCount
         let h = prev.height
         guard cols >= 16, h >= 16 else { return nil }
@@ -768,6 +849,7 @@ internal struct ScrollingImageStitcher: Sendable {
         var colChangedCounts = [Int](repeating: 0, count: cols)
 
         for y in 0..<h {
+            if y.isMultiple(of: 64) { try budget.check() }
             let base = y * stride
             for c in 0..<cols {
                 let idx = base + c * 3
@@ -932,6 +1014,7 @@ internal struct ScrollingImageStitcher: Sendable {
     }
 
     private func findBestShift(
+        budget: Budget,
         prev: ProjectedSignature,
         curr: ProjectedSignature,
         unshiftedRowDiffs: [Float],
@@ -940,7 +1023,7 @@ internal struct ScrollingImageStitcher: Sendable {
         priorTop: Int,
         priorBottom: Int,
         maxBand: Int
-    ) -> ShiftCandidate? {
+    ) throws -> ShiftCandidate? {
         var windows: [(top: Int, bot: Int, trimEdges: Bool)] = [
             (0, 0, true)
         ]
@@ -963,28 +1046,35 @@ internal struct ScrollingImageStitcher: Sendable {
             }
         }
 
-        var bestOverall: ShiftCandidate?
-        for win in windows {
-            if let cand = searchShiftInWindow(
-                prev: prev,
-                curr: curr,
-                unshiftedRowDiffs: unshiftedRowDiffs,
-                topBand: win.top,
-                bottomBand: win.bot,
-                allowEdgeTrimming: win.trimEdges,
-                maxBand: maxBand
-            ) {
-                if let current = bestOverall {
-                    if isBetterShiftCandidate(cand, than: current) {
-                        bestOverall = cand
+        return try RowComparison.withRows(prev.rgb, curr.rgb, height: prev.height) { sharp in
+            try sharp.withSmoothedRows(height: prev.height) { smooth in
+                var bestOverall: ShiftCandidate?
+                for win in windows {
+                    if let cand = try searchShiftInWindow(
+                        budget: budget,
+                        sharp: sharp,
+                        smooth: smooth,
+                        prev: prev,
+                        curr: curr,
+                        unshiftedRowDiffs: unshiftedRowDiffs,
+                        topBand: win.top,
+                        bottomBand: win.bot,
+                        allowEdgeTrimming: win.trimEdges,
+                        maxBand: maxBand
+                    ) {
+                        if let current = bestOverall {
+                            if isBetterShiftCandidate(cand, than: current) {
+                                bestOverall = cand
+                            }
+                        } else {
+                            bestOverall = cand
+                        }
                     }
-                } else {
-                    bestOverall = cand
                 }
+
+                return bestOverall
             }
         }
-
-        return bestOverall
     }
 
     private func isBetterShiftCandidate(_ lhs: ShiftCandidate, than rhs: ShiftCandidate) -> Bool {
@@ -1014,6 +1104,9 @@ internal struct ScrollingImageStitcher: Sendable {
     }
 
     private func searchShiftInWindow(
+        budget: Budget,
+        sharp: RowComparison,
+        smooth: RowComparison,
         prev: ProjectedSignature,
         curr: ProjectedSignature,
         unshiftedRowDiffs: [Float],
@@ -1021,7 +1114,7 @@ internal struct ScrollingImageStitcher: Sendable {
         bottomBand: Int,
         allowEdgeTrimming: Bool,
         maxBand: Int
-    ) -> ShiftCandidate? {
+    ) throws -> ShiftCandidate? {
         let h = prev.height
         let bodyTop = topBand
         let bodyBottom = h - bottomBand
@@ -1035,22 +1128,25 @@ internal struct ScrollingImageStitcher: Sendable {
 
         // Stage 1A: Coarse scan with 2px step on vertically 2-row smoothed signature so 1px lines never alias.
         let coarseStep = bodyHeight >= 140 ? 2 : 1
-        let useSmoothed = (coarseStep > 1)
+        let coarseRows = coarseStep > 1 ? smooth : sharp
+        // At stride max(1, overlap / 64), the largest sample count is 127.
+        var samples = [Float](repeating: 0, count: allowEdgeTrimming ? 128 : 0)
         var coarseCandidates: [(shift: Int, score: Float)] = []
         coarseCandidates.reserveCapacity((maxShift - minShift) / coarseStep + 1)
 
         var s = minShift
         while s <= maxShift {
+            if coarseCandidates.count.isMultiple(of: 8) { try budget.check() }
             let mad = coarseOverlapMAD(
-                prev: prev,
+                rows: coarseRows,
+                samples: &samples,
                 curr: curr,
                 unshiftedRowDiffs: unshiftedRowDiffs,
                 bodyTop: bodyTop,
                 bodyBottom: bodyBottom,
                 shift: s,
                 allowEdgeTrimming: allowEdgeTrimming,
-                maxBand: maxBand,
-                smoothed: useSmoothed
+                maxBand: maxBand
             )
             coarseCandidates.append((s, mad))
             s += coarseStep
@@ -1075,7 +1171,8 @@ internal struct ScrollingImageStitcher: Sendable {
         }
 
         // Stage 1B: Fine 1px refinement around top coarse seeds on sharp unsmoothed RGB.
-        var evaluated = Set<Int>()
+        var evaluated = [Bool](repeating: false, count: maxShift + 1)
+        var rowDiffs = [Float](repeating: 0, count: allowEdgeTrimming ? h : 0)
         var bestMatch: ShiftCandidate?
         let radius = max(4, coarseStep + 2)
 
@@ -1083,8 +1180,12 @@ internal struct ScrollingImageStitcher: Sendable {
             let lo = max(minShift, seed.shift - radius)
             let hi = min(maxShift, seed.shift + radius)
             for candidateShift in lo...hi {
-                guard evaluated.insert(candidateShift).inserted else { continue }
+                guard !evaluated[candidateShift] else { continue }
+                evaluated[candidateShift] = true
+                try budget.check()
                 guard let candidate = evaluateFineShift(
+                    rows: sharp,
+                    rowDiffs: &rowDiffs,
                     prev: prev,
                     curr: curr,
                     unshiftedRowDiffs: unshiftedRowDiffs,
@@ -1111,15 +1212,15 @@ internal struct ScrollingImageStitcher: Sendable {
     }
 
     private func coarseOverlapMAD(
-        prev: ProjectedSignature,
+        rows: RowComparison,
+        samples: inout [Float],
         curr: ProjectedSignature,
         unshiftedRowDiffs: [Float],
         bodyTop: Int,
         bodyBottom: Int,
         shift: Int,
         allowEdgeTrimming: Bool,
-        maxBand: Int,
-        smoothed: Bool
+        maxBand: Int
     ) -> Float {
         let overlap = bodyBottom - bodyTop - shift
         guard overlap > 0 else { return Float.greatestFiniteMagnitude }
@@ -1143,12 +1244,7 @@ internal struct ScrollingImageStitcher: Sendable {
             var offset = 0
             while offset < overlap {
                 let cRow = currStart + offset
-                sum += prev.rowMAD(
-                    row: prevStart + offset,
-                    to: curr,
-                    row: cRow,
-                    smoothed: smoothed
-                )
+                sum += rows.mad(prevStart + offset, cRow)
                 detailSum += curr.rowDetail[cRow]
                 count += 1
                 offset += rowStride
@@ -1161,46 +1257,42 @@ internal struct ScrollingImageStitcher: Sendable {
 
         // Collect strided overlap row errors and trim contaminated sticky prefix/suffix up to `maxBand`
         // using cumulative excess error (`shiftedDiff - unshiftedDiff`), which crosses white padding inside headers/footers.
-        var samples: [(offset: Int, sDiff: Float)] = []
-        samples.reserveCapacity(overlap / rowStride + 2)
+        var count = 0
         var offset = 0
         while offset < overlap {
-            let pRow = prevStart + offset
-            let cRow = currStart + offset
-            let d = prev.rowMAD(row: pRow, to: curr, row: cRow, smoothed: smoothed)
-            samples.append((offset, d))
+            samples[count] = rows.mad(prevStart + offset, currStart + offset)
+            count += 1
             offset += rowStride
         }
-        guard !samples.isEmpty else { return Float.greatestFiniteMagnitude }
 
-        let minCoreSamples = max(4, samples.count / 4)
+        let minCoreSamples = max(4, count / 4)
 
         var bestLo = 0
         var bestTopExcess: Float = 0
         var runningTopExcess: Float = 0
-        for idx in 0..<(samples.count - minCoreSamples) {
-            let off = samples[idx].offset
+        for idx in 0..<(count - minCoreSamples) {
+            let off = idx * rowStride
             let topRefRow = (direction == .down) ? (currStart + off) : (prevStart + off)
             guard topRefRow < maxBand else { break }
             let uTop = unshiftedRowDiffs.isEmpty ? 0 : unshiftedRowDiffs[topRefRow]
-            runningTopExcess += (samples[idx].sDiff - uTop) - 0.12
+            runningTopExcess += (samples[idx] - uTop) - 0.12
             if runningTopExcess > bestTopExcess && runningTopExcess >= 2.5 {
                 bestTopExcess = runningTopExcess
                 bestLo = idx + 1
             }
         }
 
-        var bestHi = samples.count - 1
+        var bestHi = count - 1
         var bestBotExcess: Float = 0
         var runningBotExcess: Float = 0
-        var idx = samples.count - 1
+        var idx = count - 1
         while idx - bestLo + 1 > minCoreSamples {
-            let off = samples[idx].offset
+            let off = idx * rowStride
             let botRefRow = (direction == .down) ? (prevStart + off) : (currStart + off)
-            let distFromBottom = prev.height - 1 - botRefRow
+            let distFromBottom = curr.height - 1 - botRefRow
             guard distFromBottom < maxBand else { break }
             let uBot = unshiftedRowDiffs.isEmpty ? 0 : unshiftedRowDiffs[botRefRow]
-            runningBotExcess += (samples[idx].sDiff - uBot) - 0.12
+            runningBotExcess += (samples[idx] - uBot) - 0.12
             if runningBotExcess > bestBotExcess && runningBotExcess >= 2.5 {
                 bestBotExcess = runningBotExcess
                 bestHi = idx - 1
@@ -1211,17 +1303,19 @@ internal struct ScrollingImageStitcher: Sendable {
         var sum: Float = 0
         var detailSum: Float = 0
         for i in bestLo...bestHi {
-            sum += samples[i].sDiff
-            let cRow = currStart + samples[i].offset
+            sum += samples[i]
+            let cRow = currStart + i * rowStride
             detailSum += curr.rowDetail[cRow]
         }
-        let count = Float(bestHi - bestLo + 1)
-        let meanMAD = sum / count
-        let flatPenalty: Float = (detailSum / count) < 0.5 ? 1.5 : 0.0
+        let coreCount = Float(bestHi - bestLo + 1)
+        let meanMAD = sum / coreCount
+        let flatPenalty: Float = (detailSum / coreCount) < 0.5 ? 1.5 : 0.0
         return meanMAD + flatPenalty
     }
 
     private func evaluateFineShift(
+        rows: RowComparison,
+        rowDiffs: inout [Float],
         prev: ProjectedSignature,
         curr: ProjectedSignature,
         unshiftedRowDiffs: [Float],
@@ -1248,6 +1342,8 @@ internal struct ScrollingImageStitcher: Sendable {
 
         var trimStartOffset = 0
         var trimEndOffset = overlap
+        var cachedPrefix = 0
+        var cachedSuffix = overlap
 
         if allowEdgeTrimming && !unshiftedRowDiffs.isEmpty {
             let minCoreRows = max(16, min(64, bodyHeight / 6))
@@ -1262,7 +1358,9 @@ internal struct ScrollingImageStitcher: Sendable {
                     let pRow = prevStart + off
                     let topRefRow = (direction == .down) ? cRow : pRow
                     guard topRefRow < maxBand else { break }
-                    let sDiff = prev.rowMAD(row: pRow, to: curr, row: cRow)
+                    let sDiff = rows.mad(pRow, cRow)
+                    rowDiffs[off] = sDiff
+                    cachedPrefix = off + 1
                     let uDiff = unshiftedRowDiffs[topRefRow]
                     runningExcess += (sDiff - uDiff) - 0.10
                     if runningExcess > bestExcess && runningExcess >= 6.0 {
@@ -1285,7 +1383,9 @@ internal struct ScrollingImageStitcher: Sendable {
                     let botRefRow = (direction == .down) ? pRow : cRow
                     let distFromBottom = prev.height - 1 - botRefRow
                     guard distFromBottom < maxBand else { break }
-                    let sDiff = prev.rowMAD(row: pRow, to: curr, row: cRow)
+                    if off >= cachedPrefix { rowDiffs[off] = rows.mad(pRow, cRow) }
+                    cachedSuffix = off
+                    let sDiff = rowDiffs[off]
                     let uDiff = unshiftedRowDiffs[botRefRow]
                     runningExcess += (sDiff - uDiff) - 0.10
                     if runningExcess > bestExcess && runningExcess >= 6.0 {
@@ -1301,53 +1401,49 @@ internal struct ScrollingImageStitcher: Sendable {
         guard coreOverlap >= 12 else { return nil }
 
         let evalStride = max(1, coreOverlap / 180)
-        let strideBytes = prev.sampleCount * 3
+        let rowCount = (coreOverlap + evalStride - 1) / evalStride
+        let sampleTotal = rowCount * rows.stride
+        var offset = trimStartOffset
         var madSum: Float = 0
-        var detailSum: Float = 0
-        var verticalJumpSum: Float = 0
-        var rowCount = 0
+        // Every acceptance path requires MAD <= 24. Reject impossible candidates before NCC.
+        let limit = 24 * Float(rowCount)
+        while offset < trimEndOffset {
+            madSum += (offset < cachedPrefix || offset >= cachedSuffix)
+                ? rowDiffs[offset] : rows.mad(prevStart + offset, currStart + offset)
+            if madSum > limit { return nil }
+            offset += evalStride
+        }
+        let mad = madSum / Float(rowCount)
 
         var sumA: Double = 0
         var sumB: Double = 0
         var sumAA: Double = 0
         var sumBB: Double = 0
         var sumAB: Double = 0
-        var sampleTotal = 0
-
-        var offset = trimStartOffset
+        var detailSum: Float = 0
+        var verticalJumpSum: Float = 0
+        offset = trimStartOffset
         while offset < trimEndOffset {
             let yA = prevStart + offset
             let yB = currStart + offset
-            let baseA = yA * strideBytes
-            let baseB = yB * strideBytes
-
-            var rowAbs = 0
-            for i in 0..<strideBytes {
-                let va = Int(prev.rgb[baseA + i])
-                let vb = Int(curr.rgb[baseB + i])
-                rowAbs += abs(va - vb)
-
-                let da = Double(va)
-                let db = Double(vb)
-                sumA += da
-                sumB += db
-                sumAA += da * da
-                sumBB += db * db
-                sumAB += da * db
-            }
-            madSum += Float(rowAbs) / Float(strideBytes)
+            let a = rows.previous + yA * rows.stride
+            let b = rows.current + yB * rows.stride
+            var rowA: Float = 0
+            var rowB: Float = 0
+            vDSP_sve(a, 1, &rowA, vDSP_Length(rows.stride))
+            vDSP_sve(b, 1, &rowB, vDSP_Length(rows.stride))
+            sumA += Double(rowA)
+            sumB += Double(rowB)
+            sumAA += rows.dot(a, a)
+            sumBB += rows.dot(b, b)
+            sumAB += rows.dot(a, b)
             detailSum += 0.5 * (prev.rowDetail[yA] + curr.rowDetail[yB])
             if yB > 0 {
                 verticalJumpSum += abs(curr.rowMean[yB] - curr.rowMean[yB - 1])
             }
-            sampleTotal += strideBytes
-            rowCount += 1
             offset += evalStride
         }
 
-        guard rowCount > 0, sampleTotal > 0 else { return nil }
-
-        let mad = madSum / Float(rowCount)
         let meanDetail = detailSum / Float(rowCount)
         let meanVertJump = verticalJumpSum / Float(rowCount)
 
@@ -1393,12 +1489,13 @@ internal struct ScrollingImageStitcher: Sendable {
     }
 
     private func refineShiftOnIsolatedBody(
+        budget: Budget,
         prev: ProjectedSignature,
         curr: ProjectedSignature,
         centerShift: Int,
         topSticky: Int,
         bottomSticky: Int
-    ) -> Int? {
+    ) throws -> Int? {
         let bodyTop = topSticky
         let bodyBottom = prev.height - bottomSticky
         let bodyHeight = bodyBottom - bodyTop
@@ -1412,39 +1509,51 @@ internal struct ScrollingImageStitcher: Sendable {
         let hi = min(maxShift, centerShift + 2)
         guard lo <= hi else { return nil }
 
-        var best: ShiftCandidate?
-        for s in lo...hi {
-            if let cand = evaluateFineShift(
-                prev: prev,
-                curr: curr,
-                unshiftedRowDiffs: [],
-                bodyTop: bodyTop,
-                bodyBottom: bodyBottom,
-                shift: s,
-                allowEdgeTrimming: false,
-                maxBand: 0
-            ) {
-                if let cur = best {
-                    if isBetterShiftCandidate(cand, than: cur) {
+        return try RowComparison.withRows(prev.rgb, curr.rgb, height: prev.height) { rows in
+            var unused: [Float] = []
+            var best: ShiftCandidate?
+            for s in lo...hi {
+                try budget.check()
+                if let cand = evaluateFineShift(
+                    rows: rows,
+                    rowDiffs: &unused,
+                    prev: prev,
+                    curr: curr,
+                    unshiftedRowDiffs: [],
+                    bodyTop: bodyTop,
+                    bodyBottom: bodyBottom,
+                    shift: s,
+                    allowEdgeTrimming: false,
+                    maxBand: 0
+                ) {
+                    if let cur = best {
+                        if isBetterShiftCandidate(cand, than: cur) {
+                            best = cand
+                        }
+                    } else {
                         best = cand
                     }
-                } else {
-                    best = cand
                 }
             }
+            return best?.shift
         }
-        return best?.shift
     }
 
     // MARK: - Stage 2: Exact Sticky Header & Footer Boundary Solver
 
     private func extractExactStickyBands(
-        prev: ProjectedSignature,
-        curr: ProjectedSignature,
+        prev: [UInt8],
+        curr: [UInt8],
         shift: Int,
         maxBand: Int
     ) -> (top: Int, bottom: Int) {
-        let h = prev.height
+        RowComparison.withRows(prev, curr, height: frameHeight) { rows in
+            extractExactStickyBands(rows: rows, shift: shift, maxBand: maxBand)
+        }
+    }
+
+    private func extractExactStickyBands(rows: RowComparison, shift: Int, maxBand: Int) -> (top: Int, bottom: Int) {
+        let h = frameHeight
         let cap = min(maxBand, h - shift - 12)
         guard cap >= 4 else { return (0, 0) }
         let maxGap = max(12, h / 25)
@@ -1453,12 +1562,12 @@ internal struct ScrollingImageStitcher: Sendable {
         var topStat = [Float](repeating: 0, count: cap)
         var topScroll = [Float](repeating: 0, count: cap)
         for y in 0..<cap {
-            topStat[y] = prev.rowMAD(row: y, to: curr, row: y)
+            topStat[y] = rows.mad(y, y)
             switch direction {
             case .down, .right:
-                topScroll[y] = prev.rowMAD(row: y + shift, to: curr, row: y)
+                topScroll[y] = rows.mad(y + shift, y)
             case .up:
-                topScroll[y] = prev.rowMAD(row: y, to: curr, row: y + shift)
+                topScroll[y] = rows.mad(y, y + shift)
             }
         }
         let topResult = solveStickyBoundary(statErr: topStat, scrollErr: topScroll, maxGap: maxGap)
@@ -1468,12 +1577,12 @@ internal struct ScrollingImageStitcher: Sendable {
         var botScroll = [Float](repeating: 0, count: cap)
         for b in 0..<cap {
             let y = h - 1 - b
-            botStat[b] = prev.rowMAD(row: y, to: curr, row: y)
+            botStat[b] = rows.mad(y, y)
             switch direction {
             case .down, .right:
-                botScroll[b] = prev.rowMAD(row: y, to: curr, row: y - shift)
+                botScroll[b] = rows.mad(y, y - shift)
             case .up:
-                botScroll[b] = prev.rowMAD(row: y - shift, to: curr, row: y)
+                botScroll[b] = rows.mad(y - shift, y)
             }
         }
         let botResult = solveStickyBoundary(statErr: botStat, scrollErr: botScroll, maxGap: maxGap)

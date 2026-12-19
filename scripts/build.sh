@@ -5,7 +5,11 @@ ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT_DIR"
 
 ACTION="${1:-build}"
-CONFIGURATION="${CONFIGURATION:-Debug}"
+if [[ "$ACTION" == test || "$ACTION" == all || "$ACTION" == benchmark ]]; then
+  CONFIGURATION="${CONFIGURATION:-TestOptimized}"
+else
+  CONFIGURATION="${CONFIGURATION:-Debug}"
+fi
 DERIVED_DATA="${DERIVED_DATA:-$ROOT_DIR/.build/DerivedData}"
 APP_PRODUCT="$DERIVED_DATA/Build/Products/$CONFIGURATION/Jiest.app"
 
@@ -20,10 +24,10 @@ ensure_xcode_developer_dir() {
 
 usage() {
   cat <<EOF
-Usage: $(basename "$0") [generate|build|test|all|clean]
+Usage: $(basename "$0") [generate|build|test|benchmark|all|clean]
 
 Environment variables:
-  CONFIGURATION   Build configuration: Debug or Release (default: Debug)
+  CONFIGURATION   Debug, TestOptimized or Release. Tests default to TestOptimized, builds to Debug.
   DERIVED_DATA    DerivedData directory (default: $ROOT_DIR/.build/DerivedData)
 
 Output bundle:
@@ -36,7 +40,7 @@ case "$ACTION" in
     usage
     exit 0
     ;;
-  generate|build|test|all|clean)
+  generate|build|test|benchmark|all|clean)
     ;;
   *)
     usage >&2
@@ -71,6 +75,20 @@ case "$ACTION" in
       -configuration "$CONFIGURATION" \
       -derivedDataPath "$DERIVED_DATA" \
       test
+    ;;
+  benchmark)
+    ensure_xcode_developer_dir
+    echo "==> Measuring scrolling capture ($CONFIGURATION)..."
+    TEST_RUNNER_JIEST_SCROLL_PERF=1 xcodebuild \
+      -project "$ROOT_DIR/Jiest.xcodeproj" \
+      -scheme Jiest \
+      -configuration "$CONFIGURATION" \
+      -destination "platform=macOS,arch=$(uname -m)" \
+      -derivedDataPath "$DERIVED_DATA/Benchmark-$CONFIGURATION" \
+      -parallel-testing-enabled NO \
+      -only-testing:JiestTests/ScrollingCaptureResponsivenessTests \
+      -only-testing:JiestTests/ScrollingImageStitcherTests \
+      ENABLE_TESTABILITY=YES ONLY_ACTIVE_ARCH=YES test
     ;;
   all)
     ensure_xcode_developer_dir

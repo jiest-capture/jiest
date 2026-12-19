@@ -4,7 +4,6 @@ import CoreGraphics
 import Foundation
 import ImageIO
 import SwiftUI
-import UniformTypeIdentifiers
 
 // MARK: - Library Popover ViewModel
 
@@ -25,11 +24,23 @@ enum LibraryGroupFilter: String, CaseIterable {
     }
 }
 
+private extension CaptureHistoryEntry {
+    var thumbnailKey: String { id.uuidString + "-" + (libraryFile?.identity ?? "") }
+}
+
 @MainActor
 final class LibraryPopoverViewModel: ObservableObject {
-    @Published var entries: [CaptureHistoryEntry] = []
+    @Published var entries: [CaptureHistoryEntry] = [] {
+        didSet {
+            let keys = Set(entries.map(\.thumbnailKey))
+            for entry in oldValue where !keys.contains(entry.thumbnailKey) {
+                thumbnailCache.removeObject(forKey: entry.thumbnailKey as NSString)
+            }
+        }
+    }
     @Published var searchQuery: String = "" {
         didSet {
+            clearSelection()
             guard !suppressSearchDidSet else { return }
             scheduleSearchReload()
         }
@@ -58,10 +69,19 @@ final class LibraryPopoverViewModel: ObservableObject {
         }
     }
     @Published var selectedEntryIDs: Set<UUID> = []
-    @Published var libraryGroup: LibraryGroupFilter = .all
+    @Published var libraryGroup: LibraryGroupFilter = .all {
+        didSet {
+            clearSelection()
+            statusMessage = Self.formattedItemCount(displayedEntries.count)
+        }
+    }
+    @Published var pendingRemoval: LibraryRemovalRequest?
+    @Published var removalFeedback: LibraryRemovalFeedback?
+    @Published private(set) var isRemoving = false
+    @Published private(set) var pendingUndo: [LibraryRemovalReceipt] = []
     @Published var isLoading: Bool = false
     @Published var statusMessage: String?
-    let thumbnailLoadedPublisher = PassthroughSubject<UUID, Never>()
+    let thumbnailLoadedPublisher = PassthroughSubject<String, Never>()
     private var suppressSearchDidSet = false
 
     static let quickTagFilters: [String] = ["code", "error", "terminal", "web", "chat", "receipt", "qr", "design", "doc", "scrolling", "chart"]
@@ -84,6 +104,7 @@ final class LibraryPopoverViewModel: ObservableObject {
     }
 
     func toggleSelection(_ id: UUID) {
+        guard !isRemoving, !isLoading else { return }
         if selectedEntryIDs.contains(id) {
             selectedEntryIDs.remove(id)
         } else {
@@ -91,16 +112,26 @@ final class LibraryPopoverViewModel: ObservableObject {
         }
     }
 
-    func deleteSelectedEntries() {
-        let targets = entries.filter { selectedEntryIDs.contains($0.id) }
+    var selectedVisibleEntries: [CaptureHistoryEntry] {
+        displayedEntries.filter { selectedEntryIDs.contains($0.id) }
+    }
+
+    func clearSelection() {
         selectedEntryIDs.removeAll()
-        for entry in targets {
-            deleteEntry(entry)
+        pendingRemoval = nil
+    }
+
+    func activate(_ entry: CaptureHistoryEntry) {
+        let flags = NSEvent.modifierFlags
+        if flags.contains(.command) || flags.contains(.shift) || !selectedEntryIDs.isEmpty {
+            toggleSelection(entry.id)
+        } else {
+            openEntryInEditor(entry)
         }
     }
 
     func collageSelected(layout: CollageLayout) {
-        let targets = entries.filter { selectedEntryIDs.contains($0.id) }
+        let targets = selectedVisibleEntries
         guard targets.count >= 2 else { return }
         let libraryService = system.library
         Task { @MainActor [weak self] in
@@ -143,12 +174,12 @@ final class LibraryPopoverViewModel: ObservableObject {
     private let tools: ToolsModuleServices
     private let system: SystemModuleServices
     private weak var coordinator: (any AppCoordinating)?
-    private let thumbnailCache: NSCache<NSUUID, NSImage> = {
-        let cache = NSCache<NSUUID, NSImage>()
+    private let thumbnailCache: NSCache<NSString, NSImage> = {
+        let cache = NSCache<NSString, NSImage>()
         cache.countLimit = 80
         return cache
     }()
-    private var inFlightThumbnailIDs: Set<UUID> = []
+    private var inFlightThumbnailIDs: Set<String> = []
     private var reloadTask: Task<Void, Never>?
     private var cancellables: Set<AnyCancellable> = []
     private static let legacyFavoritesDefaultsKey = "com.jiest.library.favorites"
@@ -195,7 +226,7 @@ final class LibraryPopoverViewModel: ObservableObject {
     }
 
     private func migrateLegacyFavoritesIfNeeded() {
-        let defaults = UserDefaults.standard
+        let defaults = preferencesStore.backingUserDefaults
         guard !defaults.bool(forKey: Self.legacyFavoritesMigratedKey) else { return }
         let saved = Set(defaults.stringArray(forKey: Self.legacyFavoritesDefaultsKey) ?? [])
         defaults.set(true, forKey: Self.legacyFavoritesMigratedKey)
@@ -238,6 +269,7 @@ final class LibraryPopoverViewModel: ObservableObject {
                 self.entries[idx].isFavorite = nextState
                 if self.showFavoritesOnly && !nextState {
                     self.entries.remove(at: idx)
+                    self.clearSelection()
                 }
             }
             self.statusMessage = Self.formattedItemCount(self.displayedEntries.count)
@@ -276,6 +308,7 @@ final class LibraryPopoverViewModel: ObservableObject {
     }
 
     func findSimilar(to entry: CaptureHistoryEntry) {
+        clearSelection()
         reloadTask?.cancel()
         let folderPath = preferencesStore.preferences.saveFolderPath
         let folderURL = URL(fileURLWithPath: (folderPath as NSString).expandingTildeInPath, isDirectory: true)
@@ -293,7 +326,8 @@ final class LibraryPopoverViewModel: ObservableObject {
     }
 
     func copyOCRText(for entry: CaptureHistoryEntry) {
-        guard let text = entry.ocrPreviewText?.trimmingCharacters(in: .whitespacesAndNewlines),
+        guard entry.matchesCurrentFile,
+              let text = entry.ocrPreviewText?.trimmingCharacters(in: .whitespacesAndNewlines),
               !text.isEmpty else {
             coordinator?.uiServices.editorWindows.showHUDNotification(
                 title: L10n.tr("hud.no_text_or_qr"),
@@ -332,6 +366,7 @@ final class LibraryPopoverViewModel: ObservableObject {
     }
 
     func reload() {
+        clearSelection()
         reloadTask?.cancel()
         similarReferenceEntry = nil
         let folderPath = preferencesStore.preferences.saveFolderPath
@@ -363,6 +398,7 @@ final class LibraryPopoverViewModel: ObservableObject {
 
     private func scheduleSearchReload() {
         reloadTask?.cancel()
+        isLoading = true
         reloadTask = Task { @MainActor [weak self] in
             try? await Task.sleep(for: .milliseconds(140))
             guard !Task.isCancelled else { return }
@@ -372,7 +408,11 @@ final class LibraryPopoverViewModel: ObservableObject {
 
     /// Non-blocking thumbnail lookup: returns cached NSImage immediately or schedules background ImageIO thumbnail decode.
     func cachedThumbnailImage(for entry: CaptureHistoryEntry) -> NSImage? {
-        let key = entry.id as NSUUID
+        let key = entry.thumbnailKey as NSString
+        guard entry.matchesCurrentFile else {
+            thumbnailCache.removeObject(forKey: key)
+            return nil
+        }
         if let cached = thumbnailCache.object(forKey: key) {
             return cached
         }
@@ -381,23 +421,23 @@ final class LibraryPopoverViewModel: ObservableObject {
     }
 
     private func requestThumbnailLoadIfNeeded(for entry: CaptureHistoryEntry) {
-        guard !inFlightThumbnailIDs.contains(entry.id) else { return }
-        inFlightThumbnailIDs.insert(entry.id)
+        let key = entry.thumbnailKey
+        guard inFlightThumbnailIDs.insert(key).inserted else { return }
         let sourceURL = entry.thumbnailURL ?? entry.fileURL
-        let entryID = entry.id
 
         Task.detached(priority: .utility) {
             let cgThumb = Self.decodeThumbnailCGImage(at: sourceURL, maxPixelSize: 320)
             await MainActor.run { [weak self] in
                 guard let self else { return }
-                self.inFlightThumbnailIDs.remove(entryID)
+                self.inFlightThumbnailIDs.remove(key)
+                guard entry.matchesCurrentFile else { return }
                 if let cgThumb {
                     let nsImage = NSImage(
                         cgImage: cgThumb,
                         size: NSSize(width: cgThumb.width, height: cgThumb.height)
                     )
-                    self.thumbnailCache.setObject(nsImage, forKey: entryID as NSUUID)
-                    self.thumbnailLoadedPublisher.send(entryID)
+                    self.thumbnailCache.setObject(nsImage, forKey: key as NSString)
+                    self.thumbnailLoadedPublisher.send(key)
                 }
             }
         }
@@ -523,74 +563,85 @@ final class LibraryPopoverViewModel: ObservableObject {
         system.exportClipboard.revealInFinder(entry.fileURL)
     }
 
-    func deleteEntry(_ entry: CaptureHistoryEntry, deleteFromDisk: Bool = true) {
-        let libraryService = system.library
-        Task { @MainActor [weak self] in
-            guard let self else { return }
+    func requestRemoval(_ action: LibraryRemovalAction, entry: CaptureHistoryEntry? = nil) {
+        guard !isRemoving, !isLoading else { return }
+        let targets = entry.map { candidate in
+            displayedEntries.filter { $0.id == candidate.id && $0.fileURL == candidate.fileURL }
+        } ?? selectedVisibleEntries
+        guard !targets.isEmpty,
+              action != .moveToTrash || targets.allSatisfy(\.canMoveToTrash) else { return }
+        pendingRemoval = LibraryRemovalRequest(action: action, entries: targets)
+    }
+
+    func confirmRemoval() async {
+        guard !isRemoving, !isLoading, let request = pendingRemoval else { return }
+        let visible = displayedEntries
+        guard request.entries.allSatisfy({ visible.contains($0) }) else {
+            clearSelection()
+            return
+        }
+        isRemoving = true
+        defer { isRemoving = false }
+        clearSelection()
+        var removed: [LibraryRemovalReceipt] = []
+        var failures: [String] = []
+        for entry in request.entries {
             do {
-                try await libraryService.deleteEntry(entry, deleteFileFromDisk: deleteFromDisk)
-                self.thumbnailCache.removeObject(forKey: entry.id as NSUUID)
-                self.entries.removeAll { $0.id == entry.id }
-                self.statusMessage = Self.formattedItemCount(self.displayedEntries.count)
+                let receipt = try await system.library.removeEntry(entry, action: request.action)
+                removed.append(receipt)
+                thumbnailCache.removeObject(forKey: entry.thumbnailKey as NSString)
+                entries.removeAll { $0.id == entry.id && $0.fileURL == entry.fileURL }
             } catch {
-                self.coordinator?.uiServices.editorWindows.showHUDNotification(
-                    title: L10n.tr("hud.delete_failed"),
-                    subtitle: error.localizedDescription,
-                    systemImage: "exclamationmark.triangle",
-                    actionTitle: nil,
-                    onAction: nil
-                )
+                failures.append("\(entry.fileURL.lastPathComponent) — \(error.localizedDescription)")
             }
         }
-    }
-
-    func makeFilePromisePayload(for entry: CaptureHistoryEntry) -> (provider: NSFilePromiseProvider, previewImage: NSImage?) {
-        let preview = thumbnailCache.object(forKey: entry.id as NSUUID)
-        if let decoded = try? tools.imageEncoding.decodeImage(from: entry.fileURL) {
-            let meta = CaptureMetadata(
-                capturedAt: entry.capturedAt,
-                mode: entry.mode,
-                sourceAppName: entry.sourceAppName,
-                backingScaleFactor: decoded.scaleFactor,
-                fileURL: entry.fileURL
-            )
-            let provider = system.exportClipboard.makeFilePromiseProvider(
-                for: decoded.image,
-                metadata: meta,
-                preferences: preferencesStore.preferences
-            )
-            return (provider, preview)
+        if !removed.isEmpty { pendingUndo = removed }
+        statusMessage = Self.formattedItemCount(displayedEntries.count)
+        removalFeedback = LibraryRemovalFeedback(
+            title: request.action.resultTitle(count: removed.count), failures: failures
+        )
+        if !failures.isEmpty {
+            if let ref = similarReferenceEntry { findSimilar(to: ref) } else { reload() }
         }
-        let fallbackProvider = NSFilePromiseProvider(fileType: UTType.png.identifier, delegate: ExistingFilePromiseDelegate(sourceURL: entry.fileURL))
-        return (fallbackProvider, preview)
-    }
-}
-
-private final class ExistingFilePromiseDelegate: NSObject, NSFilePromiseProviderDelegate {
-    let sourceURL: URL
-
-    init(sourceURL: URL) {
-        self.sourceURL = sourceURL
     }
 
-    func filePromiseProvider(_ filePromiseProvider: NSFilePromiseProvider, fileNameForType fileType: String) -> String {
-        sourceURL.lastPathComponent
-    }
-
-    func filePromiseProvider(
-        _ filePromiseProvider: NSFilePromiseProvider,
-        writePromiseTo url: URL,
-        completionHandler: @escaping (Error?) -> Void
-    ) {
-        do {
-            if FileManager.default.fileExists(atPath: url.path) {
-                try FileManager.default.removeItem(at: url)
+    func undoRemoval() async {
+        guard !isRemoving, !pendingUndo.isEmpty else { return }
+        isRemoving = true
+        defer { isRemoving = false }
+        var remaining: [LibraryRemovalReceipt] = []
+        var failures: [String] = []
+        for receipt in pendingUndo {
+            do {
+                try await system.library.undoRemoval(receipt)
+            } catch {
+                failures.append("\(receipt.entry.fileURL.lastPathComponent) — \(error.localizedDescription)")
+                remaining.append(receipt)
             }
-            try FileManager.default.copyItem(at: sourceURL, to: url)
-            completionHandler(nil)
-        } catch {
-            completionHandler(error)
         }
+        removalFeedback = LibraryRemovalFeedback(
+            title: L10n.tr("library.removal.restored", pendingUndo.count - remaining.count),
+            failures: failures
+        )
+        pendingUndo = remaining
+        if let ref = similarReferenceEntry { findSimilar(to: ref) } else { reload() }
+    }
+
+    func makeFilePromisePayload(for entry: CaptureHistoryEntry) -> (provider: NSFilePromiseProvider, previewImage: NSImage?)? {
+        guard entry.matchesCurrentFile,
+              let decoded = try? tools.imageEncoding.decodeImage(from: entry.fileURL),
+              entry.matchesCurrentFile else {
+            statusMessage = L10n.tr("redact.output_changed")
+            return nil
+        }
+        let meta = CaptureMetadata(
+            capturedAt: entry.capturedAt, mode: entry.mode, sourceAppName: entry.sourceAppName,
+            backingScaleFactor: decoded.scaleFactor, fileURL: entry.fileURL
+        )
+        let provider = system.exportClipboard.makeFilePromiseProvider(
+            for: decoded.image, metadata: meta, preferences: preferencesStore.preferences
+        )
+        return (provider, thumbnailCache.object(forKey: entry.thumbnailKey as NSString))
     }
 }
 
@@ -677,19 +728,28 @@ struct LibraryPopoverView: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            quickCaptureActionBar
-            Divider().opacity(0.6)
-            searchAndLayoutBar
-            tagFilterBar
-            libraryBatchBar
-            if let ref = viewModel.similarReferenceEntry {
-                similarModeBanner(for: ref)
+            if let request = viewModel.pendingRemoval {
+                LibraryRemovalReview(request: request, viewModel: viewModel)
+            } else {
+                quickCaptureActionBar
+                Divider().opacity(0.6)
+                searchAndLayoutBar
+                tagFilterBar
+                libraryBatchBar
+                if let ref = viewModel.similarReferenceEntry {
+                    similarModeBanner(for: ref)
+                }
+                Divider().opacity(0.6)
+                if let feedback = viewModel.removalFeedback {
+                    LibraryRemovalBanner(feedback: feedback, viewModel: viewModel)
+                }
+                galleryContent
+                Divider().opacity(0.6)
+                footerBar
             }
-            Divider().opacity(0.6)
-            galleryContent
-            Divider().opacity(0.6)
-            footerBar
         }
+        .disabled(viewModel.isRemoving)
+        .overlay { if viewModel.isRemoving { ProgressView().controlSize(.small) } }
         .background(BSVisualEffectView(material: .popover, blendingMode: .behindWindow))
         .environment(\.locale, localization.resolvedLanguage.locale)
         .onAppear {
@@ -958,7 +1018,7 @@ struct LibraryPopoverView: View {
                 DragOutOverlayRepresentable(
                     tooltip: L10n.tr("library.drag_export_tooltip", entry.fileURL.lastPathComponent),
                     providerFactory: { viewModel.makeFilePromisePayload(for: entry) },
-                    onClick: { viewModel.openEntryInEditor(entry) }
+                    onClick: { viewModel.activate(entry) }
                 )
 
                 HStack(spacing: 3) {
@@ -1012,14 +1072,7 @@ struct LibraryPopoverView: View {
             RoundedRectangle(cornerRadius: BSTheme.cornerRadiusSmall, style: .continuous)
                 .strokeBorder(viewModel.selectedEntryIDs.contains(entry.id) ? Color.accentColor : Color.clear, lineWidth: 2)
         )
-        .onTapGesture {
-            let flags = NSEvent.modifierFlags
-            if flags.contains(.command) || flags.contains(.shift) || !viewModel.selectedEntryIDs.isEmpty {
-                viewModel.toggleSelection(entry.id)
-            } else {
-                viewModel.openEntryInEditor(entry)
-            }
-        }
+        .onTapGesture { viewModel.activate(entry) }
     }
 
     private var libraryBatchBar: some View {
@@ -1031,8 +1084,9 @@ struct LibraryPopoverView: View {
             }
             .labelsHidden()
             .frame(width: 110)
-            if !viewModel.selectedEntryIDs.isEmpty {
-                Text("\(viewModel.selectedEntryIDs.count)")
+            let selected = viewModel.selectedVisibleEntries
+            if !selected.isEmpty {
+                Text("\(selected.count)")
                     .font(.system(size: 10, weight: .semibold, design: .monospaced))
                 Button(L10n.tr("library.batch.collage")) { viewModel.collageSelected(layout: .horizontal) }
                     .buttonStyle(.bordered)
@@ -1040,9 +1094,19 @@ struct LibraryPopoverView: View {
                 Button(L10n.tr("library.batch.diff")) { viewModel.collageSelected(layout: .beforeAfterSplit) }
                     .buttonStyle(.bordered)
                     .controlSize(.mini)
-                Button(L10n.tr("library.batch.delete")) { viewModel.deleteSelectedEntries() }
-                    .buttonStyle(.bordered)
-                    .controlSize(.mini)
+                Menu {
+                    removalButtons(for: nil, canTrash: selected.allSatisfy(\.canMoveToTrash))
+                } label: {
+                    Image(systemName: "ellipsis.circle")
+                }
+                .menuStyle(.borderlessButton)
+                .fixedSize()
+                .help(L10n.tr("library.removal.actions"))
+                Button { viewModel.clearSelection() } label: {
+                    Image(systemName: "xmark.circle")
+                }
+                .buttonStyle(.plain)
+                .help(L10n.tr("common.cancel"))
             }
             Spacer()
         }
@@ -1134,10 +1198,11 @@ struct LibraryPopoverView: View {
             DragOutOverlayRepresentable(
                 tooltip: L10n.tr("library.drag_drop_tooltip", entry.fileURL.lastPathComponent),
                 providerFactory: { viewModel.makeFilePromisePayload(for: entry) },
-                onClick: { viewModel.openEntryInEditor(entry) }
+                onClick: { viewModel.activate(entry) }
             )
             .padding(.trailing, 26)
         }
+        .background(viewModel.selectedEntryIDs.contains(entry.id) ? Color.accentColor.opacity(0.16) : Color.clear)
         .contextMenu { entryContextMenu(for: entry) }
     }
 
@@ -1157,7 +1222,21 @@ struct LibraryPopoverView: View {
         Button(L10n.tr("library.context.reindex_ocr")) { viewModel.reindexEntry(entry) }
         Button(L10n.tr("library.context.reveal_in_finder")) { viewModel.revealInFinder(entry) }
         Divider()
-        Button(L10n.tr("common.delete"), role: .destructive) { viewModel.deleteEntry(entry, deleteFromDisk: true) }
+        removalButtons(for: entry, canTrash: entry.canMoveToTrash)
+    }
+
+    @ViewBuilder
+    private func removalButtons(for entry: CaptureHistoryEntry?, canTrash: Bool) -> some View {
+        Button(L10n.tr("library.removal.remove")) {
+            viewModel.requestRemoval(.removeFromLibrary, entry: entry)
+        }
+        if canTrash {
+            Button(L10n.tr("library.removal.trash"), role: .destructive) {
+                viewModel.requestRemoval(.moveToTrash, entry: entry)
+            }
+        } else {
+            Text(L10n.tr("library.removal.external"))
+        }
     }
 
     // MARK: - Footer Bar
@@ -1173,6 +1252,12 @@ struct LibraryPopoverView: View {
                 .font(.system(size: 11))
                 .foregroundStyle(.secondary)
             Spacer()
+            if !viewModel.pendingUndo.isEmpty {
+                Button(L10n.tr("main_menu.edit.undo")) {
+                    Task { await viewModel.undoRemoval() }
+                }
+                .controlSize(.small)
+            }
             Button {
                 viewModel.reload()
             } label: {
@@ -1240,7 +1325,7 @@ private struct LibraryThumbnailImageView: View {
     }
 
     var body: some View {
-        let targetID = entry.id
+        let targetID = entry.thumbnailKey
         ZStack {
             if let image {
                 if imageCornerRadius > 0 {
@@ -1268,7 +1353,7 @@ private struct LibraryThumbnailImageView: View {
                 image = viewModel.cachedThumbnailImage(for: entry)
             }
         }
-        .onChange(of: entry.id) { _, _ in
+        .onChange(of: entry.thumbnailKey) { _, _ in
             image = viewModel.cachedThumbnailImage(for: entry)
         }
         .onReceive(viewModel.thumbnailLoadedPublisher.filter { $0 == targetID }) { _ in

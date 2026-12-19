@@ -220,7 +220,8 @@ public struct HelperPermissionStatusDTO: Codable, Sendable, Equatable {
 }
 
 public struct HelperRecordingStartRequestDTO: Codable, Sendable, Equatable {
-    public let regionAppKit: HelperRectDTO?
+    public let sessionID: UUID
+    public let target: RecordingTarget
     public let outputPath: String
     public let format: String // "mp4" | "gif"
     public let fps: Int
@@ -228,20 +229,20 @@ public struct HelperRecordingStartRequestDTO: Codable, Sendable, Equatable {
     public let showCursor: Bool
     public let captureSystemAudio: Bool
     public let maxDurationSeconds: Int
-    public let lockedWindowID: UInt32?
 
     public init(
-        regionAppKit: HelperRectDTO?,
+        sessionID: UUID,
+        target: RecordingTarget,
         outputPath: String,
         format: String,
         fps: Int,
         maxDimension: Int?,
         showCursor: Bool,
         captureSystemAudio: Bool,
-        maxDurationSeconds: Int,
-        lockedWindowID: UInt32?
+        maxDurationSeconds: Int
     ) {
-        self.regionAppKit = regionAppKit
+        self.sessionID = sessionID
+        self.target = target
         self.outputPath = outputPath
         self.format = format
         self.fps = fps
@@ -249,17 +250,20 @@ public struct HelperRecordingStartRequestDTO: Codable, Sendable, Equatable {
         self.showCursor = showCursor
         self.captureSystemAudio = captureSystemAudio
         self.maxDurationSeconds = maxDurationSeconds
-        self.lockedWindowID = lockedWindowID
     }
 }
 
 public struct HelperRecordingStatusDTO: Codable, Sendable, Equatable {
+    public let sessionID: UUID
+    public let interruption: RecordingInterruption?
     public let isRecording: Bool
     public let isPaused: Bool
     public let frameCount: Int
     public let elapsedSeconds: Double
 
-    public init(isRecording: Bool, isPaused: Bool, frameCount: Int, elapsedSeconds: Double) {
+    public init(sessionID: UUID, interruption: RecordingInterruption?, isRecording: Bool, isPaused: Bool, frameCount: Int, elapsedSeconds: Double) {
+        self.sessionID = sessionID
+        self.interruption = interruption
         self.isRecording = isRecording
         self.isPaused = isPaused
         self.frameCount = frameCount
@@ -333,12 +337,13 @@ public enum HelperIPCCommand: Codable, Sendable {
     case resolveBrowserWebAreaOrigin(ownerPID: Int32)
     case isExternalTextInputFocused
     case isPasswordInputFocused
-    case recordingStart(HelperRecordingStartRequestDTO)
-    case recordingStatus
-    case recordingPause
-    case recordingResume
-    case recordingStop
-    case recordingCancel
+    case recordingBegin(HelperRecordingStartRequestDTO)
+    case recordingConfirm(UUID)
+    case recordingStatus(UUID)
+    case recordingPause(UUID)
+    case recordingResume(UUID)
+    case recordingStop(UUID)
+    case recordingCancel(UUID)
     case shutdown
 }
 
@@ -378,6 +383,7 @@ public enum HelperIPCPayload: Codable, Sendable {
     case axElements([HelperDetectedElementDTO])
     case optionalPoint(HelperPointDTO?)
     case recordingStatus(HelperRecordingStatusDTO)
+    case recordingSaved(sessionID: UUID, path: String, interruption: RecordingInterruption?)
     case string(String)
 }
 

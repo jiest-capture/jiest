@@ -90,6 +90,8 @@ public actor CaptureLibraryService: CaptureLibraryServicing {
     private let spotlightIndexer: CoreSpotlightIndexer
     private let embeddingProvider: any EmbeddingProviding
     private let sidecarsDirectoryURL: URL
+    private let moveToTrash: @Sendable (URL) throws -> URL
+    private var changingFiles: Set<URL> = []
 
     private let configSnapshotProvider: (@Sendable () -> IndexingConfigSnapshot)?
     private let primaryLanguageProvider: (@Sendable () async -> String)?
@@ -114,13 +116,13 @@ public actor CaptureLibraryService: CaptureLibraryServicing {
     /// Cached header metadata keyed by standardized file URL.
     private var metadataCache: [URL: CaptureFileMetadata] = [:]
     /// Stable UUIDs per file URL so SwiftUI galleries do not flicker across refreshes.
-    private var stableIDsByPath: [URL: UUID] = [:]
+    private var stableIDsByPath: [URL: (identity: String?, id: UUID)] = [:]
     /// Session-recorded enrichment metadata (app name, capture mode, OCR text, pin flag) keyed by file URL.
     private var recordedByPath: [URL: CaptureHistoryEntry] = [:]
     /// Fallback in-memory captures for entries recorded before saving to disk.
     private var inMemoryCaptures: [UUID: CaptureResult] = [:]
     /// Optional OCR preview text indexed by standardized file URL.
-    private var ocrPreviewByPath: [URL: String] = [:]
+    private var ocrPreviewByPath: [URL: (identity: String?, text: String)] = [:]
 
     public init(
         imageEncoding: any ImageEncodingServicing,
@@ -134,9 +136,16 @@ public actor CaptureLibraryService: CaptureLibraryServicing {
         excludedBundleIDsProvider: (@Sendable () async -> [String])? = nil,
         isSemanticVisualEnabledProvider: (@Sendable () async -> Bool)? = nil,
         isSpotlightEnabledProvider: (@Sendable () async -> Bool)? = nil,
-        configSnapshotProvider: (@Sendable () -> IndexingConfigSnapshot)? = nil
+        configSnapshotProvider: (@Sendable () -> IndexingConfigSnapshot)? = nil,
+        trashHandler: (@Sendable (URL) throws -> URL)? = nil
     ) {
         self.imageEncoding = imageEncoding
+        self.moveToTrash = trashHandler ?? { url in
+            var result: NSURL?
+            try FileManager.default.trashItem(at: url, resultingItemURL: &result)
+            guard let result else { throw LibraryRemovalError.unavailable }
+            return result as URL
+        }
         self.ocrService = ocr
         self.embeddingProvider = embeddingProvider
         self.spotlightIndexer = CoreSpotlightIndexer()
@@ -298,9 +307,14 @@ public actor CaptureLibraryService: CaptureLibraryServicing {
 
         for path in standardizedPaths {
             let fileURL = URL(fileURLWithPath: path).standardizedFileURL
-            guard FileManager.default.fileExists(atPath: path) else { continue }
+            let state = await sqliteStore.fileStates(path: path)[path]
+            guard !changingFiles.contains(fileURL),
+                  let identity = try? LibraryFileState.identity(at: fileURL),
+                  state.map({ !$0.hidden && $0.identity == identity }) ?? true else { continue }
             if let record = recordsByPath[path] {
-                results.append(makeEntry(from: record, fileURL: fileURL))
+                var entry = makeEntry(from: record, fileURL: fileURL)
+                entry.libraryFile = state ?? LibraryFileState(identity: identity, managed: false, hidden: false)
+                results.append(entry)
             } else if let recorded = recordedByPath[fileURL] {
                 results.append(recorded)
             }
@@ -383,7 +397,9 @@ public actor CaptureLibraryService: CaptureLibraryServicing {
 
         // Lightweight projection skips ocr_layout_blob to save memory and I/O
         let storedByPath = await sqliteStore.fetchLightRecordsByPath()
+        let fileStates = await sqliteStore.fileStates()
 
+        var replacedPaths = Set<String>()
         var presentStandardizedURLs: Set<URL> = []
         var entries: [CaptureHistoryEntry] = []
         entries.reserveCapacity(urls.count)
@@ -398,11 +414,23 @@ public actor CaptureLibraryService: CaptureLibraryServicing {
             }
 
             let fileURL = rawURL.standardizedFileURL
-            presentStandardizedURLs.insert(fileURL)
-
+            guard let identity = try? LibraryFileState.identity(at: fileURL) else { continue }
+            let registration = fileStates[fileURL.path]
+            let previous = storedByPath[fileURL.path]
             let createdAt = values?.creationDate ?? values?.contentModificationDate ?? Date.distantPast
             let modifiedAt = values?.contentModificationDate ?? createdAt
             let fileSize = Int64(values?.fileSize ?? 0)
+            let replaced = registration.map { $0.identity != identity }
+                ?? previous.map { ($0.fileSize > 0 && $0.fileSize != fileSize)
+                    || ($0.fileMtime > 0 && $0.fileMtime != modifiedAt.timeIntervalSince1970) }
+                ?? false
+            let state = !replaced ? registration : nil
+            guard state?.hidden != true, !changingFiles.contains(fileURL) else { continue }
+            presentStandardizedURLs.insert(fileURL)
+            if replaced { replacedPaths.insert(fileURL.path) }
+            if replaced || recordedByPath[fileURL].map({ $0.libraryFile?.identity != identity }) == true {
+                clearFileCaches(at: fileURL)
+            }
 
             let metadata = resolveMetadata(
                 for: fileURL,
@@ -411,15 +439,17 @@ public actor CaptureLibraryService: CaptureLibraryServicing {
                 fileSizeBytes: fileSize
             )
 
-            let recorded = recordedByPath[fileURL]
-            let stored = storedByPath[fileURL.path]
-            let entryID = recorded?.id ?? stored?.id ?? stableID(for: fileURL)
-            let ocrPreview = ocrPreviewByPath[fileURL] ?? recorded?.ocrPreviewText ?? stored?.ocrDisplayText ?? stored?.ocrText
+            let recorded = replaced ? nil : recordedByPath[fileURL]
+            let stored = replaced ? nil : storedByPath[fileURL.path]
+            let entryID = recorded?.id ?? stored?.id ?? stableID(for: fileURL, identity: identity)
+            let preview = ocrPreviewByPath[fileURL]
+            let ocrPreview = preview?.identity == identity ? preview?.text
+                : recorded?.ocrPreviewText ?? stored?.ocrDisplayText ?? stored?.ocrText
             let hasSidecar = (recorded?.hasEditableSidecar ?? false)
                 || (stored?.hasEditableSidecar ?? false)
-                || sidecarManifestExists(for: fileURL)
+                || (!replaced && sidecarManifestExists(for: fileURL, identity: identity))
 
-            let entry = CaptureHistoryEntry(
+            var entry = CaptureHistoryEntry(
                 id: entryID,
                 fileURL: fileURL,
                 thumbnailURL: recorded?.thumbnailURL,
@@ -438,6 +468,14 @@ public actor CaptureLibraryService: CaptureLibraryServicing {
                 ocrPreviewText: ocrPreview,
                 highlightedSnippet: nil
             )
+            entry.libraryFile = state ?? LibraryFileState(identity: identity, managed: false, hidden: false)
+            if replaced, let previous {
+                try? await persistRecord(
+                    entry, prior: nil, mtime: modifiedAt.timeIntervalSince1970,
+                    fileSize: fileSize, generation: previous.ocrGeneration + 1, replacing: previous.id
+                )
+                await spotlightIndexer.removeEntry(fileURL: fileURL)
+            }
             entries.append(entry)
         }
 
@@ -551,7 +589,7 @@ public actor CaptureLibraryService: CaptureLibraryServicing {
             var matchedEntries: [(entry: CaptureHistoryEntry, score: Double)] = []
             for var entry in filtered {
                 let path = entry.fileURL.path
-                if let candidate = rrfScoreByPath[path] {
+                if !replacedPaths.contains(path), let candidate = rrfScoreByPath[path] {
                     entry.highlightedSnippet = candidate.snippet
                     matchedEntries.append((entry, candidate.score))
                 } else if !fallbackTokens.isEmpty && fallbackTokens.allSatisfy({ tok in
@@ -596,15 +634,25 @@ public actor CaptureLibraryService: CaptureLibraryServicing {
             inMemoryCaptures[capture.id] = capture
         }
 
+        let identity = try savedURL.map { _ in try LibraryFileState.identity(at: resolvedURL) }
         let fileAttrs = try? FileManager.default.attributesOfItem(atPath: resolvedURL.path)
         let mtime = (fileAttrs?[.modificationDate] as? Date)?.timeIntervalSince1970 ?? Date().timeIntervalSince1970
         let fileSize = (fileAttrs?[.size] as? NSNumber)?.int64Value ?? 0
 
-        let existing = await sqliteStore.fetchRecord(forPath: resolvedURL.path)
-        let nextGeneration = (existing?.ocrGeneration ?? 0) + 1
-
-        let entry = CaptureHistoryEntry(
-            id: existing?.id ?? capture.id,
+        guard changingFiles.insert(resolvedURL).inserted else { throw LibraryRemovalError.changed }
+        defer { changingFiles.remove(resolvedURL) }
+        let previous = await sqliteStore.fetchRecord(forPath: resolvedURL.path)
+        let registration = await sqliteStore.fileStates(path: resolvedURL.path)[resolvedURL.path]
+        if let identity, (try? LibraryFileState.identity(at: resolvedURL)) != identity {
+            throw LibraryRemovalError.changed
+        }
+        let replaced = savedURL != nil && registration?.identity != identity
+        if replaced { clearFileCaches(at: resolvedURL) }
+        let existing = replaced ? nil : previous
+        let nextGeneration = (previous?.ocrGeneration ?? 0) + 1
+        let preview = ocrPreviewByPath[resolvedURL].flatMap { $0.identity == identity ? $0.text : nil }
+        var entry = CaptureHistoryEntry(
+            id: existing?.id ?? (savedURL == nil ? capture.id : UUID()),
             fileURL: resolvedURL,
             thumbnailURL: nil,
             capturedAt: capture.metadata.capturedAt,
@@ -618,36 +666,18 @@ public actor CaptureLibraryService: CaptureLibraryServicing {
             isFavorite: existing?.isFavorite ?? false,
             tags: existing?.tags ?? [],
             autoTags: existing?.autoTags ?? [],
-            hasEditableSidecar: sidecarManifestExists(for: resolvedURL),
-            ocrPreviewText: ocrPreviewByPath[resolvedURL] ?? existing?.ocrDisplayText ?? existing?.ocrText
+            hasEditableSidecar: sidecarManifestExists(for: resolvedURL, identity: identity),
+            ocrPreviewText: preview ?? existing?.ocrDisplayText ?? existing?.ocrText
         )
 
-        stableIDsByPath[resolvedURL] = entry.id
+        if let identity {
+            entry.libraryFile = LibraryFileState(identity: identity, managed: true, hidden: false)
+        }
+        try await persistRecord(entry, prior: existing, mtime: mtime, fileSize: fileSize, generation: nextGeneration)
+        stableIDsByPath[resolvedURL] = (identity, entry.id)
         recordedByPath[resolvedURL] = entry
         metadataCache.removeValue(forKey: resolvedURL)
-
-        let storedRecord = LibrarySQLiteStore.StoredRecord(
-            id: entry.id,
-            filePath: resolvedURL.path,
-            capturedAt: entry.capturedAt,
-            pixelWidth: entry.pixelWidth,
-            pixelHeight: entry.pixelHeight,
-            scaleFactor: Double(entry.scaleFactor),
-            modeRaw: entry.mode.displayName,
-            sourceAppName: entry.sourceAppName,
-            sourceBundleID: entry.sourceBundleID,
-            isFavorite: entry.isFavorite,
-            tags: entry.tags,
-            hasEditableSidecar: entry.hasEditableSidecar,
-            ocrText: existing?.ocrText,
-            fileMtime: mtime,
-            fileSize: fileSize,
-            autoTags: entry.autoTags,
-            ocrStatus: savedURL != nil ? .pending : .empty,
-            ocrGeneration: nextGeneration,
-            ocrDisplayText: entry.ocrPreviewText
-        )
-        await sqliteStore.upsert(storedRecord)
+        if replaced, previous != nil { await spotlightIndexer.removeEntry(fileURL: resolvedURL) }
 
         if savedURL != nil, ocrService != nil {
             installSystemStateObserversIfNeeded()
@@ -667,6 +697,42 @@ public actor CaptureLibraryService: CaptureLibraryServicing {
         }
 
         return entry
+    }
+
+    private func persistRecord(
+        _ entry: CaptureHistoryEntry, prior existing: LibrarySQLiteStore.StoredRecord?,
+        mtime: Double, fileSize: Int64, generation: Int, replacing: UUID? = nil
+    ) async throws {
+        let storedRecord = LibrarySQLiteStore.StoredRecord(
+            id: entry.id,
+            filePath: entry.fileURL.path,
+            capturedAt: entry.capturedAt,
+            pixelWidth: entry.pixelWidth,
+            pixelHeight: entry.pixelHeight,
+            scaleFactor: Double(entry.scaleFactor),
+            modeRaw: entry.mode.displayName,
+            sourceAppName: entry.sourceAppName,
+            sourceBundleID: entry.sourceBundleID,
+            isFavorite: entry.isFavorite,
+            tags: entry.tags,
+            hasEditableSidecar: entry.hasEditableSidecar,
+            ocrText: existing?.ocrText,
+            fileMtime: mtime,
+            fileSize: fileSize,
+            autoTags: entry.autoTags,
+            ocrStatus: entry.libraryFile != nil ? .pending : .empty,
+            ocrGeneration: generation,
+            ocrDisplayText: entry.ocrPreviewText
+        )
+        try await sqliteStore.upsert(storedRecord, fileState: entry.libraryFile, replacing: replacing)
+    }
+
+    private func clearFileCaches(at url: URL) {
+        pendingOCRJobs.removeAll { $0.fileURL.standardizedFileURL == url }
+        recordedByPath.removeValue(forKey: url)
+        metadataCache.removeValue(forKey: url)
+        ocrPreviewByPath.removeValue(forKey: url)
+        removeCachedVectors(forFilePath: url.path)
     }
 
     private func effectiveMaxConcurrency() -> Int {
@@ -835,6 +901,7 @@ public actor CaptureLibraryService: CaptureLibraryServicing {
         guard let ocr = ocrService else { return nil }
 
         let filePath = job.fileURL.standardizedFileURL.path
+        guard let identity = try? LibraryFileState.identity(at: job.fileURL) else { return nil }
         let config = await readConfigSnapshot()
         let imgEnc = imageEncoding
         let embedder = embeddingProvider
@@ -851,7 +918,8 @@ public actor CaptureLibraryService: CaptureLibraryServicing {
                 )
             }.value
 
-            if Task.isCancelled { return nil }
+            guard !Task.isCancelled, !changingFiles.contains(job.fileURL),
+                  (try? LibraryFileState.identity(at: job.fileURL)) == identity else { return nil }
 
             switch output.outcome {
             case .skippedPrivacy:
@@ -914,10 +982,11 @@ public actor CaptureLibraryService: CaptureLibraryServicing {
                     bundleID: job.bundleID,
                     ocrDisplayText: displayText.isEmpty ? nil : displayText
                 )
-                guard applied else { return nil }
+                guard applied, !changingFiles.contains(job.fileURL),
+                      (try? LibraryFileState.identity(at: job.fileURL)) == identity else { return nil }
 
                 if !displayText.isEmpty {
-                    ocrPreviewByPath[job.fileURL] = displayText
+                    ocrPreviewByPath[job.fileURL] = (identity, displayText)
                 } else {
                     ocrPreviewByPath.removeValue(forKey: job.fileURL)
                 }
@@ -946,7 +1015,9 @@ public actor CaptureLibraryService: CaptureLibraryServicing {
                     cacheVisualVector(filePath: filePath, modelName: visualVector.modelName, vector: visualVector.sq8)
                 }
 
-                if config.enableCoreSpotlightIndexing, let record = await sqliteStore.fetchRecord(forPath: filePath) {
+                if config.enableCoreSpotlightIndexing, let record = await sqliteStore.fetchRecord(forPath: filePath),
+                   record.ocrGeneration == job.generation,
+                   (try? LibraryFileState.identity(at: job.fileURL)) == identity {
                     let entry = CaptureHistoryEntry(
                         id: record.id,
                         fileURL: job.fileURL,
@@ -1055,26 +1126,11 @@ public actor CaptureLibraryService: CaptureLibraryServicing {
                     ? await sqliteStore.bumpGenerationAndMarkPending(for: path, fileMtime: target.mtime, fileSize: target.size)
                     : existing.ocrGeneration
             } else {
-                let record = LibrarySQLiteStore.StoredRecord(
-                    id: entry.id,
-                    filePath: path,
-                    capturedAt: entry.capturedAt,
-                    pixelWidth: entry.pixelWidth,
-                    pixelHeight: entry.pixelHeight,
-                    scaleFactor: Double(entry.scaleFactor),
-                    modeRaw: entry.mode.displayName,
-                    sourceAppName: entry.sourceAppName,
-                    sourceBundleID: entry.sourceBundleID,
-                    isFavorite: entry.isFavorite,
-                    tags: entry.tags,
-                    hasEditableSidecar: entry.hasEditableSidecar,
-                    ocrText: nil,
-                    fileMtime: target.mtime,
-                    fileSize: target.size,
-                    ocrStatus: .pending,
-                    ocrGeneration: 1
-                )
-                await sqliteStore.upsert(record)
+                do {
+                    try await persistRecord(entry, prior: nil, mtime: target.mtime, fileSize: target.size, generation: 1)
+                } catch {
+                    continue
+                }
                 gen = 1
             }
             jobs.append(
@@ -1276,7 +1332,18 @@ public actor CaptureLibraryService: CaptureLibraryServicing {
 
     public func indexOCR(for fileURL: URL, text: String, sourceApp: String?, bundleID: String?) async {
         let standardized = fileURL.standardizedFileURL
+        guard let identity = try? LibraryFileState.identity(at: standardized) else { return }
         let config = await readConfigSnapshot()
+        let state = await sqliteStore.fileStates(path: standardized.path)[standardized.path]
+        guard !changingFiles.contains(standardized),
+              state.map({ !$0.hidden && $0.identity == identity }) ?? true,
+              (try? LibraryFileState.identity(at: standardized)) == identity else { return }
+        if state == nil {
+            let external = LibraryFileState(identity: identity, managed: false, hidden: false)
+            do {
+                try await sqliteStore.setFileState(external, for: standardized.path)
+            } catch { return }
+        }
 
         let skipByApp = OCRRedactionGateway.shouldSkipIndexing(
             bundleID: bundleID,
@@ -1316,7 +1383,7 @@ public actor CaptureLibraryService: CaptureLibraryServicing {
         if trimmedDisplay.isEmpty {
             ocrPreviewByPath.removeValue(forKey: standardized)
         } else {
-            ocrPreviewByPath[standardized] = trimmedDisplay
+            ocrPreviewByPath[standardized] = (identity, trimmedDisplay)
         }
         if var existing = recordedByPath[standardized] {
             existing.ocrPreviewText = trimmedDisplay.isEmpty ? nil : trimmedDisplay
@@ -1371,19 +1438,26 @@ public actor CaptureLibraryService: CaptureLibraryServicing {
         )
 
         let standardized = imageURL.standardizedFileURL
+        let fileIdentity = try LibraryFileState.identity(at: standardized)
+        if let recorded = recordedByPath[standardized]?.libraryFile, recorded.identity != fileIdentity {
+            throw LibraryRemovalError.changed
+        }
         let key = sidecarKey(for: standardized)
         let dir = sidecarsDirectoryURL.appendingPathComponent(key, isDirectory: true)
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
 
-        let safeAnnotations: [Annotation]
-        if safeSelection.strippedRedactionAnnotations {
-            safeAnnotations = document.annotations.filter { annotation in
-                if case .conceal = annotation.kind { return false }
-                return true
-            }
-        } else {
-            safeAnnotations = document.annotations
-        }
+        // A redacted render already includes every layer and canvas transform.
+        let snapshot = safeSelection.strippedRedactionAnnotations
+            ? ScreenshotDocument(
+                id: document.id,
+                baseImage: safeSelection.image,
+                scaleFactor: document.scaleFactor,
+                metadata: CaptureMetadata(
+                    capturedAt: document.metadata.capturedAt,
+                    backingScaleFactor: document.scaleFactor
+                )
+            )
+            : document
 
         let baseImageName = "base.png"
         let baseImageURL = dir.appendingPathComponent(baseImageName)
@@ -1396,18 +1470,19 @@ public actor CaptureLibraryService: CaptureLibraryServicing {
         )
         try encoded.data.write(to: baseImageURL, options: .atomic)
 
-        let sidecar = EditableDocumentSidecar(
-            documentID: document.id,
+        var sidecar = EditableDocumentSidecar(
+            documentID: snapshot.id,
             baseImageFileName: baseImageName,
-            scaleFactor: document.scaleFactor,
-            cropRect: document.cropRect,
-            rotation: document.rotation,
-            extendedCanvas: document.extendedCanvas,
-            annotations: safeAnnotations,
-            backdrop: document.backdrop,
-            metadata: document.metadata,
-            nextCounterValue: document.nextCounterValue
+            scaleFactor: snapshot.scaleFactor,
+            cropRect: snapshot.cropRect,
+            rotation: snapshot.rotation,
+            extendedCanvas: snapshot.extendedCanvas,
+            annotations: snapshot.annotations,
+            backdrop: snapshot.backdrop,
+            metadata: snapshot.metadata,
+            nextCounterValue: snapshot.nextCounterValue
         )
+        sidecar.savedFileIdentity = fileIdentity
         let manifestURL = dir.appendingPathComponent("document.jiest.json")
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
@@ -1431,26 +1506,24 @@ public actor CaptureLibraryService: CaptureLibraryServicing {
         let dir = sidecarsDirectoryURL.appendingPathComponent(sidecarKey(for: standardized), isDirectory: true)
         let manifestURL = dir.appendingPathComponent("document.jiest.json")
 
-        if FileManager.default.fileExists(atPath: manifestURL.path),
+        let state = await sqliteStore.fileStates(path: standardized.path)[standardized.path]
+        guard entry.matchesCurrentFile else { throw LibraryRemovalError.changed }
+        if let identity = try? LibraryFileState.identity(at: standardized),
+           state == nil || state?.identity == identity,
+           FileManager.default.fileExists(atPath: manifestURL.path),
            let manifestData = try? Data(contentsOf: manifestURL),
-           let sidecar = try? JSONDecoder().decode(EditableDocumentSidecar.self, from: manifestData) {
-            let baseURL = dir.appendingPathComponent(sidecar.baseImageFileName)
-            if FileManager.default.fileExists(atPath: baseURL.path),
-               let decoded = try? imageEncoding.decodeImage(from: baseURL) {
-                return ScreenshotDocument(
-                    id: sidecar.documentID,
-                    baseImage: decoded.image,
-                    scaleFactor: sidecar.scaleFactor,
-                    cropRect: sidecar.cropRect,
-                    rotation: sidecar.rotation,
-                    extendedCanvas: sidecar.extendedCanvas,
-                    annotations: sidecar.annotations,
-                    backdrop: sidecar.backdrop,
-                    metadata: sidecar.metadata,
-                    isDirty: false,
-                    lastSavedURL: standardized,
-                    nextCounterValue: sidecar.nextCounterValue
-                )
+           let sidecar = try? JSONDecoder().decode(EditableDocumentSidecar.self, from: manifestData),
+           sidecar.savedFileIdentity == nil || sidecar.savedFileIdentity == identity,
+           sidecar.baseImageFileName == "base.png",
+           let decoded = try? imageEncoding.decodeImage(from: dir.appendingPathComponent(sidecar.baseImageFileName)),
+           entry.matchesCurrentFile {
+            let document = CanvasModule.restoreDocument(from: sidecar, baseImage: decoded.image, savedURL: standardized)
+            if sidecar.schemaVersion == EditableDocumentSidecar.currentSchemaVersion,
+               sidecar.savedFileIdentity == identity {
+                return document
+            }
+            if sidecar.schemaVersion == 1, legacyLayersMatchExport(document, at: standardized) {
+                return document
             }
         }
 
@@ -1458,10 +1531,37 @@ public actor CaptureLibraryService: CaptureLibraryServicing {
         return ScreenshotDocument(captureResult: result)
     }
 
+    // V1 did not mark flattened redactions. Restore only layers proven to reproduce a distinct export.
+    private func legacyLayersMatchExport(_ document: ScreenshotDocument, at url: URL) -> Bool {
+        guard !OCRRedactionGateway.hasRedactionAnnotations(in: document),
+              let saved = try? imageEncoding.decodeImage(from: url).image,
+              let pixels = Self.rgbaData(saved) else { return false }
+        if document.baseImage.width == saved.width, document.baseImage.height == saved.height {
+            guard let basePixels = Self.rgbaData(document.baseImage), basePixels != pixels else { return false }
+        }
+        let renderer = CanvasRenderer(imageProcessing: CoreImageProcessingService(), imageEncoding: imageEncoding)
+        guard let rendered = try? renderer.renderDocument(document, includeBackdrop: true, downscaleTo1x: false),
+              rendered.width == saved.width, rendered.height == saved.height else { return false }
+        return Self.rgbaData(rendered) == pixels
+    }
+
+    private static func rgbaData(_ image: CGImage) -> Data? {
+        guard let space = CGColorSpace(name: CGColorSpace.sRGB),
+              let context = CGContext(
+                data: nil, width: image.width, height: image.height, bitsPerComponent: 8,
+                bytesPerRow: image.width * 4, space: space, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+              ), let bytes = context.data else { return nil }
+        context.setBlendMode(.copy)
+        context.draw(image, in: CGRect(x: 0, y: 0, width: image.width, height: image.height))
+        return Data(bytes: bytes, count: context.bytesPerRow * image.height)
+    }
+
     public func loadCapture(for entry: CaptureHistoryEntry) async throws -> CaptureResult {
         let standardizedURL = entry.fileURL.standardizedFileURL
+        guard entry.matchesCurrentFile else { throw LibraryRemovalError.changed }
         if FileManager.default.fileExists(atPath: standardizedURL.path) {
             let decoded = try imageEncoding.decodeImage(from: standardizedURL)
+            guard entry.matchesCurrentFile else { throw LibraryRemovalError.changed }
             let headerInfo = Self.readImageHeader(at: standardizedURL)
             let effectiveScale = max(decoded.scaleFactor, headerInfo?.scaleFactor ?? entry.scaleFactor, 1.0)
             let metadata = CaptureMetadata(
@@ -1491,33 +1591,80 @@ public actor CaptureLibraryService: CaptureLibraryServicing {
     }
 
     public func deleteEntry(_ entry: CaptureHistoryEntry, deleteFileFromDisk: Bool) async throws {
-        let standardizedURL = entry.fileURL.standardizedFileURL
-        recordedByPath.removeValue(forKey: standardizedURL)
-        metadataCache.removeValue(forKey: standardizedURL)
-        stableIDsByPath.removeValue(forKey: standardizedURL)
-        ocrPreviewByPath.removeValue(forKey: standardizedURL)
-        inMemoryCaptures.removeValue(forKey: entry.id)
-        removeCachedVectors(forFilePath: standardizedURL.path)
+        _ = try await removeEntry(entry, action: deleteFileFromDisk ? .moveToTrash : .removeFromLibrary)
+    }
 
-        await sqliteStore.delete(filePath: standardizedURL.path)
-        await spotlightIndexer.removeEntry(fileURL: standardizedURL)
-
-        let sidecarDir = sidecarsDirectoryURL.appendingPathComponent(sidecarKey(for: standardizedURL), isDirectory: true)
-        if FileManager.default.fileExists(atPath: sidecarDir.path) {
-            try? FileManager.default.removeItem(at: sidecarDir)
+    public func removeEntry(
+        _ entry: CaptureHistoryEntry,
+        action: LibraryRemovalAction
+    ) async throws -> LibraryRemovalReceipt {
+        let url = entry.fileURL.standardizedFileURL
+        guard let state = entry.libraryFile, changingFiles.insert(url).inserted else {
+            throw LibraryRemovalError.changed
+        }
+        defer { changingFiles.remove(url) }
+        let previous = await sqliteStore.fileStates(path: url.path)[url.path]
+        let record = await sqliteStore.fetchRecord(forPath: url.path)
+        guard try LibraryFileState.identity(at: url) == state.identity,
+              previous?.identity != state.identity || previous == state else {
+            throw LibraryRemovalError.changed
         }
 
-        guard deleteFileFromDisk else { return }
-        let fileManager = FileManager.default
-        guard fileManager.fileExists(atPath: standardizedURL.path) else { return }
+        let trashURL: URL?
+        switch action {
+        case .moveToTrash:
+            guard state.managed, previous == state else { throw LibraryRemovalError.external }
+            // Preserve the sidecar at the original path. Only the original file may load it.
+            trashURL = try moveToTrash(url)
+        case .removeFromLibrary:
+            var hidden = state
+            hidden.hidden = true
+            try await sqliteStore.setFileState(hidden, for: url.path)
+            trashURL = nil
+        }
 
-        do {
-            try fileManager.trashItem(at: standardizedURL, resultingItemURL: nil)
-        } catch {
-            do {
-                try fileManager.removeItem(at: standardizedURL)
-            } catch {
-                throw JiestError.fileWriteFailed(error.localizedDescription)
+        clearFileCaches(at: url)
+        stableIDsByPath.removeValue(forKey: url)
+        inMemoryCaptures.removeValue(forKey: entry.id)
+        await sqliteStore.delete(filePath: url.path)
+        await spotlightIndexer.removeEntry(fileURL: url)
+        return LibraryRemovalReceipt(entry: entry, previousState: state, record: record, trashedURL: trashURL)
+    }
+
+    public func undoRemoval(_ receipt: LibraryRemovalReceipt) async throws {
+        let entry = receipt.entry
+        let url = entry.fileURL.standardizedFileURL
+        guard changingFiles.insert(url).inserted else { throw LibraryRemovalError.changed }
+        defer { changingFiles.remove(url) }
+        let current = await sqliteStore.fileStates(path: url.path)[url.path]
+        guard current?.identity == receipt.previousState.identity else { throw LibraryRemovalError.changed }
+        if let trashURL = receipt.trashedURL {
+            guard !FileManager.default.fileExists(atPath: url.path) else { throw LibraryRemovalError.conflict }
+            guard try LibraryFileState.identity(at: trashURL) == receipt.previousState.identity else {
+                throw LibraryRemovalError.changed
+            }
+            try FileManager.default.moveItem(at: trashURL, to: url)
+        } else {
+            guard current?.hidden == true,
+                  try LibraryFileState.identity(at: url) == receipt.previousState.identity else {
+                throw LibraryRemovalError.changed
+            }
+            try await sqliteStore.setFileState(receipt.previousState, for: url.path)
+        }
+        stableIDsByPath[url] = (receipt.previousState.identity, entry.id)
+        recordedByPath[url] = entry
+        if let record = receipt.record {
+            await sqliteStore.upsert(record)
+            let config = await readConfigSnapshot()
+            if config.enableCoreSpotlightIndexing && record.ocrStatus == .indexed {
+                await spotlightIndexer.indexEntry(entry, searchableOCRText: record.ocrText)
+            }
+            if config.enableBackgroundOCRIndexing, ocrService != nil {
+                let generation = await sqliteStore.bumpGenerationAndMarkPending(for: url.path)
+                enqueueBackgroundOCR(OCRJobDescriptor(
+                    fileURL: url, sourceApp: entry.sourceAppName, bundleID: entry.sourceBundleID,
+                    generation: generation, pixelWidth: entry.pixelWidth, pixelHeight: entry.pixelHeight
+                ))
             }
         }
     }
@@ -1555,7 +1702,7 @@ public actor CaptureLibraryService: CaptureLibraryServicing {
         if trimmed.isEmpty {
             ocrPreviewByPath.removeValue(forKey: standardized)
         } else {
-            ocrPreviewByPath[standardized] = trimmed
+            ocrPreviewByPath[standardized] = (try? LibraryFileState.identity(at: standardized), trimmed)
         }
         if var existing = recordedByPath[standardized] {
             existing.ocrPreviewText = trimmed.isEmpty ? nil : trimmed
@@ -1600,19 +1747,26 @@ public actor CaptureLibraryService: CaptureLibraryServicing {
         return String(format: "%016llx", hash)
     }
 
-    private func sidecarManifestExists(for standardizedURL: URL) -> Bool {
+    private func sidecarManifestExists(for standardizedURL: URL, identity: String? = nil) -> Bool {
+        struct Header: Decodable {
+            let schemaVersion: Int
+            let savedFileIdentity: String?
+        }
         let manifest = sidecarsDirectoryURL
             .appendingPathComponent(sidecarKey(for: standardizedURL), isDirectory: true)
             .appendingPathComponent("document.jiest.json")
-        return FileManager.default.fileExists(atPath: manifest.path)
+        guard let data = try? Data(contentsOf: manifest, options: .mappedIfSafe),
+              let header = try? JSONDecoder().decode(Header.self, from: data),
+              let current = identity ?? (try? LibraryFileState.identity(at: standardizedURL)) else { return false }
+        return header.schemaVersion == EditableDocumentSidecar.currentSchemaVersion && header.savedFileIdentity == current
     }
 
-    private func stableID(for standardizedURL: URL) -> UUID {
-        if let existing = stableIDsByPath[standardizedURL] {
-            return existing
+    private func stableID(for standardizedURL: URL, identity: String) -> UUID {
+        if let existing = stableIDsByPath[standardizedURL], existing.identity == identity {
+            return existing.id
         }
         let created = UUID()
-        stableIDsByPath[standardizedURL] = created
+        stableIDsByPath[standardizedURL] = (identity, created)
         return created
     }
 

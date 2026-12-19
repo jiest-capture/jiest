@@ -349,11 +349,25 @@ private final class DraggableAppChipView: NSView, NSDraggingSource {
         true
     }
 
+    private static func resolvedAppIcon(for appURL: URL, size: NSSize) -> NSImage {
+        let icnsURL = appURL
+            .appendingPathComponent("Contents", isDirectory: true)
+            .appendingPathComponent("Resources", isDirectory: true)
+            .appendingPathComponent("AppIcon.icns")
+        let icon: NSImage
+        if let direct = NSImage(contentsOf: icnsURL) {
+            icon = direct
+        } else {
+            icon = NSWorkspace.shared.icon(forFile: appURL.path)
+        }
+        icon.size = size
+        return icon
+    }
+
     init(appURL: URL, displayName: String) {
         self.appURL = appURL
         self.displayName = displayName
-        self.appIcon = NSWorkspace.shared.icon(forFile: appURL.path)
-        self.appIcon.size = NSSize(width: 34, height: 34)
+        self.appIcon = Self.resolvedAppIcon(for: appURL, size: NSSize(width: 34, height: 34))
         super.init(frame: .zero)
         self.wantsLayer = true
         self.toolTip = L10n.tr("permissions.drag_dock.chip_tooltip", displayName)
@@ -365,11 +379,10 @@ private final class DraggableAppChipView: NSView, NSDraggingSource {
     }
 
     func update(appURL: URL, displayName: String) {
-        guard self.appURL != appURL || self.displayName != displayName else { return }
+        let refreshedIcon = Self.resolvedAppIcon(for: appURL, size: NSSize(width: 34, height: 34))
         self.appURL = appURL
         self.displayName = displayName
-        self.appIcon = NSWorkspace.shared.icon(forFile: appURL.path)
-        self.appIcon.size = NSSize(width: 34, height: 34)
+        self.appIcon = refreshedIcon
         self.toolTip = L10n.tr("permissions.drag_dock.chip_tooltip", displayName)
         needsDisplay = true
     }
@@ -422,8 +435,7 @@ private final class DraggableAppChipView: NSView, NSDraggingSource {
         mouseDownPoint = nil
 
         let draggingItem = NSDraggingItem(pasteboardWriter: appURL as NSURL)
-        let dragImage = NSWorkspace.shared.icon(forFile: appURL.path)
-        dragImage.size = NSSize(width: 48, height: 48)
+        let dragImage = Self.resolvedAppIcon(for: appURL, size: NSSize(width: 48, height: 48))
         let dragRect = NSRect(
             x: current.x - 24,
             y: current.y - 24,

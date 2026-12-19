@@ -11,12 +11,6 @@ import QuartzCore
 @preconcurrency import ScreenCaptureKit
 import UniformTypeIdentifiers
 
-private struct ScreenDisplaySnapshot: Sendable {
-    let displayID: CGDirectDisplayID
-    let frame: CGRect
-    let backingScaleFactor: CGFloat
-}
-
 /// Area capture reports Quartz global rectangles. Recording overlays and `NSScreen` matching use AppKit global rectangles.
 internal enum RecordingRegionGeometry {
     static func appKitRecordingRegion(fromQuartzCaptureRect quartzRect: CGRect, primaryDisplayHeight: CGFloat) -> CGRect {
@@ -34,7 +28,7 @@ internal enum RecordingRegionGeometry {
         guard standardized.width >= minimumSide, standardized.height >= minimumSide else {
             return nil
         }
-        guard !displayFrames.isEmpty else { return standardized }
+        guard !displayFrames.isEmpty else { return nil }
         var bestIntersection: CGRect?
         var bestArea: CGFloat = 0
         for frame in displayFrames {
@@ -47,7 +41,7 @@ internal enum RecordingRegionGeometry {
                 }
             }
         }
-        return bestIntersection ?? standardized
+        return bestIntersection
     }
 
     /// `appKitRegion` and `displayFrame` are both AppKit global (bottom-left origin).
@@ -66,211 +60,218 @@ internal enum RecordingRegionGeometry {
     }
 }
 
-/// Native `ScreenCaptureKit` + `AVAssetWriter` / `ImageIO` lightweight screen recorder (M4-8).
-/// Supports multi-monitor matching, optional system audio, seamless pause/resume PTS offsetting,
-/// and async backpressure-protected GIF encoding with 60s / 50MB guardrails.
+protocol RecordingTransport: Sendable {
+    func sendRecordingCommand(_ command: HelperIPCCommand, timeoutSeconds: TimeInterval) async throws -> HelperIPCResponse
+}
+
+extension HelperProcessSupervisor: RecordingTransport {}
+
+struct RecordingFile: Sendable {
+    let url: URL
+    let interruption: RecordingInterruption?
+}
+
+/// Completed movies are published only after the writer has closed. Failed exports leave the source intact.
+struct RecordingDestination: Sendable {
+    let working: URL
+    let destination: URL
+
+    static func make(folder: URL, format: RecordingFormat, sessionID: UUID) throws -> Self {
+        let support = try FileManager.default.url(for: .applicationSupportDirectory, in: .userDomainMask, appropriateFor: nil, create: true)
+        let directory = support.appendingPathComponent("Jiest/RecordingRecovery", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        let stamp = ISO8601DateFormatter().string(from: Date()).replacingOccurrences(of: ":", with: "-")
+        return Self(
+            working: directory.appendingPathComponent(sessionID.uuidString).appendingPathExtension(format.fileExtension),
+            destination: folder.appendingPathComponent("Jiest-Recording-\(stamp)").appendingPathExtension(format.fileExtension)
+        )
+    }
+
+    func publish() throws -> URL {
+        let fm = FileManager.default
+        let values = try working.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey])
+        guard values.isRegularFile == true, (values.fileSize ?? 0) > 0 else { throw CocoaError(.fileReadCorruptFile) }
+        try fm.createDirectory(at: destination.deletingLastPathComponent(), withIntermediateDirectories: true)
+        var url = destination
+        var count = 1
+        while fm.fileExists(atPath: url.path) {
+            count += 1
+            let base = destination.deletingPathExtension().lastPathComponent
+            url = destination.deletingLastPathComponent().appendingPathComponent("\(base)-\(count)").appendingPathExtension(destination.pathExtension)
+        }
+        try fm.moveItem(at: working, to: url)
+        return url
+    }
+}
+
 public actor ScreenRecordingService {
     private var activeStream: SCStream?
     private var streamOutput: RecordingStreamOutput?
+    private var streamDelegate: RecordingStreamDelegate?
     private var inputOverlayController: RecordingInputOverlayController?
     private var activeOutputURL: URL?
-    private var activeConfig: RecordingConfig?
+    private var sessionID: UUID?
     private var state: RecordingState = .idle
-    private var isUsingHelperRecording: Bool = false
-    private var helperPausedFlag: Bool = false
-    private var helperStatusTask: Task<Void, Never>?
+    private let helper: (any RecordingTransport)?
+    private var helperPausedFlag = false
+    private var monitor: Task<Void, Never>?
+    private var interruption: RecordingInterruption?
+    private var onInterruption: (@Sendable (RecordingInterruption) -> Void)?
 
-    public init() {}
-
-    public func currentState() -> RecordingState {
-        state
+    public init() {
+        let supervisor = HelperProcessSupervisor.shared
+        helper = supervisor.isHelperAvailable ? supervisor : nil
     }
+
+    init(helper: any RecordingTransport) {
+        self.helper = helper
+    }
+
+    public func currentState() -> RecordingState { state }
 
     public func isPaused() -> Bool {
-        if isUsingHelperRecording {
-            return helperPausedFlag
-        }
-        return streamOutput?.isPaused ?? false
+        helper != nil ? helperPausedFlag : streamOutput?.isPaused ?? false
     }
 
-    public func pauseRecording() async {
-        if isUsingHelperRecording {
-            helperPausedFlag = true
-            _ = try? await HelperProcessSupervisor.shared.sendAsync(.recordingPause, timeoutSeconds: 3.0)
-        } else {
+    func setPaused(_ paused: Bool) async throws {
+        guard let id = sessionID, state.isRecording else { return }
+        if let helper {
+            let response = try await helper.sendRecordingCommand(paused ? .recordingPause(id) : .recordingResume(id), timeoutSeconds: 3)
+            guard sessionID == id, state.isRecording else { return }
+            guard response.ok, case .recordingStatus(let status) = response.payload,
+                  status.sessionID == id, status.isRecording, status.isPaused == paused else {
+                throw JiestError.recordingFailed(L10n.tr("recording.error.disconnected"))
+            }
+            helperPausedFlag = paused
+        } else if paused {
             streamOutput?.pause()
-        }
-        if let overlay = inputOverlayController {
-            await overlay.setPaused(true)
-        }
-    }
-
-    public func resumeRecording() async {
-        if isUsingHelperRecording {
-            helperPausedFlag = false
-            _ = try? await HelperProcessSupervisor.shared.sendAsync(.recordingResume, timeoutSeconds: 3.0)
         } else {
             streamOutput?.resume()
         }
-        if let overlay = inputOverlayController {
-            await overlay.setPaused(false)
-        }
+        await inputOverlayController?.setPaused(paused)
     }
 
-    /// - Parameter region: AppKit global rectangle (origin at the bottom-left of the primary display).
-    ///   Area-capture metadata is Quartz; convert it with `RecordingRegionGeometry.appKitRecordingRegion` before calling.
-    public func startRecording(
+    func startRecording(
+        id: UUID,
+        target: RecordingTarget,
         region: CGRect?,
         config: RecordingConfig,
         outputURL: URL,
-        countdownSeconds: Int = 0,
-        lockedWindowID: UInt32? = nil,
-        onStateChange: (@Sendable (RecordingState) -> Void)? = nil
+        onStateChange: @escaping @Sendable (RecordingState) -> Void,
+        onInterruption: @escaping @Sendable (RecordingInterruption) -> Void
     ) async throws {
-        guard !state.isRecording else {
-            throw JiestError.recordingFailed("A screen recording is already in progress.")
+        guard sessionID == nil else { throw JiestError.recordingFailed(L10n.tr("recording.exit.title")) }
+        sessionID = id
+        interruption = nil
+        self.onInterruption = onInterruption
+        do {
+            if let helper {
+                let req = HelperRecordingStartRequestDTO(
+                    sessionID: id,
+                    target: target,
+                    outputPath: outputURL.path,
+                    format: config.format.fileExtension,
+                    fps: config.fps,
+                    maxDimension: config.quality.maxDimension,
+                    showCursor: config.showCursor,
+                    captureSystemAudio: config.captureSystemAudio,
+                    maxDurationSeconds: config.maxDurationSeconds
+                )
+                let resp = try await helper.sendRecordingCommand(.recordingBegin(req), timeoutSeconds: 10)
+                if resp.errorCode == "screen_recording_denied" { throw JiestError.screenRecordingPermissionDenied }
+                if resp.errorCode == "recording_target_lost" { throw RecordingTarget.Missing() }
+                guard resp.ok, case .recordingStatus(let status) = resp.payload, status.sessionID == id else {
+                    throw JiestError.recordingFailed(resp.errorMessage ?? L10n.tr("recording.error.disconnected"))
+                }
+                guard status.isRecording, status.interruption == nil else {
+                    throw JiestError.recordingFailed(L10n.tr("recording.error.disconnected"))
+                }
+                try Task.checkCancellation()
+                let confirmation = try await helper.sendRecordingCommand(.recordingConfirm(id), timeoutSeconds: 3)
+                if confirmation.errorCode == "recording_target_lost" { throw RecordingTarget.Missing() }
+                guard confirmation.ok, case .recordingStatus(let active) = confirmation.payload,
+                      active.sessionID == id, active.isRecording || active.interruption != nil else {
+                    throw JiestError.recordingFailed(confirmation.errorMessage ?? L10n.tr("recording.error.disconnected"))
+                }
+                if let reason = active.interruption { interruption = reason }
+            } else {
+                try await startLocal(id: id, target: target, config: config, outputURL: outputURL, onStateChange: onStateChange)
+            }
+        } catch {
+            if let helper {
+                _ = try? await helper.sendRecordingCommand(.recordingCancel(id), timeoutSeconds: 2)
+            }
+            clearSession()
+            throw error
         }
 
-        if HelperProcessSupervisor.shared.isHelperAvailable {
-            let targetScreenFrame = await MainActor.run { () -> CGRect? in
-                if let region, region.width >= 16, region.height >= 16 {
-                    return NSScreen.screens.max { lhs, rhs in
-                        let a = lhs.frame.intersection(region)
-                        let b = rhs.frame.intersection(region)
-                        let areaA = a.isNull ? 0 : (a.width * a.height)
-                        let areaB = b.isNull ? 0 : (b.width * b.height)
-                        return areaA < areaB
-                    }?.frame
-                }
-                let mouse = NSEvent.mouseLocation
-                return (NSScreen.screens.first(where: { $0.frame.contains(mouse) }) ?? NSScreen.main)?.frame
-            }
-
-            if countdownSeconds > 0 {
-                let shouldProceed = await RecordingPreCountdownOverlay.run(
-                    seconds: countdownSeconds,
-                    targetScreenFrame: targetScreenFrame
+        activeOutputURL = outputURL
+        if config.highlightClicks || config.showKeystrokes {
+            let overlay = await MainActor.run { RecordingInputOverlayController() }
+            await overlay.start(
+                highlightClicks: config.highlightClicks, showKeystrokes: config.showKeystrokes,
+                region: region, targetScreenFrame: RecordingRegionGeometry.appKitRecordingRegion(
+                    fromQuartzCaptureRect: target.displayBounds, primaryDisplayHeight: CGDisplayBounds(CGMainDisplayID()).height
                 )
-                guard shouldProceed else {
-                    throw JiestError.captureCancelled
-                }
-            }
-
-            let req = HelperRecordingStartRequestDTO(
-                regionAppKit: region.map(HelperRectDTO.init),
-                outputPath: outputURL.path,
-                format: config.format == .gif ? "gif" : "mp4",
-                fps: config.fps,
-                maxDimension: config.quality.maxDimension,
-                showCursor: config.showCursor,
-                captureSystemAudio: config.captureSystemAudio,
-                maxDurationSeconds: config.maxDurationSeconds,
-                lockedWindowID: lockedWindowID
             )
-            let resp = try await HelperProcessSupervisor.shared.sendAsync(.recordingStart(req), timeoutSeconds: 10.0)
-            guard resp.ok else {
-                if resp.errorCode == "screen_recording_denied" {
-                    throw JiestError.screenRecordingPermissionDenied
-                }
-                throw JiestError.recordingFailed(resp.errorMessage ?? "Failed to start recording in JiestHelper.")
-            }
-
-            let now = Date()
-            self.isUsingHelperRecording = true
-            self.helperPausedFlag = false
-            self.activeOutputURL = outputURL
-            self.activeConfig = config
-            self.state = .recording(startedAt: now, frameCount: 0, elapsedSeconds: 0)
-
-            if config.highlightClicks || config.showKeystrokes {
-                let overlay = await MainActor.run { RecordingInputOverlayController() }
-                await overlay.start(
-                    highlightClicks: config.highlightClicks,
-                    showKeystrokes: config.showKeystrokes,
-                    region: region,
-                    targetScreenFrame: targetScreenFrame
-                )
-                self.inputOverlayController = overlay
-            }
-
-            onStateChange?(self.state)
-            self.helperStatusTask?.cancel()
-            self.helperStatusTask = Task { [weak self] in
-                while !Task.isCancelled {
-                    try? await Task.sleep(for: .milliseconds(250))
-                    guard !Task.isCancelled, let self else { return }
-                    let active = await self.isHelperRecordingActive()
-                    guard active else { return }
-                    if let statusResp = try? await HelperProcessSupervisor.shared.sendAsync(.recordingStatus, timeoutSeconds: 2.0),
-                       statusResp.ok,
-                       case .recordingStatus(let dto) = statusResp.payload,
-                       dto.isRecording {
-                        let nextState = RecordingState.recording(
-                            startedAt: now,
-                            frameCount: dto.frameCount,
-                            elapsedSeconds: dto.elapsedSeconds
-                        )
-                        await self.updateHelperRecordingProgress(nextState, paused: dto.isPaused)
-                        onStateChange?(nextState)
-                    }
-                }
-            }
-            return
+            inputOverlayController = overlay
         }
+        let started = Date()
+        state = .recording(startedAt: started, frameCount: 0, elapsedSeconds: 0)
+        onStateChange(state)
+        if let interruption { onInterruption(interruption); return }
+        monitor = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .milliseconds(350))
+                guard !Task.isCancelled, let self else { return }
+                await self.checkStatus(id, target: target, started: started, onStateChange: onStateChange)
+            }
+        }
+    }
 
+    private func checkStatus(
+        _ id: UUID, target: RecordingTarget, started: Date,
+        onStateChange: @Sendable (RecordingState) -> Void
+    ) async {
+        guard sessionID == id, state.isRecording else { return }
+        if let helper {
+            guard let response = try? await helper.sendRecordingCommand(.recordingStatus(id), timeoutSeconds: 2),
+                  response.ok, case .recordingStatus(let status) = response.payload, status.sessionID == id else {
+                interrupt(id, reason: .disconnected)
+                return
+            }
+            guard sessionID == id, state.isRecording else { return }
+            if let reason = status.interruption { interrupt(id, reason: reason); return }
+            guard status.isRecording else { interrupt(id, reason: .disconnected); return }
+            helperPausedFlag = status.isPaused
+            state = .recording(startedAt: started, frameCount: status.frameCount, elapsedSeconds: status.elapsedSeconds)
+            onStateChange(state)
+        } else if streamOutput?.hasReachedGIFLimit == true {
+            interrupt(id, reason: .gifLimit)
+        } else if !target.isAvailable() {
+            interrupt(id, reason: .targetLost)
+        }
+    }
+
+    private func interrupt(_ id: UUID, reason: RecordingInterruption) {
+        guard sessionID == id, state != .finalizing, interruption == nil else { return }
+        interruption = reason
+        monitor?.cancel()
+        if state.isRecording { onInterruption?(reason) }
+    }
+
+    private func startLocal(
+        id: UUID, target: RecordingTarget, config: RecordingConfig, outputURL: URL,
+        onStateChange: @escaping @Sendable (RecordingState) -> Void
+    ) async throws {
         let shareable = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
-        guard !shareable.displays.isEmpty else {
-            throw JiestError.noDisplayAvailable
-        }
-
-        let (snapshots, mouseLocation) = await MainActor.run { () -> ([ScreenDisplaySnapshot], CGPoint) in
-            let list: [ScreenDisplaySnapshot] = NSScreen.screens.compactMap { screen in
-                guard let num = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber else {
-                    return nil
-                }
-                return ScreenDisplaySnapshot(
-                    displayID: CGDirectDisplayID(num.uint32Value),
-                    frame: screen.frame,
-                    backingScaleFactor: max(1.0, screen.backingScaleFactor)
-                )
-            }
-            return (list, NSEvent.mouseLocation)
-        }
-
-        // Resolve target display by maximum intersection with `region` (AppKit global coords) or active cursor screen.
-        let selectedSnapshot: ScreenDisplaySnapshot?
-        if let region, region.width >= 16, region.height >= 16 {
-            selectedSnapshot = snapshots.max { lhs, rhs in
-                let a = lhs.frame.intersection(region)
-                let b = rhs.frame.intersection(region)
-                let areaA = a.isNull ? 0 : (a.width * a.height)
-                let areaB = b.isNull ? 0 : (b.width * b.height)
-                return areaA < areaB
-            }
-        } else {
-            selectedSnapshot = snapshots.first(where: { $0.frame.contains(mouseLocation) }) ?? snapshots.first
-        }
-
-        let display: SCDisplay
-        if let targetID = selectedSnapshot?.displayID,
-           let matched = shareable.displays.first(where: { $0.displayID == targetID }) {
-            display = matched
-        } else if let fallback = shareable.displays.first {
-            display = fallback
-        } else {
-            throw JiestError.noDisplayAvailable
-        }
-
-        let lockedWindow = lockedWindowID.flatMap { id in
-            shareable.windows.first { $0.windowID == id }
-        }
-        let filter: SCContentFilter
-        if let lockedWindow {
-            filter = SCContentFilter(desktopIndependentWindow: lockedWindow)
-        } else {
-            filter = SCContentFilter(display: display, excludingWindows: [])
+        let scaleFactor = await MainActor.run {
+            NSScreen.screens.first {
+                ($0.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value == target.displayID
+            }?.backingScaleFactor ?? 1
         }
         let streamConfig = SCStreamConfiguration()
+        let (filter, targetPointSize) = try target.resolve(in: shareable, config: streamConfig)
         streamConfig.showsCursor = config.showCursor
         streamConfig.pixelFormat = kCVPixelFormatType_32BGRA
         streamConfig.colorSpaceName = CGColorSpace.sRGB
@@ -278,18 +279,6 @@ public actor ScreenRecordingService {
 
         let effectiveFPS = config.format == .gif ? min(config.fps, 15) : config.fps
         streamConfig.minimumFrameInterval = CMTime(value: 1, timescale: CMTimeScale(max(1, effectiveFPS)))
-
-        let scaleFactor = selectedSnapshot?.backingScaleFactor ?? 2.0
-        let targetPointSize: CGSize
-        if let lockedWindow {
-            targetPointSize = CGSize(width: lockedWindow.frame.width, height: lockedWindow.frame.height)
-        } else if let region, region.width >= 16, region.height >= 16, let snap = selectedSnapshot,
-           let sourceRect = RecordingRegionGeometry.displayLocalSourceRect(appKitRegion: region, displayFrame: snap.frame) {
-            streamConfig.sourceRect = sourceRect
-            targetPointSize = sourceRect.size
-        } else {
-            targetPointSize = CGSize(width: CGFloat(display.width), height: CGFloat(display.height))
-        }
 
         var pixelWidth = max(16, Int((targetPointSize.width * scaleFactor).rounded()))
         var pixelHeight = max(16, Int((targetPointSize.height * scaleFactor).rounded()))
@@ -323,7 +312,7 @@ public actor ScreenRecordingService {
             captureSystemAudio: captureAudio,
             maxDurationSeconds: config.maxDurationSeconds,
             onFrameRecorded: { startedAt, count, elapsed in
-                onStateChange?(.recording(
+                onStateChange(.recording(
                     startedAt: startedAt,
                     frameCount: count,
                     elapsedSeconds: elapsed
@@ -331,133 +320,75 @@ public actor ScreenRecordingService {
             }
         )
 
-        if countdownSeconds > 0 {
-            let shouldProceed = await RecordingPreCountdownOverlay.run(
-                seconds: countdownSeconds,
-                targetScreenFrame: selectedSnapshot?.frame
-            )
-            guard shouldProceed else {
-                throw JiestError.captureCancelled
-            }
+        let delegate = RecordingStreamDelegate { [weak self] in
+            Task { await self?.interrupt(id, reason: .streamFailed) }
         }
-
-        let stream = SCStream(filter: filter, configuration: streamConfig, delegate: nil)
+        let stream = SCStream(filter: filter, configuration: streamConfig, delegate: delegate)
         let videoQueue = DispatchQueue(label: "com.jiest.screen-recording.video", qos: .userInitiated)
         try stream.addStreamOutput(output, type: .screen, sampleHandlerQueue: videoQueue)
         if captureAudio {
             let audioQueue = DispatchQueue(label: "com.jiest.screen-recording.audio", qos: .userInitiated)
             try? stream.addStreamOutput(output, type: .audio, sampleHandlerQueue: audioQueue)
         }
-        try await stream.startCapture()
-
-        let now = Date()
-        self.activeStream = stream
-        self.streamOutput = output
-        self.activeOutputURL = outputURL
-        self.activeConfig = config
-        self.state = .recording(startedAt: now, frameCount: 0, elapsedSeconds: 0)
-
-        if config.highlightClicks || config.showKeystrokes {
-            let overlay = await MainActor.run { RecordingInputOverlayController() }
-            await overlay.start(
-                highlightClicks: config.highlightClicks,
-                showKeystrokes: config.showKeystrokes,
-                region: region,
-                targetScreenFrame: selectedSnapshot?.frame
-            )
-            self.inputOverlayController = overlay
+        guard target.isAvailable() else { throw RecordingTarget.Missing() }
+        do {
+            try await stream.startCapture()
+        } catch {
+            guard target.isAvailable() else { throw RecordingTarget.Missing() }
+            throw error
         }
-        onStateChange?(self.state)
+        activeStream = stream
+        streamOutput = output
+        streamDelegate = delegate
     }
 
-    private func isHelperRecordingActive() -> Bool {
-        isUsingHelperRecording && state.isRecording
-    }
-
-    private func updateHelperRecordingProgress(_ nextState: RecordingState, paused: Bool) {
-        guard isUsingHelperRecording else { return }
-        self.state = nextState
-        self.helperPausedFlag = paused
-    }
-
-    public func stopRecording() async throws -> URL {
-        if isUsingHelperRecording {
-            guard let outputURL = activeOutputURL else {
-                throw JiestError.recordingFailed("No active screen recording to stop.")
-            }
-            helperStatusTask?.cancel()
-            helperStatusTask = nil
-            state = .finalizing
-            if let overlay = inputOverlayController {
-                await overlay.stop()
-                inputOverlayController = nil
-            }
-            let resp = try await HelperProcessSupervisor.shared.sendAsync(.recordingStop, timeoutSeconds: 30.0)
-            isUsingHelperRecording = false
-            helperPausedFlag = false
-            activeOutputURL = nil
-            activeConfig = nil
-            guard resp.ok else {
-                state = .idle
-                throw JiestError.recordingFailed(resp.errorMessage ?? "Failed to finalize recording in JiestHelper.")
-            }
-            state = .completed(outputURL)
-            return outputURL
-        }
-
-        guard let stream = activeStream, let output = streamOutput, let outputURL = activeOutputURL else {
-            throw JiestError.recordingFailed("No active screen recording to stop.")
-        }
-
-        state = .finalizing
-        if let overlay = inputOverlayController {
-            await overlay.stop()
-            inputOverlayController = nil
-        }
-        try? await stream.stopCapture()
+    private func clearSession() {
+        monitor?.cancel()
+        monitor = nil
+        helperPausedFlag = false
         activeStream = nil
+        streamDelegate = nil
         streamOutput = nil
+        inputOverlayController = nil
         activeOutputURL = nil
-        activeConfig = nil
-
-        try await output.finish()
-        state = .completed(outputURL)
-        return outputURL
-    }
-
-    public func cancelRecording() async {
-        helperStatusTask?.cancel()
-        helperStatusTask = nil
-        if isUsingHelperRecording {
-            isUsingHelperRecording = false
-            helperPausedFlag = false
-            if let overlay = inputOverlayController {
-                await overlay.stop()
-                inputOverlayController = nil
-            }
-            _ = try? await HelperProcessSupervisor.shared.sendAsync(.recordingCancel, timeoutSeconds: 5.0)
-            activeOutputURL = nil
-            activeConfig = nil
-            state = .idle
-            return
-        }
-
-        if let overlay = inputOverlayController {
-            await overlay.stop()
-            inputOverlayController = nil
-        }
-        if let stream = activeStream {
-            try? await stream.stopCapture()
-        }
-        streamOutput?.cancel()
-        if let url = activeOutputURL {
-            try? FileManager.default.removeItem(at: url)
-        }
-        activeStream = nil
-        streamOutput = nil
-        activeOutputURL = nil
-        activeConfig = nil
+        sessionID = nil
+        onInterruption = nil
+        interruption = nil
         state = .idle
+    }
+
+    func finish(discard: Bool) async throws -> RecordingFile? {
+        guard let id = sessionID, let url = activeOutputURL, state.isRecording else {
+            throw JiestError.recordingFailed(L10n.tr("recording.error.disconnected"))
+        }
+        state = .finalizing
+        monitor?.cancel()
+        defer { clearSession() }
+        await inputOverlayController?.stop()
+        if let helper {
+            let response = try await helper.sendRecordingCommand(
+                discard ? .recordingCancel(id) : .recordingStop(id), timeoutSeconds: 30
+            )
+            guard response.ok else {
+                throw JiestError.recordingFailed(response.errorMessage ?? L10n.tr("recording.error.disconnected"))
+            }
+            if discard { return nil }
+            guard case .recordingSaved(let savedID, let path, let reason) = response.payload,
+                  savedID == id, path == url.path else {
+                throw JiestError.recordingFailed(L10n.tr("recording.error.disconnected"))
+            }
+            interruption = interruption ?? reason
+        } else {
+            guard let stream = activeStream, let output = streamOutput else { throw CocoaError(.fileWriteUnknown) }
+            try? await stream.stopCapture()
+            if discard {
+                output.cancel()
+                if FileManager.default.fileExists(atPath: url.path) { try FileManager.default.removeItem(at: url) }
+                return nil
+            }
+            try await output.finish()
+        }
+        return RecordingFile(url: url, interruption: interruption)
     }
 }
 
@@ -584,6 +515,8 @@ private final class RecordingStreamOutput: NSObject, SCStreamOutput, @unchecked 
         lock.withLock { timeline.isPaused }
     }
 
+    var hasReachedGIFLimit: Bool { lock.withLock { gifLimitReached } }
+
     init(
         outputURL: URL,
         width: Int,
@@ -608,7 +541,7 @@ private final class RecordingStreamOutput: NSObject, SCStreamOutput, @unchecked 
         self.onFrameRecorded = onFrameRecorded
         super.init()
 
-        try? FileManager.default.removeItem(at: outputURL)
+        guard !FileManager.default.fileExists(atPath: outputURL.path) else { throw CocoaError(.fileWriteFileExists) }
         try FileManager.default.createDirectory(
             at: outputURL.deletingLastPathComponent(),
             withIntermediateDirectories: true
@@ -617,7 +550,7 @@ private final class RecordingStreamOutput: NSObject, SCStreamOutput, @unchecked 
         switch format {
         case .mp4:
             let writer = try AVAssetWriter(outputURL: outputURL, fileType: .mp4)
-            writer.shouldOptimizeForNetworkUse = true
+            writer.movieFragmentInterval = CMTime(seconds: 1, preferredTimescale: 600)
             let settings: [String: Any] = [
                 AVVideoCodecKey: AVVideoCodecType.h264,
                 AVVideoWidthKey: width,
@@ -1005,8 +938,11 @@ private final class RecordingStreamOutput: NSObject, SCStreamOutput, @unchecked 
 
         switch format {
         case .mp4:
-            guard let localWriter else { return }
+            guard let localWriter else { throw CocoaError(.fileWriteUnknown) }
             if started, recordedFrames > 0 {
+                guard localWriter.status == .writing else {
+                    throw localWriter.error ?? writeError ?? CocoaError(.fileWriteUnknown)
+                }
                 localVideoInput?.markAsFinished()
                 localAudioInput?.markAsFinished()
                 await localWriter.finishWriting()
@@ -1014,19 +950,16 @@ private final class RecordingStreamOutput: NSObject, SCStreamOutput, @unchecked 
                     let reason = localWriter.error?.localizedDescription
                         ?? writeError?.localizedDescription
                         ?? "MP4 finalization failed."
-                    try? FileManager.default.removeItem(at: outputURL)
                     throw JiestError.recordingFailed(reason)
                 }
             } else {
                 localWriter.cancelWriting()
-                try? FileManager.default.removeItem(at: outputURL)
                 let reason = writeError?.localizedDescription ?? "No video frames were captured."
                 throw JiestError.recordingFailed(reason)
             }
 
         case .gif:
             guard let localGif, recordedFrames > 0, CGImageDestinationFinalize(localGif) else {
-                try? FileManager.default.removeItem(at: outputURL)
                 throw JiestError.recordingFailed("Animated GIF finalization failed.")
             }
         }

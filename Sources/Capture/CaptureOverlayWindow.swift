@@ -29,13 +29,13 @@ internal final class CaptureOverlayWindow: NSWindow {
         self.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary, .ignoresCycle]
         self.sharingType = .none
         self.acceptsMouseMovedEvents = true
-        self.ignoresMouseEvents = false
+        self.ignoresMouseEvents = CaptureRuntimeEnvironment.isUnitTestHost
         self.isReleasedWhenClosed = false
         self.animationBehavior = .none
     }
 
-    override var canBecomeKey: Bool { true }
-    override var canBecomeMain: Bool { true }
+    override var canBecomeKey: Bool { !CaptureRuntimeEnvironment.isUnitTestHost }
+    override var canBecomeMain: Bool { !CaptureRuntimeEnvironment.isUnitTestHost }
 
     override func keyDown(with event: NSEvent) {
         if EscapeKeyMonitor.isEscapeOrCancelEvent(event) {

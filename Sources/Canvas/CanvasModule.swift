@@ -104,11 +104,12 @@ final class CanvasSessionProvider: CanvasSessionProviding {
         // Fallback wrapper if a custom test mock conforms to CanvasSessionControlling
         let imageView = NSImageView()
         imageView.imageScaling = .scaleProportionallyDown
-        let rendered = (try? session.renderFinalImage(
+        if let rendered = try? session.renderFinalImage(
             includeBackdrop: session.document.backdrop.isEnabled,
             downscaleTo1x: false
-        )) ?? session.document.baseImage
-        imageView.image = NSImage(cgImage: rendered, size: session.document.pointSize)
+        ) {
+            imageView.image = NSImage(cgImage: rendered, size: session.document.pointSize)
+        }
         return imageView
     }
 }

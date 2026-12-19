@@ -3,7 +3,7 @@ import Combine
 import Foundation
 import SwiftUI
 
-// MARK: - 4-Tab Preferences Window Controller (`SPEC §13`)
+// MARK: - Preferences Window Controller (`SPEC §13`)
 
 @MainActor
 final class PreferencesWindowController: NSWindowController {
@@ -74,8 +74,10 @@ final class PreferencesWindowController: NSWindowController {
             viewModel.selectedTab = tab
         }
         updateLocalizedWindowTitle()
-        viewModel.loadS3SecretFromKeychain()
-        viewModel.loadGitHubTokenFromKeychain()
+        if !UIRuntimeEnvironment.isUnitTestHost {
+            viewModel.loadS3SecretFromKeychain()
+            viewModel.loadGitHubTokenFromKeychain()
+        }
         viewModel.refreshHotkeyDiagnostics()
         guard !UIRuntimeEnvironment.isUnitTestHost else { return }
         NSApp.activate(ignoringOtherApps: true)
@@ -193,6 +195,8 @@ struct PreferencesRootView: View {
                                 SaveAndExportPreferencesTab(viewModel: viewModel)
                             case .hotkeys:
                                 HotkeysPreferencesTab(viewModel: viewModel)
+                            case .privacy:
+                                PrivacyPreferencesTab(viewModel: viewModel)
                             case .advanced:
                                 AdvancedPreferencesTab(viewModel: viewModel)
                             }
@@ -211,6 +215,9 @@ struct PreferencesRootView: View {
         .environment(\.locale, localization.resolvedLanguage.locale)
         .sheet(item: $viewModel.activeConflictGuide) { context in
             HotkeyConflictGuideView(viewModel: viewModel, context: context)
+        }
+        .sheet(item: $viewModel.editingCustomRedactionRule) { rule in
+            CustomRedactionRuleEditorSheet(viewModel: viewModel, rule: rule)
         }
     }
 
@@ -625,13 +632,8 @@ private struct GeneralPreferencesTab: View {
                     Text(L10n.tr("preferences.general.esc_action"))
                     Spacer()
                     row("capture.esc_copy") {
-                    Toggle(
-                        L10n.tr("preferences.general.copy_image"),
-                        isOn: Binding(
-                            get: { viewModel.preferences.escHideCopyImage },
-                            set: { v in viewModel.mutate { $0.escHideCopyImage = v } }
-                        )
-                    )
+                        Text(L10n.tr("editor.close.copy_on_escape"))
+                            .foregroundStyle(.secondary)
                     }
                     row("capture.esc_save") {
                     Toggle(
@@ -2029,7 +2031,7 @@ private struct HotkeysPreferencesTab: View {
     }
 }
 
-// MARK: - Tab 4: Advanced
+// MARK: - Advanced
 
 private struct AdvancedPreferencesTab: View {
     @ObservedObject var viewModel: PreferencesViewModel
@@ -2208,70 +2210,6 @@ private struct AdvancedPreferencesTab: View {
                 )
             }
 
-            sectionCard(id: "advanced.redaction", title: "智能隐私脱敏默认配置", focusedID: viewModel.focusedPreferenceID) {
-                row("advanced.redaction.auto_on_capture") {
-                VStack(alignment: .leading, spacing: 3) {
-                    Toggle(
-                        "截图后自动打码",
-                        isOn: Binding(
-                            get: { viewModel.preferences.autoRedactionConfig.autoRedactOnCapture },
-                            set: { enabled in viewModel.mutate { $0.autoRedactionConfig.autoRedactOnCapture = enabled } }
-                        )
-                    )
-                    Text("截图完成时自动识别并打码下方勾选的敏感信息")
-                        .font(.system(size: 11))
-                        .foregroundStyle(.secondary)
-                }
-                }
-
-                Divider().opacity(0.5)
-
-                row("advanced.redaction.mode") {
-                HStack {
-                    Text("默认脱敏遮罩方式")
-                    Spacer()
-                    Picker(
-                        "默认脱敏遮罩方式",
-                        selection: Binding(
-                            get: { viewModel.preferences.autoRedactionConfig.concealMode },
-                            set: { mode in viewModel.mutate { $0.autoRedactionConfig.concealMode = mode } }
-                        )
-                    ) {
-                        Text("马赛克").tag(ConcealMode.mosaic)
-                        Text("模糊").tag(ConcealMode.blur)
-                        Text("擦除").tag(ConcealMode.erase)
-                    }
-                    .labelsHidden()
-                    .pickerStyle(.segmented)
-                    .frame(width: 220)
-                }
-                }
-
-                LazyVGrid(columns: [GridItem(.adaptive(minimum: 150), spacing: 8)], alignment: .leading, spacing: 6) {
-                    ForEach(SensitiveEntityKind.allCases, id: \.self) { kind in
-                        Toggle(
-                            kind.displayName,
-                            isOn: Binding(
-                                get: { viewModel.preferences.autoRedactionConfig.enabledKinds.contains(kind) },
-                                set: { enabled in
-                                    viewModel.mutate {
-                                        if enabled {
-                                            $0.autoRedactionConfig.enabledKinds.insert(kind)
-                                        } else {
-                                            $0.autoRedactionConfig.enabledKinds.remove(kind)
-                                        }
-                                    }
-                                }
-                            )
-                        )
-                        .preferenceSearchAnchor(
-                            "advanced.redaction.\(kind.rawValue)",
-                            isFocused: viewModel.focusedPreferenceID == "advanced.redaction.\(kind.rawValue)"
-                        )
-                    }
-                }
-            }
-
             sectionCard(id: "advanced.automation", title: "截图后自动化规则", focusedID: viewModel.focusedPreferenceID) {
                 HStack {
                     Text("按来源应用或窗口标题自动触发脱敏、保存、贴图或上传")
@@ -2409,7 +2347,7 @@ private struct AdvancedPreferencesTab: View {
 
 // MARK: - Shared Card Section Container
 
-private func sectionCard<Content: View>(
+func sectionCard<Content: View>(
     id: String,
     title: String,
     focusedID: String?,

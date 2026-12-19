@@ -149,11 +149,13 @@ final class CaptureCoordinateAndServiceTests: XCTestCase {
         backend.displays = [display]
         backend.displayImages[1] = CaptureTestFixtures.makeSolidImage(width: 400, height: 300, color: .annotationBlue)
 
+        let capturedAt = Date(timeIntervalSince1970: 1_800_000_000)
         let service1 = ScreenCaptureService(
             preferencesStore: store,
             backend: backend,
             userDefaults: defaults,
-            presentInteractiveUI: false
+            presentInteractiveUI: false,
+            now: { capturedAt }
         )
         XCTAssertNil(service1.lastCapturedRect)
 
@@ -171,6 +173,15 @@ final class CaptureCoordinateAndServiceTests: XCTestCase {
         XCTAssertEqual(areaRes.image.width, 160)
         XCTAssertEqual(areaRes.image.height, 100)
         XCTAssertEqual(service1.lastCapturedRect, targetRect)
+
+        XCTAssertEqual(areaRes.metadata.capturedAt, capturedAt)
+        for policy in [InlineWindowCapturePolicy.disabled, .contentOnly] {
+            _ = try await service1.captureArea(
+                rect: CGRect(x: 2, y: 2, width: 25, height: 25),
+                options: CaptureOptions(inlineWindowCapturePolicy: policy)
+            )
+            XCTAssertEqual(service1.lastCapturedRect, targetRect)
+        }
 
         // Fresh instance restores persisted `lastCapturedRect` from UserDefaults and repeats cleanly
         let service2 = ScreenCaptureService(

@@ -75,6 +75,7 @@ final class QuickPreviewWindowController: NSWindowController {
     private static let trimExpandedPanelSize = NSSize(width: 368, height: 334)
 
     private(set) var captureResult: CaptureResult?
+    private var editableDocument: ScreenshotDocument?
     private(set) var recordingFileURL: URL?
     private(set) var recordingDuration: TimeInterval = 0
     private(set) var recordingFormat: RecordingFormat?
@@ -106,6 +107,10 @@ final class QuickPreviewWindowController: NSWindowController {
         coordinator: (any AppCoordinating)?
     ) {
         self.captureResult = result
+        // The thumbnail contains flattened pixels. Keep its layers for editing and undo.
+        self.editableDocument = system.sessionHistory.allDocuments().first {
+            $0.id == result.id && !$0.annotations.isEmpty && !$0.outputBlocked
+        }
         self.preferencesStore = preferencesStore
         self.system = system
         self.coordinator = coordinator
@@ -174,6 +179,7 @@ final class QuickPreviewWindowController: NSWindowController {
         format: RecordingFormat
     ) {
         captureResult = nil
+        editableDocument = nil
         recordingFileURL = fileURL
         recordingDuration = max(0, duration)
         recordingFormat = format
@@ -546,7 +552,7 @@ final class QuickPreviewWindowController: NSWindowController {
             return (provider, state.previewImage)
         }
 
-        guard let captureResult else { return nil }
+        guard !state.isProcessingMedia, let captureResult else { return nil }
         let provider = system.exportClipboard.makeFilePromiseProvider(
             for: captureResult.image,
             metadata: captureResult.metadata,
@@ -569,7 +575,7 @@ final class QuickPreviewWindowController: NSWindowController {
         }
     }
 
-    private func replaceScreenshot(_ image: CGImage) {
+    private func replaceScreenshot(_ image: CGImage, editableDocument: ScreenshotDocument? = nil) {
         guard var captureResult else { return }
         captureResult = CaptureResult(
             id: captureResult.id,
@@ -578,83 +584,40 @@ final class QuickPreviewWindowController: NSWindowController {
             metadata: captureResult.metadata
         )
         self.captureResult = captureResult
+        self.editableDocument = editableDocument
         configureScreenshotState(captureResult)
     }
 
-    private func performQuickRedact() {
-        guard let image = captureResult?.image, !state.isRecordingMode else { return }
+    func performQuickRedact() {
+        guard let captureResult, let coordinator, !state.isRecordingMode, !state.isProcessingMedia else { return }
         let prefs = preferencesStore.preferences
-        let config = prefs.autoRedactionConfig
-        let language = prefs.primaryOCRLanguage
-        let customPatterns = prefs.customRedactionRules
-            .filter { $0.isEnabled }
-            .map { $0.pattern }
+        let original = editableDocument ?? ScreenshotDocument(captureResult: captureResult)
+        let renderer = coordinator.canvasServices.renderer
         state.isProcessingMedia = true
-        Task { @MainActor [weak self] in
+        mediaTask = Task { @MainActor [weak self] in
             guard let self else { return }
-            defer { self.state.isProcessingMedia = false }
+            defer { state.isProcessingMedia = false }
             do {
-                let regions: [SensitiveRegion]
-                if let ocr = self.coordinator?.toolsServices.ocr {
-                    regions = try await ocr.detectSensitiveRegions(
-                        in: image,
-                        config: config,
-                        primaryLanguage: language,
-                        customRegexPatterns: customPatterns,
-                        customKeywords: []
-                    )
-                } else {
-                    regions = try await Task.detached {
-                        try SensitiveEntityScanner.scan(
-                            in: image,
-                            config: config,
-                            primaryLanguage: language,
-                            customRegexPatterns: customPatterns
-                        )
-                    }.value
-                }
-                guard !regions.isEmpty else {
-                    self.coordinator?.uiServices.editorWindows.showHUDNotification(
-                        title: L10n.tr("redact.hud.none_found"),
-                        subtitle: nil,
-                        systemImage: "checkmark.shield",
-                        actionTitle: nil,
-                        onAction: nil
-                    )
-                    return
-                }
-                let boxes = regions.map { $0.imageBoundingBox }
-                let redactedImage: CGImage
-                if let imageProcessing = self.coordinator?.toolsServices.imageProcessing {
-                    redactedImage = try imageProcessing.applyTextConceal(
-                        to: image,
-                        textBoxes: boxes,
-                        mode: config.concealMode,
-                        intensity: config.concealIntensity
-                    )
-                } else {
-                    let height = CGFloat(image.height)
-                    let rects = boxes.map { box in
-                        CGRect(x: box.minX, y: height - box.maxY, width: box.width, height: box.height)
-                    }
-                    redactedImage = AreaMarkupCompositor.mosaicRects(on: image, pixelRects: rects)
-                }
-                self.replaceScreenshot(redactedImage)
-                self.coordinator?.uiServices.editorWindows.showHUDNotification(
-                    title: L10n.tr("redact.hud.applied_count", regions.count),
-                    subtitle: nil,
-                    systemImage: "eye.slash.fill",
-                    actionTitle: nil,
-                    onAction: nil
+                let snapshot = try RedactionSnapshot(document: original, renderer: renderer)
+                let regions = try await snapshot.detect(using: coordinator.toolsServices.ocr, preferences: prefs)
+                guard !Task.isCancelled, self.captureResult?.id == original.id else { return }
+                guard !regions.isEmpty else { return }
+                var (doc, rendered) = try RedactionSnapshot.renderMasks(
+                    regions, on: original, config: prefs.autoRedactionConfig, renderer: renderer
                 )
+                doc.finishAutomaticRedaction(from: original.annotations.count)
+                let history = coordinator.systemServices.sessionHistory
+                if history.allDocuments().contains(where: { $0.id == doc.id }) {
+                    history.updateCurrent(doc)
+                }
+                replaceScreenshot(rendered, editableDocument: doc)
             } catch {
-                self.coordinator?.uiServices.editorWindows.showHUDNotification(
-                    title: L10n.tr("redact.hud.failed"),
-                    subtitle: error.localizedDescription,
-                    systemImage: "exclamationmark.triangle",
-                    actionTitle: nil,
-                    onAction: nil
-                )
+                guard !Task.isCancelled, self.captureResult?.id == original.id else { return }
+                var pending = original
+                pending.outputBlocked = true
+                self.captureResult = nil
+                dismiss()
+                coordinator.uiServices.editorWindows.openEditor(for: pending)
             }
         }
     }
@@ -745,10 +708,14 @@ final class QuickPreviewWindowController: NSWindowController {
         }
     }
 
-    private func performEdit() {
-        guard let captureResult else { return }
+    func performEdit() {
+        guard !state.isProcessingMedia, let captureResult else { return }
         dismiss()
-        coordinator?.uiServices.editorWindows.openEditor(for: captureResult)
+        if let editableDocument {
+            coordinator?.uiServices.editorWindows.openEditor(for: editableDocument)
+        } else {
+            coordinator?.uiServices.editorWindows.openEditor(for: captureResult)
+        }
     }
 
     private func performOCR() {
@@ -775,7 +742,7 @@ final class QuickPreviewWindowController: NSWindowController {
 
     private func performCopyRecordingFile() {
         guard let fileURL = recordingFileURL else { return }
-        let pb = NSPasteboard.general
+        let pb = UIRuntimeEnvironment.pasteboard
         pb.clearContents()
         pb.writeObjects([fileURL as NSURL])
         coordinator?.uiServices.menuBar.flashConfirmationIcon()
@@ -1246,6 +1213,7 @@ private struct QuickPreviewCardView: View {
             actionButton("icloud.and.arrow.up", label: L10n.tr("quick_preview.action.upload"), action: onUpload)
             actionButton("trash", label: L10n.tr("quick_preview.action.close"), isDestructive: true, action: onClose)
         }
+        .disabled(state.isProcessingMedia)
         .padding(.horizontal, 6)
         .padding(.vertical, 7)
     }

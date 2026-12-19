@@ -54,7 +54,12 @@ private final class MockAppCoordinator: AppCoordinating {
         _ = (image, metadata, customURL)
         return URL(fileURLWithPath: "/tmp/mock.png")
     }
-    func saveRenderedImageAs(_ image: CGImage, metadata: CaptureMetadata) { _ = (image, metadata) }
+    func saveRenderedImageAs(
+        _ image: CGImage, document: ScreenshotDocument, formatOverride: ImageExportFormat?,
+        completion: @escaping @MainActor (Result<URL, Error>) -> Void
+    ) {
+        completion(.failure(JiestError.captureCancelled))
+    }
     func copyRenderedImage(_ image: CGImage, scaleFactor: CGFloat) throws { _ = (image, scaleFactor) }
     func copyRenderedImageAsBase64(_ image: CGImage, scaleFactor: CGFloat) throws { _ = (image, scaleFactor) }
     func uploadRenderedImage(_ image: CGImage, metadata: CaptureMetadata) { _ = (image, metadata) }
@@ -144,6 +149,14 @@ final class URLCommandRouterTests: XCTestCase {
             let url = try XCTUnwrap(URL(string: raw))
             XCTAssertNil(router.parse(url: url), "Expected nil for invalid URL: \(raw)")
         }
+    }
+
+    func testPrivacySettingsDeeplinkOpensPrivacyTab() async throws {
+        store.update { $0.enableDeeplinks = true }
+        let url = try XCTUnwrap(URL(string: "jiest://settings?tab=privacy"))
+        let handled = await router.handle(url: url, coordinator: coordinator)
+        XCTAssertTrue(handled)
+        XCTAssertEqual(coordinator.openedPreferencesTabs, [.privacy])
     }
 
     func testDeeplinkSecurityGateBlocksWhenDisabledAndDispatchesWhenEnabled() async throws {

@@ -82,6 +82,7 @@ struct EditorShortcutSheet: View {
                     .controlSize(.small)
             }
             shortcut("⌘K", L10n.tr("editor.toolbar.commands"))
+            shortcut("⌘W", L10n.tr("editor.close.shortcut"))
             shortcut("?", L10n.tr("editor.shortcuts.title"))
             shortcut("⌥⌘C / ⌥⌘V", L10n.tr("editor.shortcuts.style"))
             shortcut("A L R O T D H B S C M", L10n.tr("editor.shortcuts.tools"))

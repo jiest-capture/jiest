@@ -46,9 +46,8 @@ internal final class DelayedCaptureCountdownOverlay {
     }
 
     func show(remainingSeconds: Int) {
-        view.remainingSeconds = remainingSeconds
-        view.needsDisplay = true
-        updatePositionForMouseScreen()
+        update(remainingSeconds: remainingSeconds)
+        guard !CaptureRuntimeEnvironment.isUnitTestHost else { return }
         panel.orderFrontRegardless()
         installCancelMonitors()
         installMouseFollowMonitor()

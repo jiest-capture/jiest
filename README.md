@@ -57,8 +57,13 @@
 # Generate Jiest.xcodeproj and build Debug
 ./scripts/build.sh build
 
-# Run the full XCTest suite
+# Run XCTest in the background with a private clipboard and no global shortcuts.
+# Defaults to TestOptimized (-O). Use CONFIGURATION=Debug for debugging.
 ./scripts/build.sh test
+
+# Benchmark scrolling with isolated test builds and synthetic frames. See JIEST_SCROLL_METRICS.
+./scripts/build.sh benchmark
+CONFIGURATION=Release ./scripts/build.sh benchmark
 
 # Build and run all unit tests
 ./scripts/build.sh all
@@ -100,7 +105,7 @@ open .build/DerivedData/Build/Products/Debug/Jiest.app
 ## `jiest://` URL Scheme Examples
 
 - `jiest://show` — Focus the editor window
-- `jiest://settings?tab=general|saveAndExport|hotkeys|advanced` — Open a specific preferences tab
+- `jiest://settings?tab=general|capture|recording|editor|saveAndExport|hotkeys|privacy|advanced` — Open a specific preferences tab
 - `jiest://grab/fullscreen?then=copy,save,pin` — Capture fullscreen and chain copy, save, and pin
 - `jiest://grab/area` · `jiest://grab/window` · `jiest://grab/scrolling` · `jiest://grab/delayed=5`
 - `jiest://ocr` — Select an area and run offline OCR / QR recognition

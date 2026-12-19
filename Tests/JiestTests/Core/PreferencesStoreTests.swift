@@ -104,6 +104,47 @@ final class PreferencesStoreTests: XCTestCase {
         XCTAssertTrue(store2.preferences.afterCaptureActions.contains(.copy))
     }
 
+    func testCustomRedactionPersistenceExportAndReset() throws {
+        let store = PreferencesStore(userDefaults: defaults)
+        XCTAssertEqual(store.preferences.customRedactionRules, [])
+        XCTAssertEqual(store.preferences.customSensitiveKeywords, [])
+
+        let rules = [
+            CustomRedactionRule(name: "Ticket", pattern: #"ABC-\d+"#, isCaseInsensitive: false),
+            CustomRedactionRule(name: "Project", pattern: "Orchid", isEnabled: false)
+        ]
+        let keywords = ["Internal", "项目,代号"]
+        store.update {
+            $0.customRedactionRules = rules
+            $0.customSensitiveKeywords = keywords
+        }
+        let reloaded = PreferencesStore(userDefaults: defaults)
+        XCTAssertEqual(reloaded.preferences.customRedactionRules, rules)
+        XCTAssertEqual(reloaded.preferences.customSensitiveKeywords, keywords)
+
+        let backup = try PreferencesPortability.exportData(from: reloaded.preferences)
+        reloaded.resetToDefaults()
+        let reset = PreferencesStore(userDefaults: defaults).preferences
+        XCTAssertEqual(reset.customRedactionRules, [])
+        XCTAssertEqual(reset.customSensitiveKeywords, [])
+
+        let restored = try PreferencesPortability.importPreferences(from: backup, mergingInto: reset)
+        XCTAssertEqual(restored.customRedactionRules, rules)
+        XCTAssertEqual(restored.customSensitiveKeywords, keywords)
+    }
+
+    func testLegacyPreferencesWithoutKeywordsKeepCustomRules() throws {
+        let rule = CustomRedactionRule(name: "Ticket", pattern: #"ABC-\d+"#, isCaseInsensitive: false)
+        let data = try JSONEncoder().encode(AppPreferences(customRedactionRules: [rule]))
+        var json = try XCTUnwrap(try JSONSerialization.jsonObject(with: data) as? [String: Any])
+        XCTAssertNotNil(json.removeValue(forKey: "customSensitiveKeywords"))
+        let legacyData = try JSONSerialization.data(withJSONObject: json)
+
+        let decoded = try JSONDecoder().decode(AppPreferences.self, from: legacyData)
+        XCTAssertEqual(decoded.customSensitiveKeywords, [])
+        XCTAssertEqual(decoded.customRedactionRules, [rule])
+    }
+
     func testAutoCopyAfterCaptureLegacyMigrationAndExplicitDisablePersistence() throws {
         // 1. Fresh default enables auto-copy after capture
         let fresh = AppPreferences()

@@ -918,7 +918,7 @@ struct AnnotationRenderer: Sendable {
             do {
                 return try imageProcessing.applyBlur(to: image, in: clipped, shape: shape, intensity: clampedIntensity)
             } catch JiestError.notImplemented {
-                return fallbackApplyBlur(to: image, in: clipped, shape: shape, intensity: clampedIntensity)
+                return try fallbackApplyBlur(to: image, in: clipped, shape: shape, intensity: clampedIntensity)
             }
         case .mosaic:
             do {
@@ -929,13 +929,13 @@ struct AnnotationRenderer: Sendable {
                     granularity: clampedGranularity
                 )
             } catch JiestError.notImplemented {
-                return fallbackApplyMosaic(to: image, in: clipped, shape: shape, granularity: clampedGranularity)
+                return try fallbackApplyMosaic(to: image, in: clipped, shape: shape, granularity: clampedGranularity)
             }
         case .erase:
             do {
                 return try imageProcessing.applySmartErase(to: image, in: clipped, shape: shape)
             } catch JiestError.notImplemented {
-                return fallbackApplySmartErase(to: image, in: clipped, shape: shape)
+                return try fallbackApplySmartErase(to: image, in: clipped, shape: shape)
             }
         case .blurText, .eraseText:
             let boxes: [CGRect]
@@ -954,7 +954,7 @@ struct AnnotationRenderer: Sendable {
             } catch JiestError.notImplemented {
                 var result = image
                 for box in boxes {
-                    result = (mode == .blurText)
+                    result = try (mode == .blurText)
                         ? fallbackApplyBlur(to: result, in: box, shape: .rectangle, intensity: clampedIntensity)
                         : fallbackApplySmartErase(to: result, in: box, shape: .rectangle)
                 }
@@ -1076,14 +1076,14 @@ struct AnnotationRenderer: Sendable {
         in rect: CGRect,
         shape: AnnotationShape,
         granularity: Int
-    ) -> CGImage {
+    ) throws -> CGImage {
         let imageBounds = CGRect(x: 0, y: 0, width: image.width, height: image.height)
         let clamped = rect.standardized.integral.intersection(imageBounds)
         guard !clamped.isEmpty, clamped.width >= 1, clamped.height >= 1,
               let patch = image.cropping(to: clamped),
               let mosaickedPatch = fallbackApplyMosaicPatch(patch, shape: shape, granularity: granularity),
               let ctx = CanvasGeometry.makeRGBAContext(width: image.width, height: image.height) else {
-            return image
+            throw JiestError.imageProcessingFailed(L10n.tr("redact.output_failed"))
         }
         ctx.interpolationQuality = .none
         ctx.setBlendMode(.copy)
@@ -1095,7 +1095,10 @@ struct AnnotationRenderer: Sendable {
             height: clamped.height
         )
         ctx.draw(mosaickedPatch, in: cgPatchRect)
-        return ctx.makeImage() ?? image
+        guard let rendered = ctx.makeImage() else {
+            throw JiestError.imageProcessingFailed(L10n.tr("redact.output_failed"))
+        }
+        return rendered
     }
 
     private func fallbackApplyMosaicPatch(
@@ -1167,7 +1170,7 @@ struct AnnotationRenderer: Sendable {
     }
 
     // Clean CoreImage fallbacks used ONLY when Tools stub throws `notImplemented`
-    private func fallbackApplyBlur(to image: CGImage, in rect: CGRect, shape: AnnotationShape, intensity: Int) -> CGImage {
+    private func fallbackApplyBlur(to image: CGImage, in rect: CGRect, shape: AnnotationShape, intensity: Int) throws -> CGImage {
         let ciImage = CIImage(cgImage: image)
         let imgHeight = CGFloat(image.height)
         // Convert top-left rect to CI bottom-left rect
@@ -1182,7 +1185,10 @@ struct AnnotationRenderer: Sendable {
         if let pix = CIFilter(name: "CIPixellate") {
             pix.setValue(ciImage.clampedToExtent(), forKey: kCIInputImageKey)
             pix.setValue(pixelScale, forKey: kCIInputScaleKey)
-            blurred = (pix.outputImage ?? ciImage).cropped(to: ciImage.extent)
+            guard let output = pix.outputImage else {
+                throw JiestError.imageProcessingFailed(L10n.tr("redact.output_failed"))
+            }
+            blurred = output.cropped(to: ciImage.extent)
         } else {
             blurred = ciImage.clampedToExtent().applyingGaussianBlur(sigma: Double(intensity) * 3.0).cropped(to: ciImage.extent)
         }
@@ -1190,7 +1196,7 @@ struct AnnotationRenderer: Sendable {
         let ciContext = CIContext(options: [.useSoftwareRenderer: false])
         guard let blurredCG = ciContext.createCGImage(blurred, from: ciImage.extent),
               let ctx = CanvasGeometry.makeRGBAContext(width: image.width, height: image.height) else {
-            return image
+            throw JiestError.imageProcessingFailed(L10n.tr("redact.output_failed"))
         }
         ctx.draw(image, in: CGRect(x: 0, y: 0, width: image.width, height: image.height))
         ctx.saveGState()
@@ -1202,13 +1208,16 @@ struct AnnotationRenderer: Sendable {
         ctx.clip()
         ctx.draw(blurredCG, in: CGRect(x: 0, y: 0, width: image.width, height: image.height))
         ctx.restoreGState()
-        return ctx.makeImage() ?? image
+        guard let rendered = ctx.makeImage() else {
+            throw JiestError.imageProcessingFailed(L10n.tr("redact.output_failed"))
+        }
+        return rendered
     }
 
-    private func fallbackApplySmartErase(to image: CGImage, in rect: CGRect, shape: AnnotationShape) -> CGImage {
+    private func fallbackApplySmartErase(to image: CGImage, in rect: CGRect, shape: AnnotationShape) throws -> CGImage {
         let fillColor = sampleBorderAverageColor(around: rect, in: image)
         guard let ctx = CanvasGeometry.makeRGBAContext(width: image.width, height: image.height) else {
-            return image
+            throw JiestError.imageProcessingFailed(L10n.tr("redact.output_failed"))
         }
         ctx.draw(image, in: CGRect(x: 0, y: 0, width: image.width, height: image.height))
         let cgRect = CGRect(
@@ -1223,7 +1232,10 @@ struct AnnotationRenderer: Sendable {
         } else {
             ctx.fill(cgRect)
         }
-        return ctx.makeImage() ?? image
+        guard let rendered = ctx.makeImage() else {
+            throw JiestError.imageProcessingFailed(L10n.tr("redact.output_failed"))
+        }
+        return rendered
     }
 
     // MARK: - 9. Spotlight (Unified Multi-Cutout Dimming + Optional Border)

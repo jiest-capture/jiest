@@ -6,9 +6,7 @@ import Foundation
 /// and restoring the previously active app when an overlay is cancelled via `Esc`).
 @MainActor
 internal enum CaptureRuntimeEnvironment {
-    static var isUnitTestHost: Bool {
-        ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil
-    }
+    static let isUnitTestHost = UIRuntimeEnvironment.isUnitTestHost
 
     /// Captures the currently active non-Jiest application before presenting a fullscreen overlay,
     /// allowing focus to be restored cleanly if the user cancels the capture with `Esc`.
@@ -155,6 +153,7 @@ internal final class LiveEscapeCarbonHotKeyBackend: EscapeCarbonHotKeyBackend {
         onPressed: @escaping @MainActor () -> Void
     ) -> Bool {
         unbindEscape()
+        guard !CaptureRuntimeEnvironment.isUnitTestHost else { return false }
 
         var eventSpec = EventTypeSpec(
             eventClass: OSType(kEventClassKeyboard),
@@ -242,13 +241,10 @@ internal final class EscapeKeyMonitor {
         carbonBackend?.isBound ?? false
     }
 
-    init(
-        carbonBackend: (any EscapeCarbonHotKeyBackend)? = nil,
-        enableLiveCarbonInUnitTests: Bool = false
-    ) {
+    init(carbonBackend: (any EscapeCarbonHotKeyBackend)? = nil) {
         if let carbonBackend {
             self.carbonBackend = carbonBackend
-        } else if !CaptureRuntimeEnvironment.isUnitTestHost || enableLiveCarbonInUnitTests {
+        } else if !CaptureRuntimeEnvironment.isUnitTestHost {
             self.carbonBackend = LiveEscapeCarbonHotKeyBackend()
         } else {
             self.carbonBackend = nil
@@ -282,6 +278,7 @@ internal final class EscapeKeyMonitor {
             self?.triggerEscape()
         }
 
+        guard !CaptureRuntimeEnvironment.isUnitTestHost else { return }
         localKeyMonitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown]) { [weak self] event in
             guard let self, self.isMonitoring else { return event }
             if Self.isEscapeOrCancelEvent(event) {

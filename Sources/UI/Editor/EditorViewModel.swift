@@ -114,7 +114,7 @@ final class EditorViewModel: ObservableObject {
     var onLargerWindowChanged: (@MainActor (Bool) -> Void)?
     var onBackdropInspectorVisibilityChanged: (@MainActor (Bool) -> Void)?
     var onCommitPendingInlineEdits: (@MainActor () -> Void)?
-    var onRequestCloseWindow: (@MainActor () -> Void)?
+    var onRequestCloseWindow: (@MainActor () -> Bool)?
     var onRequestOpenInNewWindow: (@MainActor () -> Void)?
 
     private struct RedactionUndoTransaction {
@@ -129,6 +129,11 @@ final class EditorViewModel: ObservableObject {
     private var structuredOCRTask: Task<Void, Never>?
     private var activeStructuredOCRToken: UUID?
     private var redactionScanTask: Task<Void, Never>?
+    private var scanSource: ScreenshotDocument?
+    private var ocrSource: ScreenshotDocument?
+    private var liftSource: ScreenshotDocument?
+    private var quickOCRTask: Task<Void, Never>?
+    @Published private(set) var scanFailed = false
     private var subjectLiftTask: Task<Void, Never>?
     private var undoBatchTransactions: [RedactionUndoTransaction] = []
     private var redoBatchTransactions: [RedactionUndoTransaction] = []
@@ -251,9 +256,9 @@ final class EditorViewModel: ObservableObject {
             }
             .store(in: &cancellables)
 
-        let redactionConfigPublisher: AnyPublisher<(AutoRedactionConfig, [CustomRedactionRule]), Never> = preferencesStore.$preferences
-            .map { ($0.autoRedactionConfig, $0.customRedactionRules) }
-            .removeDuplicates { lhs, rhs in lhs.0 == rhs.0 && lhs.1 == rhs.1 }
+        let redactionConfigPublisher: AnyPublisher<(AutoRedactionConfig, [CustomRedactionRule], [String]), Never> = preferencesStore.$preferences
+            .map { ($0.autoRedactionConfig, $0.customRedactionRules, $0.customSensitiveKeywords) }
+            .removeDuplicates { lhs, rhs in lhs.0 == rhs.0 && lhs.1 == rhs.1 && lhs.2 == rhs.2 }
             .dropFirst()
             .receive(on: RunLoop.main)
             .eraseToAnyPublisher()
@@ -276,6 +281,17 @@ final class EditorViewModel: ObservableObject {
         defer { isSyncingFromSession = false }
 
         let doc = session.document
+        if let ocrSource, !canPublish(ocrSource) {
+            self.ocrSource = nil
+            lastStructuredOCRResult = nil
+        }
+        if let liftSource, !canPublish(liftSource) {
+            self.liftSource = nil
+            liftedSubjectImage = nil
+        }
+        if let scanSource, !doc.hasSameContent(as: scanSource) {
+            invalidateScan()
+        }
         activeTool = session.activeTool
         activeSelectionRect = session.activeSelectionRect
         zoomLevel = session.zoomLevel
@@ -1195,6 +1211,7 @@ final class EditorViewModel: ObservableObject {
     /// (`ExportAndClipboardService` / `AppCoordinator`) apply the single canonical 1× downscale + 72 DPI metadata.
     func renderCurrentImage(includeBackdrop: Bool? = nil, downscaleOverride: Bool = false) throws -> CGImage {
         onCommitPendingInlineEdits?()
+        try session.document.requireOutputReady()
         let useBackdrop = includeBackdrop ?? session.document.backdrop.isEnabled
         return try session.renderFinalImage(
             includeBackdrop: useBackdrop,
@@ -1224,27 +1241,9 @@ final class EditorViewModel: ObservableObject {
         }
     }
 
-    /// Commits any in-progress inline edits, copies the rendered screenshot to the system clipboard,
-    /// syncs the edited document to history/capture stack, and closes the editor window.
-    private var didCopyForPendingClose: Bool = false
-
-    func consumeDidCopyForPendingClose() -> Bool {
-        defer { didCopyForPendingClose = false }
-        return didCopyForPendingClose
-    }
-
     @discardableResult
     func finishAndCopyToClipboard() -> Bool {
-        onCommitPendingInlineEdits?()
-        guard copyImage() else { return false }
-        didCopyForPendingClose = true
-        session.selectedAnnotationID = nil
-        session.activeSelectionRect = nil
-        let latestDoc = session.document
-        system.sessionHistory.updateCurrent(latestDoc)
-        coordinator?.uiServices.captureStack.updateDocument(latestDoc)
-        onRequestCloseWindow?()
-        return true
+        onRequestCloseWindow?() ?? copyImage()
     }
 
     func copyBase64() {
@@ -1258,37 +1257,69 @@ final class EditorViewModel: ObservableObject {
         }
     }
 
-    func saveImage(formatOverride: ImageExportFormat? = nil) {
+    func saveImage(
+        formatOverride: ImageExportFormat? = nil, chooseDestination: Bool = false,
+        completion: (@MainActor (Result<URL, Error>) -> Void)? = nil
+    ) {
+        let rendered: CGImage
         do {
-            let rendered = try renderCurrentImage()
-            let savedURL: URL?
-            if let coordinator {
-                savedURL = try coordinator.saveDocument(
-                    session.document,
-                    renderedImage: rendered,
-                    customURL: nil,
-                    formatOverride: formatOverride
-                )
-            } else {
-                savedURL = try system.exportClipboard.saveImage(
-                    rendered,
-                    metadata: session.document.metadata,
-                    preferences: preferencesStore.preferences,
-                    customURL: nil
-                )
-            }
-            if let savedURL {
-                session.markSaved(at: savedURL)
-                coordinator?.uiServices.menuBar.flashConfirmationIcon()
-                showHUD(title: L10n.tr("hud.saved"), subtitle: savedURL.lastPathComponent, symbol: "checkmark.circle")
-            }
-        } catch JiestError.fileWriteFailed(let reason) {
-            showHUD(title: L10n.tr("hud.save_folder_unavailable"), subtitle: reason, symbol: "exclamationmark.triangle")
-            if !UIRuntimeEnvironment.isUnitTestHost {
-                saveImageAs()
-            }
+            rendered = try renderCurrentImage()
         } catch {
             showHUD(title: L10n.tr("hud.save_failed"), subtitle: error.localizedDescription, symbol: "exclamationmark.triangle")
+            completion?(.failure(error))
+            return
+        }
+
+        let snapshot = session.document
+        let finish: @MainActor (Result<URL, Error>) -> Void = { [weak self, session] result in
+            switch result {
+            case .success(let url):
+                self?.onCommitPendingInlineEdits?()
+                if session.document.hasSameContent(as: snapshot), !session.document.outputBlocked {
+                    session.markSaved(at: url)
+                }
+                self?.coordinator?.uiServices.menuBar.flashConfirmationIcon()
+                self?.showHUD(title: L10n.tr("hud.saved"), subtitle: url.lastPathComponent, symbol: "checkmark.circle")
+            case .failure(JiestError.captureCancelled):
+                break
+            case .failure(let error):
+                self?.showHUD(title: L10n.tr("hud.save_failed"), subtitle: error.localizedDescription, symbol: "exclamationmark.triangle")
+            }
+            completion?(result)
+        }
+
+        var preferences = preferencesStore.preferences
+        if let formatOverride { preferences.saveFormat = formatOverride }
+        if !chooseDestination {
+            do {
+                let url: URL
+                if let coordinator {
+                    url = try coordinator.saveDocument(
+                        snapshot, renderedImage: rendered, customURL: nil, formatOverride: formatOverride
+                    )
+                } else {
+                    url = try system.exportClipboard.saveImage(
+                        rendered, metadata: snapshot.metadata, preferences: preferences, customURL: nil
+                    )
+                }
+                finish(.success(url))
+                return
+            } catch JiestError.fileWriteFailed(let reason) {
+                showHUD(title: L10n.tr("hud.save_folder_unavailable"), subtitle: reason, symbol: "exclamationmark.triangle")
+            } catch {
+                finish(.failure(error))
+                return
+            }
+        }
+
+        if let coordinator {
+            coordinator.saveRenderedImageAs(
+                rendered, document: snapshot, formatOverride: formatOverride, completion: finish
+            )
+        } else {
+            system.exportClipboard.presentSaveAsPanel(
+                for: rendered, metadata: snapshot.metadata, preferences: preferences, completion: finish
+            )
         }
     }
 
@@ -1376,12 +1407,7 @@ final class EditorViewModel: ObservableObject {
     }
 
     func saveImageAs() {
-        do {
-            let rendered = try renderCurrentImage()
-            coordinator?.saveRenderedImageAs(rendered, metadata: session.document.metadata)
-        } catch {
-            showHUD(title: L10n.tr("hud.save_failed"), subtitle: error.localizedDescription, symbol: "exclamationmark.triangle")
-        }
+        saveImage(chooseDestination: true)
     }
 
     func uploadImage() {
@@ -1435,56 +1461,26 @@ final class EditorViewModel: ObservableObject {
             // When OCRing an active selection, render without backdrop so selection rect coordinates match exactly.
             let includeBackdrop = (selection == nil) && session.document.backdrop.isEnabled
             let rendered = try renderCurrentImage(includeBackdrop: includeBackdrop)
-            coordinator?.performOCR(on: rendered, region: selection)
+            if let app = coordinator as? AppCoordinator {
+                let source = session.document
+                quickOCRTask?.cancel()
+                quickOCRTask = app.recognizeForClipboard(on: rendered, region: selection) { [weak self] in
+                    self?.canPublish(source) == true
+                }
+            } else {
+                coordinator?.performOCR(on: rendered, region: selection)
+            }
         } catch {
             showHUD(title: L10n.tr("hud.ocr_failed"), subtitle: error.localizedDescription, symbol: "exclamationmark.triangle")
         }
     }
 
-    /// One-click Auto-Redaction (M1-1): scans the base image for PII/secrets/faces and adds editable conceal layers.
     func performAutoRedaction() {
-        guard !isScanningRedaction else { return }
-        let baseImage = session.document.baseImage
-        let prefs = preferencesStore.preferences
-        let config = prefs.autoRedactionConfig
-        let primaryLang = prefs.primaryOCRLanguage
-        let customPatterns = prefs.customRedactionRules.filter { $0.isEnabled }.map { $0.pattern }
-        let ocr = tools.ocr
-        isScanningRedaction = true
+        presentAutoRedactPopover()
+    }
 
-        redactionScanTask = Task { @MainActor [weak self] in
-            guard let self else { return }
-            defer {
-                self.isScanningRedaction = false
-                self.redactionScanTask = nil
-            }
-            do {
-                let regions = try await ocr.detectSensitiveRegions(
-                    in: baseImage,
-                    config: config,
-                    primaryLanguage: primaryLang,
-                    customRegexPatterns: customPatterns,
-                    customKeywords: []
-                )
-                guard !Task.isCancelled else { return }
-                guard !regions.isEmpty else {
-                    self.showHUD(
-                        title: L10n.tr("redact.hud.none_found"),
-                        subtitle: nil,
-                        symbol: "checkmark.shield"
-                    )
-                    return
-                }
-                self.applyRedaction(for: regions)
-            } catch {
-                guard !Task.isCancelled else { return }
-                self.showHUD(
-                    title: L10n.tr("redact.hud.failed"),
-                    subtitle: error.localizedDescription,
-                    symbol: "exclamationmark.triangle"
-                )
-            }
-        }
+    private func canPublish(_ source: ScreenshotDocument) -> Bool {
+        !session.document.outputBlocked && session.document.hasSameContent(as: source)
     }
 
     /// Runs structured OCR (Markdown Table or Indented Code Block) and copies the formatted result to clipboard (M2-6).
@@ -1495,6 +1491,7 @@ final class EditorViewModel: ObservableObject {
         guard let rendered = try? renderCurrentImage(includeBackdrop: includeBackdrop) else { return }
         let primaryLang = preferencesStore.preferences.primaryOCRLanguage
         let ocr = tools.ocr
+        let source = session.document
         let token = UUID()
         activeStructuredOCRToken = token
         structuredOCRMode = mode
@@ -1520,6 +1517,7 @@ final class EditorViewModel: ObservableObject {
                     self.showHUD(title: L10n.tr("hud.no_text_or_qr"), subtitle: nil, symbol: "text.viewfinder")
                     return
                 }
+                guard self.canPublish(source) else { return }
                 self.system.exportClipboard.copyTextToClipboard(result.formattedText)
                 self.coordinator?.uiServices.menuBar.flashConfirmationIcon()
                 let titleKey: String
@@ -1539,7 +1537,8 @@ final class EditorViewModel: ObservableObject {
     /// Extracts the foreground subject onto a transparent canvas, copies it, and pins it to screen (M2-6).
     func performSubjectLift() {
         guard !isLiftingSubject else { return }
-        let sourceImage = makeSubjectLiftSourceImage()
+        guard let sourceImage = makeSubjectLiftSourceImage() else { return }
+        let source = session.document
         let scale = session.document.scaleFactor
         let imageProcessing = tools.imageProcessing
         isLiftingSubject = true
@@ -1552,7 +1551,7 @@ final class EditorViewModel: ObservableObject {
             }
             do {
                 let lifted = try await imageProcessing.extractForegroundSubject(from: sourceImage)
-                guard !Task.isCancelled else { return }
+                guard !Task.isCancelled, self.canPublish(source) else { return }
                 try self.system.exportClipboard.copyImageToClipboard(
                     lifted,
                     scaleFactor: scale,
@@ -1592,8 +1591,11 @@ final class EditorViewModel: ObservableObject {
         coordinator?.goToNextPic()
     }
 
-    func makeDragOutPayload() -> (provider: NSFilePromiseProvider, previewImage: NSImage?) {
-        let rendered = (try? renderCurrentImage()) ?? session.document.baseImage
+    func makeDragOutPayload() -> (provider: NSFilePromiseProvider, previewImage: NSImage?)? {
+        guard let rendered = try? renderCurrentImage() else {
+            showHUD(title: L10n.tr("redact.output_failed"), subtitle: nil, symbol: "exclamationmark.triangle")
+            return nil
+        }
         let provider = system.exportClipboard.makeFilePromiseProvider(
             for: rendered,
             metadata: session.document.metadata,
@@ -1636,15 +1638,6 @@ final class EditorViewModel: ObservableObject {
             return false
         }
 
-        let prefs = preferencesStore.preferences
-        if prefs.escHideCopyImage {
-            if copyImage() {
-                didCopyForPendingClose = true
-            }
-        }
-        if prefs.escHideSaveImage {
-            saveImage()
-        }
         return true
     }
 
@@ -1726,6 +1719,8 @@ final class EditorViewModel: ObservableObject {
     }
 
     func cancelSmartToolTasks() {
+        quickOCRTask?.cancel()
+        quickOCRTask = nil
         structuredOCRTask?.cancel()
         structuredOCRTask = nil
         activeStructuredOCRToken = nil
@@ -1803,67 +1798,78 @@ final class EditorViewModel: ObservableObject {
         applyRedaction(for: selectedRedactionRegions)
     }
 
+    func dismissRemainingMatches() {
+        guard !lastDetectedSensitiveRegions.isEmpty, let source = scanSource,
+              session.document.hasSameContent(as: source) else { return }
+        scanSource = nil
+        lastDetectedSensitiveRegions = []
+        selectedRedactionRegionIDs = []
+        session.setOutputBlocked(false)
+    }
+
+    private func invalidateScan() {
+        scanSource = nil
+        lastDetectedSensitiveRegions = []
+        selectedRedactionRegionIDs = []
+        scanFailed = true
+    }
+
     func scanSensitiveRegions() {
         guard !isScanningRedaction else { return }
-        let baseImage = session.document.baseImage
+        onCommitPendingInlineEdits?()
+        quickOCRTask?.cancel()
+        session.setOutputBlocked(true)
+        let source = session.document
+        scanSource = source
+        scanFailed = false
+        lastDetectedSensitiveRegions = []
+        selectedRedactionRegionIDs = []
         let prefs = preferencesStore.preferences
-        let config = prefs.autoRedactionConfig
-        let primaryLang = prefs.primaryOCRLanguage
-        let customPatterns = prefs.customRedactionRules.filter { $0.isEnabled }.map { $0.pattern }
-        let ocr = tools.ocr
         isScanningRedaction = true
         redactionScanTask = Task { @MainActor [weak self] in
             guard let self else { return }
             defer {
-                self.isScanningRedaction = false
-                self.redactionScanTask = nil
+                if !Task.isCancelled {
+                    self.isScanningRedaction = false
+                    self.redactionScanTask = nil
+                }
             }
             do {
-                let regions = try await ocr.detectSensitiveRegions(
-                    in: baseImage,
-                    config: config,
-                    primaryLanguage: primaryLang,
-                    customRegexPatterns: customPatterns,
-                    customKeywords: []
-                )
+                let snapshot = try RedactionSnapshot(document: source, renderer: self.canvas.renderer)
+                let regions = try await snapshot.detect(using: self.tools.ocr, preferences: prefs)
                 guard !Task.isCancelled else { return }
+                guard self.scanSource != nil, self.session.document.hasSameContent(as: source) else {
+                    self.invalidateScan()
+                    return
+                }
                 self.lastDetectedSensitiveRegions = regions
                 self.selectedRedactionRegionIDs = Set(regions.map(\.id))
                 if regions.isEmpty {
+                    self.scanSource = nil
+                    self.session.setOutputBlocked(false)
                     self.showHUD(title: L10n.tr("redact.hud.none_found"), subtitle: nil, symbol: "checkmark.shield")
                 }
             } catch {
                 guard !Task.isCancelled else { return }
-                self.showHUD(
-                    title: L10n.tr("redact.hud.failed"),
-                    subtitle: error.localizedDescription,
-                    symbol: "exclamationmark.triangle"
-                )
+                self.invalidateScan()
+                self.showHUD(title: L10n.tr("redact.hud.failed"), subtitle: error.localizedDescription,
+                             symbol: "exclamationmark.triangle")
             }
         }
     }
 
     func applyRedaction(for regions: [SensitiveRegion]) {
         guard !regions.isEmpty else { return }
-        let config = preferencesStore.preferences.autoRedactionConfig
-        var concealStyle = session.currentStyle
-        concealStyle.concealMode = config.concealMode
-        concealStyle.concealIntensity = config.concealIntensity
-        if config.concealMode == .mosaic {
-            concealStyle.mosaicGranularity = min(max(config.concealIntensity * 5, 4), 48)
+        guard let scanSource, session.document.hasSameContent(as: scanSource) else {
+            invalidateScan()
+            return
         }
+        let config = preferencesStore.preferences.autoRedactionConfig
         let preBatchIDs = session.document.annotations.map(\.id)
-        for region in regions {
-            let annotation = Annotation(
-                kind: .conceal(
-                    rect: region.imageBoundingBox,
-                    mode: config.concealMode,
-                    shape: .rectangle,
-                    textBoxes: nil
-                ),
-                style: concealStyle
-            )
-            session.addAnnotation(annotation)
+        let firstZ = (session.document.annotations.map(\.zIndex).max() ?? -1) + 1
+        for (index, region) in regions.enumerated() {
+            session.addAnnotation(region.concealAnnotation(config: config, style: session.currentStyle,
+                                                           zIndex: firstZ + index))
         }
         let postBatchIDs = session.document.annotations.map(\.id)
         if regions.count > 1 && postBatchIDs.count > preBatchIDs.count {
@@ -1879,12 +1885,9 @@ final class EditorViewModel: ObservableObject {
         let redactedIDs = Set(regions.map(\.id))
         lastDetectedSensitiveRegions.removeAll { redactedIDs.contains($0.id) }
         selectedRedactionRegionIDs.subtract(redactedIDs)
+        self.scanSource = lastDetectedSensitiveRegions.isEmpty ? nil : session.document
+        session.setOutputBlocked(!lastDetectedSensitiveRegions.isEmpty)
         syncFromSession()
-        showHUD(
-            title: L10n.tr("redact.hud.applied_count", regions.count),
-            subtitle: nil,
-            symbol: "eye.slash.fill"
-        )
     }
 
     func runStructuredOCRPreview(mode: StructuredOCRMode) {
@@ -1897,6 +1900,7 @@ final class EditorViewModel: ObservableObject {
         guard let rendered = try? renderCurrentImage(includeBackdrop: includeBackdrop) else { return }
         let primaryLang = preferencesStore.preferences.primaryOCRLanguage
         let ocr = tools.ocr
+        let source = session.document
         let token = UUID()
         activeStructuredOCRToken = token
         structuredOCRMode = mode
@@ -1917,6 +1921,8 @@ final class EditorViewModel: ObservableObject {
                     primaryLanguage: primaryLang
                 )
                 guard !Task.isCancelled, self.activeStructuredOCRToken == token else { return }
+                guard self.canPublish(source) else { return }
+                self.ocrSource = source
                 self.lastStructuredOCRResult = result
             } catch {
                 guard !Task.isCancelled, self.activeStructuredOCRToken == token else { return }
@@ -1926,7 +1932,7 @@ final class EditorViewModel: ObservableObject {
     }
 
     func copyLastStructuredOCR() {
-        guard let text = lastStructuredOCRResult?.formattedText,
+        guard let ocrSource, canPublish(ocrSource), let text = lastStructuredOCRResult?.formattedText,
               !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             return
         }
@@ -1937,7 +1943,8 @@ final class EditorViewModel: ObservableObject {
 
     func liftSubjectForPreview() {
         guard !isLiftingSubject else { return }
-        let sourceImage = makeSubjectLiftSourceImage()
+        guard let sourceImage = makeSubjectLiftSourceImage() else { return }
+        let source = session.document
         let imageProcessing = tools.imageProcessing
         isLiftingSubject = true
         subjectLiftTask = Task { @MainActor [weak self] in
@@ -1948,7 +1955,8 @@ final class EditorViewModel: ObservableObject {
             }
             do {
                 let lifted = try await imageProcessing.extractForegroundSubject(from: sourceImage)
-                guard !Task.isCancelled else { return }
+                guard !Task.isCancelled, self.canPublish(source) else { return }
+                self.liftSource = source
                 self.liftedSubjectImage = lifted
             } catch {
                 guard !Task.isCancelled else { return }
@@ -1961,8 +1969,8 @@ final class EditorViewModel: ObservableObject {
         }
     }
 
-    private func makeSubjectLiftSourceImage() -> CGImage {
-        let rendered = (try? renderCurrentImage(includeBackdrop: false)) ?? session.document.baseImage
+    private func makeSubjectLiftSourceImage() -> CGImage? {
+        guard let rendered = try? renderCurrentImage(includeBackdrop: false) else { return nil }
         if let selection = session.activeSelectionRect {
             let bounds = CGRect(x: 0, y: 0, width: rendered.width, height: rendered.height)
             let clipped = selection.standardized.integral.intersection(bounds)
@@ -1982,7 +1990,7 @@ final class EditorViewModel: ObservableObject {
     }
 
     func copyLiftedSubject() {
-        guard let lifted = liftedSubjectImage else { return }
+        guard let liftSource, canPublish(liftSource), let lifted = liftedSubjectImage else { return }
         do {
             try system.exportClipboard.copyImageToClipboard(
                 lifted,
@@ -1997,7 +2005,7 @@ final class EditorViewModel: ObservableObject {
     }
 
     func pinLiftedSubject() {
-        guard let lifted = liftedSubjectImage else { return }
+        guard let liftSource, canPublish(liftSource), let lifted = liftedSubjectImage else { return }
         coordinator?.pinImage(
             lifted,
             scaleFactor: session.document.scaleFactor,
@@ -2007,7 +2015,7 @@ final class EditorViewModel: ObservableObject {
     }
 
     func applyLiftedSubjectToCanvas() {
-        guard let lifted = liftedSubjectImage else { return }
+        guard let liftSource, canPublish(liftSource), let lifted = liftedSubjectImage else { return }
         guard let encoded = try? tools.imageEncoding.encode(
             lifted,
             format: .png,

@@ -37,7 +37,10 @@ public protocol AppCoordinating: AnyObject {
         formatOverride: ImageExportFormat?,
         destinationFolderURL: URL?
     ) throws -> URL
-    func saveRenderedImageAs(_ image: CGImage, metadata: CaptureMetadata)
+    func saveRenderedImageAs(
+        _ image: CGImage, document: ScreenshotDocument, formatOverride: ImageExportFormat?,
+        completion: @escaping @MainActor (Result<URL, Error>) -> Void
+    )
     func copyRenderedImage(_ image: CGImage, scaleFactor: CGFloat) throws
     func copyRenderedImageAsBase64(_ image: CGImage, scaleFactor: CGFloat) throws
     func uploadRenderedImage(_ image: CGImage, metadata: CaptureMetadata)
@@ -424,6 +427,8 @@ public protocol CaptureLibraryServicing: Sendable {
     func record(capture: CaptureResult, savedURL: URL?) async throws -> CaptureHistoryEntry
     func loadCapture(for entry: CaptureHistoryEntry) async throws -> CaptureResult
     func deleteEntry(_ entry: CaptureHistoryEntry, deleteFileFromDisk: Bool) async throws
+    func removeEntry(_ entry: CaptureHistoryEntry, action: LibraryRemovalAction) async throws -> LibraryRemovalReceipt
+    func undoRemoval(_ receipt: LibraryRemovalReceipt) async throws
     func indexOCR(for fileURL: URL, text: String, sourceApp: String?, bundleID: String?) async
     func toggleFavorite(for id: UUID) async -> Bool
     func saveEditableSidecar(for document: ScreenshotDocument, imageURL: URL) async throws
@@ -448,6 +453,12 @@ public protocol CaptureLibraryServicing: Sendable {
 }
 
 public extension CaptureLibraryServicing {
+    func removeEntry(_ entry: CaptureHistoryEntry, action: LibraryRemovalAction) async throws -> LibraryRemovalReceipt {
+        throw LibraryRemovalError.unavailable
+    }
+    func undoRemoval(_ receipt: LibraryRemovalReceipt) async throws {
+        throw LibraryRemovalError.unavailable
+    }
     func searchEntries(in folderURL: URL, query: LibrarySearchQuery) async -> [CaptureHistoryEntry] {
         await listEntries(in: folderURL, searchQuery: query.rawText, limit: query.limit)
     }

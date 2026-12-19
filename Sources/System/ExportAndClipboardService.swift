@@ -217,13 +217,13 @@ public final class ExportAndClipboardService: ExportAndClipboardServicing {
     public init(
         imageEncoding: any ImageEncodingServicing,
         imageProcessing: any ImageProcessingServicing,
-        pasteboard: NSPasteboard = .general,
+        pasteboard: NSPasteboard? = nil,
         fileManager: FileManager = .default,
         filenameEngine: FilenameTemplateEngine = FilenameTemplateEngine()
     ) {
         self.imageEncoding = imageEncoding
         self.imageProcessing = imageProcessing
-        self.pasteboard = pasteboard
+        self.pasteboard = pasteboard ?? UIRuntimeEnvironment.pasteboard
         self.fileManager = fileManager
         self.filenameEngine = filenameEngine
     }

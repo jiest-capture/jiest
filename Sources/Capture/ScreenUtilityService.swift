@@ -59,7 +59,7 @@ internal final class ScreenUtilityService: ScreenUtilityServicing {
         }
 
         if copyPickedColorToClipboard {
-            let pb = NSPasteboard.general
+            let pb = UIRuntimeEnvironment.pasteboard
             pb.clearContents()
             pb.setString(sample.formattedValue, forType: .string)
         }

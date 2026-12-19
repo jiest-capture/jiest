@@ -258,9 +258,9 @@ final class SessionHistoryAndLibraryTests: XCTestCase {
         XCTAssertEqual(reloaded.image.height, 100)
         XCTAssertEqual(reloaded.scaleFactor, 2.0, accuracy: 0.01)
 
-        // Delete entry from disk removes file and refreshes listing
-        try await library.deleteEntry(pngEntry, deleteFileFromDisk: true)
-        XCTAssertFalse(FileManager.default.fileExists(atPath: pngURL.path))
+        // Scanned files from other apps can be hidden without touching the originals.
+        try await library.deleteEntry(pngEntry, deleteFileFromDisk: false)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: pngURL.path))
         let afterDelete = await library.listEntries(in: tempDir, searchQuery: nil, limit: nil)
         XCTAssertEqual(afterDelete.count, 4)
     }

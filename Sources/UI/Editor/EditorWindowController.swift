@@ -10,6 +10,15 @@ final class EditorNSWindow: NSWindow {
     var onKeyDownHandler: (@MainActor (NSEvent) -> Bool)?
     var onCancelOperationHandler: (@MainActor () -> Void)?
 
+    // NSWindow.performClose otherwise clicks the red button, including for a tab close.
+    override func performClose(_ sender: Any?) {
+        guard let controller = windowController as? EditorWindowController else {
+            super.performClose(sender)
+            return
+        }
+        controller.closeEditorWindow()
+    }
+
     override func keyDown(with event: NSEvent) {
         if let handler = onKeyDownHandler, handler(event) {
             return
@@ -38,7 +47,10 @@ final class EditorWindowController: NSWindowController, NSWindowDelegate, NSMenu
     var onWindowClosed: (@MainActor () -> Void)?
     var onWindowDidBecomeKey: (@MainActor () -> Void)?
     private(set) var isWindowClosed: Bool = false
-    private var hasCopiedOnClose: Bool = false
+    private var isClosing = false
+    private(set) var isSavingToClose = false
+    private var hasOfferedInitialReview = false
+    var presentTabClosePrompt: EditorTabClosePrompt.Presenter = EditorTabClosePrompt.present
     private var widthExpandedForBackdrop: CGFloat = 0
 
     var session: any CanvasSessionControlling { viewModel.session }
@@ -82,6 +94,7 @@ final class EditorWindowController: NSWindowController, NSWindowDelegate, NSMenu
             backing: .buffered,
             defer: false
         )
+        UIRuntimeEnvironment.isolateTestWindow(window)
         window.title = Self.windowTitle(for: session.document)
         window.titleVisibility = .hidden
         window.titlebarAppearsTransparent = true
@@ -94,6 +107,7 @@ final class EditorWindowController: NSWindowController, NSWindowDelegate, NSMenu
 
         super.init(window: window)
         window.delegate = self
+        installCloseButtonAction()
 
         let rootView = EditorRootView(viewModel: vm, canvasView: canvasView)
         let hosting = NSHostingController(rootView: rootView)
@@ -123,7 +137,7 @@ final class EditorWindowController: NSWindowController, NSWindowDelegate, NSMenu
             (self?.canvasView as? CanvasContainerScrollView)?.canvasView.commitInlineTextEditing()
         }
         vm.onRequestCloseWindow = { [weak self] in
-            self?.closeEditorWindow()
+            self?.closeEditorWindow() ?? false
         }
         vm.onBackdropInspectorVisibilityChanged = { [weak self] isVisible in
             self?.adjustWindowForBackdropInspector(isVisible: isVisible)
@@ -168,7 +182,8 @@ final class EditorWindowController: NSWindowController, NSWindowDelegate, NSMenu
     func presentWindow() {
         guard let window else { return }
         isWindowClosed = false
-        hasCopiedOnClose = false
+        isClosing = false
+        installCloseButtonAction()
         window.title = Self.windowTitle(for: session.document)
         if let scrollView = canvasView as? CanvasContainerScrollView {
             scrollView.scheduleInitialFitIfOversized()
@@ -179,6 +194,14 @@ final class EditorWindowController: NSWindowController, NSWindowDelegate, NSMenu
             NSApp.activate(ignoringOtherApps: true)
             window.makeKeyAndOrderFront(nil)
             window.makeFirstResponder(canvasView)
+            if session.document.outputBlocked && !hasOfferedInitialReview {
+                hasOfferedInitialReview = true
+                DispatchQueue.main.async { [weak self] in
+                    guard let self, !self.isWindowClosed, self.session.document.outputBlocked,
+                          !self.viewModel.isAutoRedactPopoverPresented else { return }
+                    self.viewModel.presentAutoRedactPopover()
+                }
+            }
 
             // Re-run initial fit after makeKeyAndOrderFront and on the next RunLoop tick so
             // SwiftUI's NSHostingController toolbar/inspector layout and NSWindow screen clamping
@@ -198,39 +221,77 @@ final class EditorWindowController: NSWindowController, NSWindowDelegate, NSMenu
         }
     }
 
-    private func copyFlattenedImageOnCloseIfNeeded() {
-        guard !hasCopiedOnClose else { return }
-        hasCopiedOnClose = true
-        (canvasView as? CanvasContainerScrollView)?.canvasView.commitInlineTextEditing()
-        if !viewModel.consumeDidCopyForPendingClose() {
-            _ = viewModel.copyImage()
-        }
-        let latestDoc = session.document
-        viewModel.system.sessionHistory.updateCurrent(latestDoc)
-        viewModel.coordinator?.uiServices.captureStack.updateDocument(latestDoc)
+    private func installCloseButtonAction() {
+        let button = window?.standardWindowButton(.closeButton)
+        button?.target = self
+        button?.action = #selector(closeFromTitlebar(_:))
     }
 
-    func closeEditorWindow() {
-        copyFlattenedImageOnCloseIfNeeded()
-        viewModel.cancelSmartToolTasks()
-        if !isWindowClosed {
-            isWindowClosed = true
-            onWindowClosed?()
+    @objc func closeFromTitlebar(_ sender: NSButton) {
+        let host = sender.window ?? window
+        let selected = host?.tabGroup?.selectedWindow?.windowController as? EditorWindowController
+        (selected ?? self).requestTitlebarClose()
+    }
+
+    // AppKit invokes this for the tab's own close control.
+    func windowShouldClose(_ sender: NSWindow) -> Bool {
+        prepareToClose()
+    }
+
+    private func prepareToClose(alsoClosing others: [EditorWindowController] = []) -> Bool {
+        guard !isWindowClosed, !isClosing, !isSavingToClose, window?.attachedSheet == nil else { return false }
+        isClosing = true
+        viewModel.onCommitPendingInlineEdits?()
+        if session.document.outputBlocked {
+            isClosing = false
+            showPendingReview()
+            return false
         }
-        window?.orderOut(nil)
+        guard viewModel.copyImage() else {
+            isClosing = false
+            if session.document.outputBlocked {
+                showPendingReview()
+            } else {
+                let expected = Set(others.map(ObjectIdentifier.init))
+                showCloseRetry { [weak self] in
+                    guard let self else { return }
+                    let peers = self.tabControllers.filter { $0 !== self }
+                    guard expected.isEmpty || Set(peers.map(ObjectIdentifier.init)) == expected else { return }
+                    self.closeEditorWindow(alsoClosing: expected.isEmpty ? [] : peers)
+                }
+            }
+            return false
+        }
+        return true
+    }
+
+    @discardableResult
+    func closeEditorWindow(alsoClosing others: [EditorWindowController] = []) -> Bool {
+        for other in others {
+            guard !other.isSavingToClose else { return false }
+            other.viewModel.onCommitPendingInlineEdits?()
+            if other.session.document.outputBlocked {
+                other.showPendingReview()
+                return false
+            }
+        }
+        guard prepareToClose(alsoClosing: others) else { return false }
+        for other in others {
+            other.close()
+        }
         close()
+        return true
     }
 
     func windowWillClose(_ notification: Notification) {
-        copyFlattenedImageOnCloseIfNeeded()
+        guard !isWindowClosed else { return }
+        isWindowClosed = true
         viewModel.cancelSmartToolTasks()
-        if !isWindowClosed {
-            isWindowClosed = true
-            onWindowClosed?()
-        }
+        onWindowClosed?()
     }
 
     func windowDidBecomeKey(_ notification: Notification) {
+        installCloseButtonAction()
         onWindowDidBecomeKey?()
         if !UIRuntimeEnvironment.isUnitTestHost {
             EditorMainMenuBuilder.installMainMenu(target: self)
@@ -511,8 +572,24 @@ final class EditorWindowController: NSWindowController, NSWindowDelegate, NSMenu
             window?.makeFirstResponder(canvasView)
             return
         }
-        if viewModel.handleEscapeKey() {
+        guard viewModel.handleEscapeKey() else { return }
+        guard viewModel.preferencesStore.preferences.escHideSaveImage else {
             closeEditorWindow()
+            return
+        }
+        guard !isWindowClosed, !isClosing, !isSavingToClose, window?.attachedSheet == nil else { return }
+        viewModel.onCommitPendingInlineEdits?()
+        let snapshot = session.document
+        guard !snapshot.outputBlocked else {
+            showPendingReview()
+            return
+        }
+        isSavingToClose = true
+        viewModel.saveImage { [weak self] result in
+            guard let self else { return }
+            self.isSavingToClose = false
+            guard case .success = result, self.session.document.hasSameContent(as: snapshot) else { return }
+            self.closeEditorWindow()
         }
     }
 
@@ -532,7 +609,7 @@ final class EditorWindowController: NSWindowController, NSWindowDelegate, NSMenu
     @objc func menuOpenInNewWindow(_ sender: Any?) { viewModel.openCurrentDocumentInNewWindow() }
     @objc func menuRestorePrevious(_ sender: Any?) { viewModel.restorePreviousPic() }
     @objc func menuGoToNext(_ sender: Any?) { viewModel.goToNextPic() }
-    @objc func menuCloseWindow(_ sender: Any?) { window?.performClose(sender) }
+    @objc func menuCloseWindow(_ sender: Any?) { closeEditorWindow() }
 
     @objc func menuUndo(_ sender: Any?) { viewModel.undo() }
     @objc func menuRedo(_ sender: Any?) { viewModel.redo() }

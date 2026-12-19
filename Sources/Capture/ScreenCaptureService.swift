@@ -12,16 +12,12 @@ internal final class ScreenCaptureService: ScreenCaptureServicing {
     private let userDefaults: UserDefaults
     private let presentInteractiveUI: Bool
     private let delayedTickDuration: Duration
+    private let now: @MainActor () -> Date
 
     private var activeAreaOverlay: AreaCaptureOverlayCoordinator?
     private var activeWindowPickerOverlay: WindowPickerOverlayCoordinator?
     private var activeCountdownOverlay: DelayedCaptureCountdownOverlay?
     private var cancelDelayedFlag: Bool = false
-
-    /// Quick action chosen in the most recent area-capture confirmation toolbar, if any.
-    private(set) var lastAreaQuickAction: AreaQuickAction?
-    /// Optional callback invoked when the user clicks a quick action in the area-capture confirmation toolbar.
-    var onAreaQuickAction: (@MainActor (AreaQuickAction) -> Void)?
 
     private(set) var lastCapturedRect: CGRect? {
         didSet {
@@ -34,13 +30,15 @@ internal final class ScreenCaptureService: ScreenCaptureServicing {
         backend: any ScreenCaptureBackend = LiveScreenCaptureBackend(),
         userDefaults: UserDefaults = .standard,
         presentInteractiveUI: Bool = true,
-        delayedTickDuration: Duration = .seconds(1)
+        delayedTickDuration: Duration = .seconds(1),
+        now: @escaping @MainActor () -> Date = { Date() }
     ) {
         self.preferencesStore = preferencesStore
         self.backend = backend
         self.userDefaults = userDefaults
         self.presentInteractiveUI = presentInteractiveUI
         self.delayedTickDuration = delayedTickDuration
+        self.now = now
         self.lastCapturedRect = Self.loadLastCapturedRect(from: userDefaults)
     }
 
@@ -108,7 +106,7 @@ internal final class ScreenCaptureService: ScreenCaptureServicing {
         )
 
         let metadata = CaptureMetadata(
-            capturedAt: Date(),
+            capturedAt: now(),
             mode: .fullscreen,
             displayID: capturedDisplay.displayID,
             captureRect: capturedDisplay.frame,
@@ -143,7 +141,7 @@ internal final class ScreenCaptureService: ScreenCaptureServicing {
                 ? max(1.0, CGFloat(only.image.width) / only.display.frame.width)
                 : max(1.0, only.display.backingScaleFactor)
             let metadata = CaptureMetadata(
-                capturedAt: Date(),
+                capturedAt: now(),
                 mode: .fullscreen,
                 displayID: only.display.displayID,
                 captureRect: only.display.frame,
@@ -166,7 +164,7 @@ internal final class ScreenCaptureService: ScreenCaptureServicing {
         }
 
         let metadata = CaptureMetadata(
-            capturedAt: Date(),
+            capturedAt: now(),
             mode: .fullscreen,
             displayID: composited.primaryDisplay.displayID,
             captureRect: unionRect,
@@ -201,10 +199,10 @@ internal final class ScreenCaptureService: ScreenCaptureServicing {
                 excludeSelfWindows: options.excludeSelfWindows,
                 additionalExcludedWindowIDs: []
             )
-            lastCapturedRect = standardized
+            if options.inlineWindowCapturePolicy == .standard { lastCapturedRect = standardized }
 
             let metadata = CaptureMetadata(
-                capturedAt: Date(),
+                capturedAt: now(),
                 mode: .area,
                 displayID: captured.displayID,
                 captureRect: standardized,
@@ -267,11 +265,11 @@ internal final class ScreenCaptureService: ScreenCaptureServicing {
             unit: prefs.measurementUnit,
             colorFormat: prefs.defaultColorFormat,
             allowWindowSwitch: allowWindowPick,
-            confirmBeforeFinish: prefs.areaCaptureConfirmBeforeFinish,
+            confirmBeforeFinish: options.inlineWindowCapturePolicy == .standard && prefs.areaCaptureConfirmBeforeFinish,
             enableSmartElementDetection: prefs.enableSmartElementDetection
         )
         activeAreaOverlay = overlay
-        lastAreaQuickAction = nil
+        var quickAction: AreaQuickAction?
         let outcome = await overlay.run()
         let bakedStrokes = overlay.overlayStrokes
         let bakedShape = overlay.selectionShape
@@ -302,7 +300,7 @@ internal final class ScreenCaptureService: ScreenCaptureServicing {
                     from: frozenSnapshots
                    ) {
                     let metadata = CaptureMetadata(
-                        capturedAt: Date(),
+                        capturedAt: now(),
                         mode: .anyWindow,
                         sourceAppName: pickedWindow.ownerName.isEmpty ? nil : pickedWindow.ownerName,
                         sourceBundleID: pickedWindow.bundleIdentifier,
@@ -359,7 +357,7 @@ internal final class ScreenCaptureService: ScreenCaptureServicing {
                         : String(format: L10n.tr("capture_hud.window_picker.multi_title"), pickedWindows.count)
                     let bundleIDs = Set(pickedWindows.compactMap(\.bundleIdentifier))
                     let metadata = CaptureMetadata(
-                        capturedAt: Date(),
+                        capturedAt: now(),
                         mode: .anyWindow,
                         sourceAppName: uniqueApps.isEmpty ? nil : uniqueApps.joined(separator: " + "),
                         sourceBundleID: bundleIDs.count == 1 ? bundleIDs.first : nil,
@@ -382,8 +380,7 @@ internal final class ScreenCaptureService: ScreenCaptureServicing {
             if action == .cancel {
                 throw JiestError.captureCancelled
             }
-            lastAreaQuickAction = action
-            onAreaQuickAction?(action)
+            quickAction = action
             selectedRect = rect
 
         case .rect(let rect):
@@ -401,27 +398,17 @@ internal final class ScreenCaptureService: ScreenCaptureServicing {
                 quartzRect: standardized,
                 from: frozenSnapshots
                ) {
-                lastCapturedRect = standardized
+                if options.inlineWindowCapturePolicy == .standard { lastCapturedRect = standardized }
                 let metadata = CaptureMetadata(
-                    capturedAt: Date(),
+                    capturedAt: now(),
                     mode: .area,
                     displayID: cropped.primaryDisplay.displayID,
                     captureRect: standardized,
                     backingScaleFactor: cropped.scaleFactor,
                     isScrollingCapture: false
                 )
-                let baked = Self.bakeAreaMarkup(
-                    image: cropped.image,
-                    selection: standardized,
-                    shape: bakedShape,
-                    lassoQuartz: bakedLasso,
-                    strokes: bakedStrokes
-                )
-                return CaptureResult(
-                    image: baked,
-                    scaleFactor: cropped.scaleFactor,
-                    metadata: metadata
-                )
+                return try Self.areaResult(image: cropped.image, selection: standardized, metadata: metadata,
+                                       shape: bakedShape, lasso: bakedLasso, strokes: bakedStrokes, action: quickAction)
             }
 
             // Legacy live capture (or fallback if frozen snapshot didn't cover rect):
@@ -433,52 +420,36 @@ internal final class ScreenCaptureService: ScreenCaptureServicing {
                 excludeSelfWindows: options.excludeSelfWindows,
                 additionalExcludedWindowIDs: []
             )
-            lastCapturedRect = standardized
+            if options.inlineWindowCapturePolicy == .standard { lastCapturedRect = standardized }
             let metadata = CaptureMetadata(
-                capturedAt: Date(),
+                capturedAt: now(),
                 mode: .area,
                 displayID: captured.displayID,
                 captureRect: standardized,
                 backingScaleFactor: captured.scaleFactor,
                 isScrollingCapture: false
             )
-            let maskedImage = Self.bakeAreaMarkup(
-                image: captured.image,
-                selection: standardized,
-                shape: bakedShape,
-                lassoQuartz: bakedLasso,
-                strokes: []
-            )
-            let overlayAnnotations = AreaMarkupCompositor.makeAnnotations(
-                from: bakedStrokes,
-                imagePixelSize: CGSize(width: maskedImage.width, height: maskedImage.height),
-                selectionPointSize: standardized.size
-            )
-            return CaptureResult(
-                image: maskedImage,
-                scaleFactor: captured.scaleFactor,
-                metadata: metadata,
-                initialAnnotations: overlayAnnotations
-            )
+            return try Self.areaResult(image: captured.image, selection: standardized, metadata: metadata,
+                                   shape: bakedShape, lasso: bakedLasso, strokes: bakedStrokes, action: quickAction)
         }
     }
 
-    private static func bakeAreaMarkup(
-        image: CGImage,
-        selection: CGRect,
-        shape: AreaSelectionShape,
-        lassoQuartz: [CGPoint],
-        strokes: [AreaOverlayAnnotationStroke]
-    ) -> CGImage {
-        guard shape != .rectangle || !strokes.isEmpty else { return image }
-        let local = lassoQuartz.map { CGPoint(x: $0.x - selection.minX, y: $0.y - selection.minY) }
-        return AreaMarkupCompositor.apply(
-            to: image,
-            selectionPointSize: selection.size,
-            shape: shape,
-            lassoLocalPoints: local,
-            strokes: strokes
+    static func areaResult(
+        image: CGImage, selection: CGRect, metadata: CaptureMetadata,
+        shape: AreaSelectionShape, lasso: [CGPoint], strokes: [AreaOverlayAnnotationStroke],
+        action: AreaQuickAction?
+    ) throws -> CaptureResult {
+        // Only the selection mask belongs in the base image. Quick markup stays editable.
+        let local = lasso.map { CGPoint(x: $0.x - selection.minX, y: $0.y - selection.minY) }
+        let masked = try AreaMarkupCompositor.apply(
+            to: image, selectionPointSize: selection.size, shape: shape, lassoLocalPoints: local, strokes: []
         )
+        let annotations = AreaMarkupCompositor.makeAnnotations(
+            from: strokes, imagePixelSize: CGSize(width: masked.width, height: masked.height),
+            selectionPointSize: selection.size
+        )
+        return CaptureResult(image: masked, scaleFactor: metadata.backingScaleFactor,
+                             metadata: metadata, initialAnnotations: annotations, quickAction: action)
     }
 
     // MARK: - Repeat Last Area
@@ -494,7 +465,9 @@ internal final class ScreenCaptureService: ScreenCaptureServicing {
                 id: result.id,
                 image: result.image,
                 scaleFactor: result.scaleFactor,
-                metadata: updatedMeta
+                metadata: updatedMeta,
+                initialAnnotations: result.initialAnnotations,
+                quickAction: result.quickAction
             )
         }
 
@@ -952,7 +925,7 @@ internal final class ScreenCaptureService: ScreenCaptureServicing {
         let multiTitle = String(format: L10n.tr("capture_hud.window_picker.multi_title"), slices.count)
 
         let metadata = CaptureMetadata(
-            capturedAt: Date(),
+            capturedAt: now(),
             mode: mode,
             sourceAppName: combinedAppName,
             sourceBundleID: sharedBundleID,
@@ -982,7 +955,7 @@ internal final class ScreenCaptureService: ScreenCaptureServicing {
         )
 
         let metadata = CaptureMetadata(
-            capturedAt: Date(),
+            capturedAt: now(),
             mode: mode,
             sourceAppName: captured.windowInfo.ownerName.isEmpty ? nil : captured.windowInfo.ownerName,
             sourceBundleID: captured.windowInfo.bundleIdentifier,
@@ -1082,7 +1055,9 @@ internal final class ScreenCaptureService: ScreenCaptureServicing {
             id: baseResult.id,
             image: baseResult.image,
             scaleFactor: baseResult.scaleFactor,
-            metadata: metadata
+            metadata: metadata,
+            initialAnnotations: baseResult.initialAnnotations,
+            quickAction: baseResult.quickAction
         )
     }
 

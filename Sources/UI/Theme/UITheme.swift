@@ -4,15 +4,6 @@ import CoreGraphics
 import Foundation
 import SwiftUI
 
-// MARK: - Test Environment Detection
-
-/// Guard preventing blocking modal panels or disruptive window activation during headless XCTest runs.
-enum UIRuntimeEnvironment {
-    static var isUnitTestHost: Bool {
-        ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil
-    }
-}
-
 // MARK: - Design Tokens
 
 enum BSTheme {

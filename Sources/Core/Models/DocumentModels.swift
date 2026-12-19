@@ -295,6 +295,50 @@ public struct ScreenshotDocument: Sendable, Identifiable {
     public var backdrop: BackdropConfig
     public var metadata: CaptureMetadata
     public var isDirty: Bool
+    private var reviewPending = false
+    var reviewedMasks: ReviewedMasks?
+
+    public internal(set) var outputBlocked: Bool {
+        get {
+            if reviewPending { return true }
+            guard let reviewedMasks else { return false }
+            guard let expected = reviewedMasks.expected else { return true }
+            return !expected.isSubset(of: annotations)
+        }
+        set {
+            reviewPending = newValue
+            if !newValue {
+                reviewedMasks = ReviewedMasks(annotations: annotations)
+            }
+        }
+    }
+
+    struct ReviewedMasks: Sendable {
+        let revision = UUID()
+        var expected: Set<Annotation>?
+        var automaticIDs: Set<UUID> = []
+
+        init?(annotations: [Annotation]) {
+            let masks = annotations.filter {
+                if case .conceal = $0.kind { return !$0.isHidden }
+                return false
+            }
+            guard !masks.isEmpty else { return nil }
+            expected = Set(masks)
+        }
+    }
+
+    mutating func finishAutomaticRedaction(from firstMaskIndex: Int) {
+        outputBlocked = false
+        reviewedMasks?.automaticIDs = Set(annotations.dropFirst(firstMaskIndex).map(\.id))
+    }
+
+    mutating func transformLayers(_ transform: (Annotation) -> Annotation) {
+        annotations = annotations.map(transform)
+        if let masks = reviewedMasks?.expected {
+            reviewedMasks?.expected = Set(masks.map(transform))
+        }
+    }
     public var lastSavedURL: URL?
     public var nextCounterValue: Int
 
@@ -343,6 +387,18 @@ public struct ScreenshotDocument: Sendable, Identifiable {
         )
     }
 
+    func requireOutputReady() throws {
+        if outputBlocked {
+            throw JiestError.imageProcessingFailed(L10n.tr("redact.output_blocked"))
+        }
+    }
+
+    func hasSameContent(as other: ScreenshotDocument) -> Bool {
+        id == other.id && baseImage === other.baseImage && scaleFactor == other.scaleFactor &&
+        cropRect == other.cropRect && rotation == other.rotation && extendedCanvas == other.extendedCanvas &&
+        annotations == other.annotations && backdrop == other.backdrop
+    }
+
     /// Active visible image rect before backdrop (respecting non-destructive `cropRect`).
     public var effectivePixelRect: CGRect {
         let full = CGRect(x: 0, y: 0, width: baseImage.width, height: baseImage.height)
@@ -374,8 +430,10 @@ public struct DocumentSnapshot: Sendable {
     public let annotations: [Annotation]
     public let backdrop: BackdropConfig
     public let nextCounterValue: Int
+    let reviewedMasks: ScreenshotDocument.ReviewedMasks?
 
     public init(from document: ScreenshotDocument) {
+        self.reviewedMasks = document.reviewedMasks
         self.baseImage = document.baseImage
         self.scaleFactor = document.scaleFactor
         self.cropRect = document.cropRect
@@ -483,6 +541,9 @@ public struct CaptureHistoryEntry: Sendable, Codable, Identifiable, Equatable {
     public var hasEditableSidecar: Bool
     public var ocrPreviewText: String?
     public var highlightedSnippet: String?
+    // Transient identity of the file the user actually saw. Never trust a decoded history item.
+    var libraryFile: LibraryFileState?
+    var canMoveToTrash: Bool { libraryFile?.managed == true && libraryFile?.hidden == false }
 
     private enum CodingKeys: String, CodingKey {
         case id, fileURL, thumbnailURL, capturedAt, pixelWidth, pixelHeight, scaleFactor, mode
@@ -753,7 +814,7 @@ public struct PinnedWindowSnapshot: Sendable, Codable, Identifiable, Equatable {
 
 /// Non-destructive vector annotation & backdrop sidecar persisted alongside saved screenshots.
 public struct EditableDocumentSidecar: Sendable, Codable, Equatable {
-    public static let currentSchemaVersion = 1
+    public static let currentSchemaVersion = 2
 
     public let schemaVersion: Int
     public let documentID: UUID
@@ -767,6 +828,7 @@ public struct EditableDocumentSidecar: Sendable, Codable, Equatable {
     public let metadata: CaptureMetadata
     public let nextCounterValue: Int
     public let savedAt: Date
+    var savedFileIdentity: String?
 
     public init(
         schemaVersion: Int = Self.currentSchemaVersion,

@@ -840,23 +840,30 @@ final class PinnedFloatingWindowController: NSWindowController, NSWindowDelegate
     // MARK: - Actions & Context Menu
 
     func runOCR() {
-        coordinator?.performOCR(on: image, region: nil)
+        guard let rendered = compositedImage() else { return }
+        coordinator?.performOCR(on: rendered, region: nil)
     }
 
-    func compositedImage() -> CGImage {
+    private func compositedImage() -> CGImage? {
         guard !viewModel.doodleStrokes.isEmpty else { return image }
-        return AreaMarkupCompositor.apply(
-            to: image,
-            selectionPointSize: CGSize(width: image.width, height: image.height),
-            shape: .rectangle,
-            lassoLocalPoints: [],
-            strokes: viewModel.doodleStrokes
-        )
+        do {
+            return try AreaMarkupCompositor.apply(
+                to: image, selectionPointSize: CGSize(width: image.width, height: image.height),
+                shape: .rectangle, lassoLocalPoints: [], strokes: viewModel.doodleStrokes
+            )
+        } catch {
+            coordinator?.uiServices.editorWindows.showHUDNotification(
+                title: L10n.tr("redact.output_failed"), subtitle: error.localizedDescription,
+                systemImage: "exclamationmark.triangle", actionTitle: nil, onAction: nil
+            )
+            return nil
+        }
     }
 
     func copyImage() {
+        guard let rendered = compositedImage() else { return }
         do {
-            try coordinator?.copyRenderedImage(compositedImage(), scaleFactor: scaleFactor)
+            try coordinator?.copyRenderedImage(rendered, scaleFactor: scaleFactor)
             coordinator?.uiServices.menuBar.flashConfirmationIcon()
             coordinator?.uiServices.editorWindows.showHUDNotification(
                 title: L10n.tr("hud.copied_pinned_image"),
@@ -877,6 +884,7 @@ final class PinnedFloatingWindowController: NSWindowController, NSWindowDelegate
     }
 
     func saveImage() {
+        guard let rendered = compositedImage() else { return }
         let meta = CaptureMetadata(
             capturedAt: Date(),
             mode: .area,
@@ -884,7 +892,7 @@ final class PinnedFloatingWindowController: NSWindowController, NSWindowDelegate
             backingScaleFactor: scaleFactor
         )
         do {
-            let url = try coordinator?.saveRenderedImage(image, metadata: meta, customURL: nil)
+            let url = try coordinator?.saveRenderedImage(rendered, metadata: meta, customURL: nil)
             coordinator?.uiServices.menuBar.flashConfirmationIcon()
             coordinator?.uiServices.editorWindows.showHUDNotification(
                 title: L10n.tr("hud.saved"),
@@ -911,11 +919,13 @@ final class PinnedFloatingWindowController: NSWindowController, NSWindowDelegate
             sourceWindowTitle: titleText,
             backingScaleFactor: scaleFactor
         )
-        let result = CaptureResult(image: image, scaleFactor: scaleFactor, metadata: meta)
+        guard let rendered = compositedImage() else { return }
+        let result = CaptureResult(image: rendered, scaleFactor: scaleFactor, metadata: meta)
         coordinator?.uiServices.editorWindows.openEditor(for: result)
     }
 
-    private func makeDragOutPayload() -> (provider: NSFilePromiseProvider, previewImage: NSImage?) {
+    private func makeDragOutPayload() -> (provider: NSFilePromiseProvider, previewImage: NSImage?)? {
+        guard let image = compositedImage() else { return nil }
         let meta = CaptureMetadata(
             capturedAt: Date(),
             mode: .area,

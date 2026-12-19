@@ -207,6 +207,14 @@ final class CanvasSession: CanvasSessionControlling {
             self.undoStack = [
                 UndoEntry(snapshot: DocumentSnapshot(from: cleanDoc), manualExtendedCanvas: self.manualExtendedCanvas)
             ]
+            // Undo the automatic batch separately from any markup drawn during capture.
+            if let ids = document.reviewedMasks?.automaticIDs, !ids.isEmpty {
+                var beforeMasks = document
+                beforeMasks.annotations.removeAll { ids.contains($0.id) }
+                if !beforeMasks.annotations.isEmpty && beforeMasks.annotations.count < document.annotations.count {
+                    undoStack.append(UndoEntry(snapshot: DocumentSnapshot(from: beforeMasks), manualExtendedCanvas: manualExtendedCanvas))
+                }
+            }
         }
     }
 
@@ -279,6 +287,14 @@ final class CanvasSession: CanvasSessionControlling {
         document.rotation = snapshot.rotation
         document.extendedCanvas = snapshot.extendedCanvas
         document.annotations = snapshot.annotations
+        // Undoing past an approved scan requires a new review. Redo can restore its exact masks.
+        if let current = document.reviewedMasks {
+            if current.revision == snapshot.reviewedMasks?.revision {
+                document.reviewedMasks = snapshot.reviewedMasks
+            } else {
+                document.reviewedMasks?.expected = nil
+            }
+        }
         document.backdrop = snapshot.backdrop
         document.nextCounterValue = snapshot.nextCounterValue
         document.isDirty = true
@@ -1127,7 +1143,7 @@ final class CanvasSession: CanvasSessionControlling {
         let shiftX = -clampedVisible.minX
         let shiftY = -clampedVisible.minY
         if shiftX != 0 || shiftY != 0 {
-            document.annotations = document.annotations.map {
+            document.transformLayers {
                 CanvasGeometry.translateAnnotation($0, dx: shiftX, dy: shiftY, invalidateTextConceal: false)
             }
         }
@@ -1149,7 +1165,7 @@ final class CanvasSession: CanvasSessionControlling {
         pushUndoSnapshot()
         document.cropRect = nil
         if oldRotatedCrop.minX != 0 || oldRotatedCrop.minY != 0 {
-            document.annotations = document.annotations.map {
+            document.transformLayers {
                 CanvasGeometry.translateAnnotation($0, dx: oldRotatedCrop.minX, dy: oldRotatedCrop.minY, invalidateTextConceal: false)
             }
         }
@@ -1218,7 +1234,7 @@ final class CanvasSession: CanvasSessionControlling {
         document.baseImage = resized
         document.cropRect = nil
         document.rotation = .deg0
-        document.annotations = document.annotations.map {
+        document.transformLayers {
             CanvasGeometry.scaleAnnotation($0, scaleX: scaleX, scaleY: scaleY)
         }
         if let sel = activeSelectionRect {
@@ -1254,7 +1270,7 @@ final class CanvasSession: CanvasSessionControlling {
         document.rotation = clockwise
             ? document.rotation.rotatedClockwise()
             : document.rotation.rotatedCounterclockwise()
-        document.annotations = document.annotations.map {
+        document.transformLayers {
             CanvasGeometry.rotateAnnotation($0, in: oldSize, clockwise: clockwise)
         }
         manualExtendedCanvas = CanvasGeometry.rotateInsets(manualExtendedCanvas, clockwise: clockwise)
@@ -1278,6 +1294,7 @@ final class CanvasSession: CanvasSessionControlling {
         document.rotation = .deg0
         manualExtendedCanvas = .zero
         document.extendedCanvas = .zero
+        if !document.outputBlocked { document.reviewedMasks?.expected = [] }
         document.annotations.removeAll()
         document.backdrop.isEnabled = false
         selectedAnnotationIDs.removeAll()
@@ -1361,6 +1378,7 @@ final class CanvasSession: CanvasSessionControlling {
     }
 
     func exportCompareGIF(overlayID: UUID) throws -> Data {
+        try document.requireOutputReady()
         guard let overlay = document.annotations.first(where: { $0.id == overlayID }),
               case .imageOverlay(let rect, let pngData, _, _) = overlay.kind else {
             throw JiestError.imageProcessingFailed("Selected annotation is not an image overlay.")
@@ -1377,19 +1395,33 @@ final class CanvasSession: CanvasSessionControlling {
             overlayImg = decoded
         }
 
-        let orientedBase = try makeOrientedBaseImage()
+        let masks = document.annotations.filter {
+            if case .conceal = $0.kind { return true }
+            return false
+        }
+        var orientedBase = try makeOrientedBaseImage()
+        var comparison = overlayImg
+        var placement = rect
+        if !masks.isEmpty {
+            // Both endpoints and all crossfades must contain only reviewed pixels.
+            let scale = document.scaleFactor
+            let after = try renderer.renderAnnotations(on: orientedBase, annotations: [overlay], scaleFactor: scale)
+            comparison = try renderer.renderAnnotations(on: after, annotations: masks, scaleFactor: scale)
+            orientedBase = try renderer.renderAnnotations(on: orientedBase, annotations: masks, scaleFactor: scale)
+            placement = CGRect(x: 0, y: 0, width: comparison.width, height: comparison.height)
+        }
         do {
             return try tools.imageProcessing.createCompareGIF(
                 baseImage: orientedBase,
-                overlayImage: overlayImg,
-                overlayRect: rect,
+                overlayImage: comparison,
+                overlayRect: placement,
                 frameDelaySeconds: 0.75
             )
         } catch JiestError.notImplemented {
             return try createCompareGIFFallback(
                 baseImage: orientedBase,
-                overlayImage: overlayImg,
-                overlayRect: rect,
+                overlayImage: comparison,
+                overlayRect: placement,
                 frameDelaySeconds: 0.75
             )
         }
@@ -1518,15 +1550,22 @@ final class CanvasSession: CanvasSessionControlling {
     func copyColorToPasteboard(_ color: BSColor) -> String {
         let format = preferencesStore?.preferences.defaultColorFormat ?? .hex
         let formatted = format.format(color)
-        NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(formatted, forType: .string)
+        let pasteboard = UIRuntimeEnvironment.pasteboard
+        pasteboard.clearContents()
+        pasteboard.setString(formatted, forType: .string)
         return formatted
     }
 
     // MARK: - Rendering & Persistence
 
+    func setOutputBlocked(_ blocked: Bool) {
+        document.outputBlocked = blocked
+        subject.send()
+    }
+
     func renderFinalImage(includeBackdrop: Bool, downscaleTo1x: Bool) throws -> CGImage {
-        try renderer.renderDocument(document, includeBackdrop: includeBackdrop, downscaleTo1x: downscaleTo1x)
+        try document.requireOutputReady()
+        return try renderer.renderDocument(document, includeBackdrop: includeBackdrop, downscaleTo1x: downscaleTo1x)
     }
 
     func markSaved(at url: URL) {
@@ -1717,7 +1756,7 @@ final class CanvasSession: CanvasSessionControlling {
                 guard let self,
                       let idx = self.document.annotations.firstIndex(where: { $0.id == annotationID }),
                       case .conceal(let currentRect, let currentMode, _, _) = self.document.annotations[idx].kind,
-                      currentMode == mode else {
+                      currentMode == mode, currentRect == rect else {
                     return
                 }
                 self.document.annotations[idx].kind = .conceal(
@@ -1732,7 +1771,7 @@ final class CanvasSession: CanvasSessionControlling {
     }
 
     private func readPasteboardCGImage() -> CGImage? {
-        let pb = NSPasteboard.general
+        let pb = UIRuntimeEnvironment.pasteboard
         if let data = pb.data(forType: .png) ?? pb.data(forType: .tiff),
            let src = CGImageSourceCreateWithData(data as CFData, nil),
            let cgImage = CGImageSourceCreateImageAtIndex(src, 0, nil) {

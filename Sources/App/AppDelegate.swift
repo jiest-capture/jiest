@@ -7,12 +7,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private(set) var coordinator: AppCoordinator?
     private var pendingURLs: [URL] = []
 
-    static var isRunningUnitTests: Bool {
-        ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil
-    }
-
     func applicationDidFinishLaunching(_ notification: Notification) {
-        bootstrap(with: AppBootstrap.makeCoordinator(), isUnitTestHost: Self.isRunningUnitTests)
+        // Tests construct their own coordinators with isolated preferences and services.
+        guard !UIRuntimeEnvironment.isUnitTestHost else { return }
+        bootstrap(with: AppBootstrap.makeCoordinator(), isUnitTestHost: false)
     }
 
     func bootstrap(with coordinator: AppCoordinator, isUnitTestHost: Bool) {
@@ -80,7 +78,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         return true
     }
 
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        coordinator?.recordingTerminationReply { allowed in
+            sender.reply(toApplicationShouldTerminate: allowed)
+        } ?? .terminateNow
+    }
+
     func applicationWillTerminate(_ notification: Notification) {
+        if UIRuntimeEnvironment.isUnitTestHost {
+            UIRuntimeEnvironment.pasteboard.releaseGlobally()
+            return
+        }
         coordinator?.prepareForTermination()
     }
 }

@@ -104,6 +104,7 @@ internal final class ScrollingCaptureHUDOverlay {
     }
 
     func show() {
+        guard !CaptureRuntimeEnvironment.isUnitTestHost else { return }
         borderPanel.orderFrontRegardless()
         panel.orderFrontRegardless()
         installKeyMonitors()

@@ -507,6 +507,10 @@ struct AutoRedactionPopoverView: View {
                     .foregroundStyle(.secondary)
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(.vertical, 6)
+            } else if viewModel.scanFailed {
+                Text(L10n.tr("redact.output_changed"))
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
             } else if viewModel.lastDetectedSensitiveRegions.isEmpty {
                 Text(L10n.tr("editor.redact.empty_hint"))
                     .font(.system(size: 11))
@@ -581,7 +585,7 @@ struct AutoRedactionPopoverView: View {
                         }
                     }
                 }
-                .frame(maxHeight: 170)
+                .frame(height: min(CGFloat(viewModel.lastDetectedSensitiveRegions.count) * 26, 170))
             }
 
             HStack(spacing: 8) {
@@ -600,17 +604,25 @@ struct AutoRedactionPopoverView: View {
                 Spacer()
 
                 if !viewModel.lastDetectedSensitiveRegions.isEmpty {
-                    Button(
-                        L10n.tr(
-                            "editor.redact.apply_selected",
-                            viewModel.selectedRedactionRegions.count
-                        )
-                    ) {
-                        viewModel.applySelectedRedactions()
+                    if viewModel.selectedRedactionRegions.isEmpty {
+                        Button(L10n.tr("redact.dismiss_remaining")) {
+                            viewModel.dismissRemainingMatches()
+                        }
+                        .controlSize(.small)
+                        .disabled(viewModel.isScanningRedaction)
+                    } else {
+                        Button(
+                            L10n.tr(
+                                "editor.redact.apply_selected",
+                                viewModel.selectedRedactionRegions.count
+                            )
+                        ) {
+                            viewModel.applySelectedRedactions()
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.small)
+                        .disabled(viewModel.isScanningRedaction)
                     }
-                    .buttonStyle(.borderedProminent)
-                    .controlSize(.small)
-                    .disabled(viewModel.selectedRedactionRegions.isEmpty || viewModel.isScanningRedaction)
                 }
             }
         }

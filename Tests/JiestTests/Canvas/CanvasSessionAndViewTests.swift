@@ -495,8 +495,7 @@ final class CanvasSessionAndViewTests: XCTestCase {
         canvasView.selectAll(nil)
         XCTAssertEqual(session.selectedAnnotationID, rectAnn.id)
 
-        // Ensure NSPasteboard doesn't accidentally hold an image so paste duplicates annotation
-        NSPasteboard.general.clearContents()
+        UIRuntimeEnvironment.pasteboard.clearContents()
         canvasView.copy(nil)
         canvasView.paste(nil)
         XCTAssertEqual(session.document.annotations.count, 2)

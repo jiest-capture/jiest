@@ -29,6 +29,19 @@ internal final class HelperProxyCaptureBackend: ScreenCaptureBackend {
         return supervisor.checkPermissionsSync()
     }
 
+    func scrollingPermissions() async -> PermissionStatus {
+        guard useHelper else { return fallbackBackend.checkPermissions() }
+        return await supervisor.checkPermissions()
+    }
+
+    func postScrollingEvent(at point: CGPoint, deltaPixelsX: Int32, deltaPixelsY: Int32) async -> Bool {
+        guard !Task.isCancelled else { return false }
+        guard useHelper else {
+            return await fallbackBackend.postScrollingEvent(at: point, deltaPixelsX: deltaPixelsX, deltaPixelsY: deltaPixelsY)
+        }
+        return await supervisor.sendScrollEvent(at: point, deltaPixelsX: deltaPixelsX, deltaPixelsY: deltaPixelsY)
+    }
+
     func requestScreenRecordingPermission() -> Bool {
         guard useHelper else { return fallbackBackend.requestScreenRecordingPermission() }
         return supervisor.requestScreenRecordingSync()
@@ -187,7 +200,10 @@ internal final class HelperProxyCaptureBackend: ScreenCaptureBackend {
         guard resp.ok, case .capturedRect(let dto) = resp.payload else {
             throw Self.mapHelperError(resp)
         }
-        guard let image = HelperFrameStore.consumeFrame(dto.frameFile) else {
+        let decoded = await Task.detached(priority: .userInitiated) {
+            HelperFrameStore.consumeFrame(dto.frameFile)
+        }.value
+        guard let image = decoded else {
             throw JiestError.captureFailed("Failed to read captured rect frame from JiestHelper.")
         }
         return (image, CGFloat(dto.scaleFactor), dto.displayID)

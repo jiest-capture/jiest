@@ -88,6 +88,10 @@ internal final class WindowPickerOverlayCoordinator {
     private var continuation: CheckedContinuation<[WindowInfo], Never>?
     private var isFinished: Bool = false
 
+    var overlayWindows: [CaptureOverlayWindow] {
+        layers.map(\.window)
+    }
+
     init(
         displays: [DisplayInfo],
         windows: [WindowInfo],
@@ -200,7 +204,7 @@ internal final class WindowPickerOverlayCoordinator {
         }
         hoveredWindow = stack.isEmpty ? nil : stack[overlapCycleIndex]
 
-        if promoteDisplayFocus,
+        if promoteDisplayFocus, !CaptureRuntimeEnvironment.isUnitTestHost,
            let activeLayer = layers.first(where: { $0.display.frame.contains(quartzPoint) }),
            !activeLayer.window.isKeyWindow {
             activeLayer.window.makeKeyAndOrderFront(nil)
@@ -285,7 +289,7 @@ internal final class WindowPickerOverlayCoordinator {
     }
 
     fileprivate func handleTrackingMouseMove() {
-        guard !isFinished else { return }
+        guard !isFinished, !CaptureRuntimeEnvironment.isUnitTestHost else { return }
         let pt = CaptureCoordinateConverter.appKitToQuartz(
             point: NSEvent.mouseLocation,
             primaryDisplayHeight: primaryDisplayHeight
@@ -352,6 +356,7 @@ internal final class WindowPickerOverlayCoordinator {
     }
 
     private func present() {
+        guard !CaptureRuntimeEnvironment.isUnitTestHost else { return }
         previousFrontmostApp = CaptureRuntimeEnvironment.capturePreviousFrontmostApp()
         installMonitors()
         CaptureRuntimeEnvironment.activateAppForInteractiveOverlay()
@@ -376,8 +381,7 @@ internal final class WindowPickerOverlayCoordinator {
             for delayMs in [35, 95] {
                 try? await Task.sleep(for: .milliseconds(delayMs))
                 guard let self, !self.isFinished, !Task.isCancelled else { return }
-                if !CaptureRuntimeEnvironment.isUnitTestHost,
-                   (!NSApp.isActive || !self.layers.contains(where: { $0.window.isKeyWindow })) {
+                if !NSApp.isActive || !self.layers.contains(where: { $0.window.isKeyWindow }) {
                     CaptureRuntimeEnvironment.activateAppForInteractiveOverlay()
                     let target = self.layers.first(where: { $0.display.frame.contains(self.cursorQuartz) }) ?? self.layers.first
                     if let target {

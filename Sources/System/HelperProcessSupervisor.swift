@@ -74,47 +74,42 @@ public final class HelperProcessSupervisor: @unchecked Sendable {
         lifecycleLock.withLock { cachedStatus }
     }
 
-    private static var isUnitTestHost: Bool {
-        let env = ProcessInfo.processInfo.environment
-        return env["XCTestConfigurationFilePath"] != nil
-            || env["XCTestBundlePath"] != nil
-            || NSClassFromString("XCTestCase") != nil
-    }
+    private static let isUnitTestHost = UIRuntimeEnvironment.isUnitTestHost
 
     /// Copies the embedded `JiestHelper.app` into `~/Library/Application Support/Jiest/Helper/JiestHelper.app`
-    /// only when missing or when its executable / code signature resources changed, preserving
-    /// code signatures via `ditto` and keeping TCC grants stable across unchanged builds.
+    /// only when missing or when its executable, Info.plist, icon assets, or code signature resources
+    /// changed, preserving code signatures via `ditto` and keeping TCC grants stable across unchanged builds.
     private static func syncStandaloneHelperBundleIfNeeded(from embeddedURL: URL) -> URL? {
         let destinationURL = standaloneHelperAppBundleURL
         let fm = FileManager.default
 
-        let embeddedExec = embeddedURL
-            .appendingPathComponent("Contents", isDirectory: true)
-            .appendingPathComponent("MacOS", isDirectory: true)
-            .appendingPathComponent(HelperIPCConstants.helperExecutableName)
-        let destExec = destinationURL
-            .appendingPathComponent("Contents", isDirectory: true)
-            .appendingPathComponent("MacOS", isDirectory: true)
-            .appendingPathComponent(HelperIPCConstants.helperExecutableName)
-
-        let embeddedSig = embeddedURL
-            .appendingPathComponent("Contents", isDirectory: true)
-            .appendingPathComponent("_CodeSignature", isDirectory: true)
-            .appendingPathComponent("CodeResources")
-        let destSig = destinationURL
-            .appendingPathComponent("Contents", isDirectory: true)
-            .appendingPathComponent("_CodeSignature", isDirectory: true)
-            .appendingPathComponent("CodeResources")
-
-        if fm.fileExists(atPath: destExec.path),
-           let srcExecData = try? Data(contentsOf: embeddedExec),
-           let dstExecData = try? Data(contentsOf: destExec),
-           srcExecData == dstExecData {
-            let srcSigData = try? Data(contentsOf: embeddedSig)
-            let dstSigData = try? Data(contentsOf: destSig)
-            if srcSigData == dstSigData {
-                return destinationURL
+        func fileMatches(_ relativeComponents: [String], required: Bool = false) -> Bool {
+            let src = relativeComponents.reduce(embeddedURL) { $0.appendingPathComponent($1) }
+            let dst = relativeComponents.reduce(destinationURL) { $0.appendingPathComponent($1) }
+            let srcExists = fm.fileExists(atPath: src.path)
+            let dstExists = fm.fileExists(atPath: dst.path)
+            if required && (!srcExists || !dstExists) {
+                return false
             }
+            if srcExists != dstExists {
+                return false
+            }
+            if !srcExists {
+                return true
+            }
+            guard let srcData = try? Data(contentsOf: src),
+                  let dstData = try? Data(contentsOf: dst) else {
+                return false
+            }
+            return srcData == dstData
+        }
+
+        if fileMatches(["Contents", "MacOS", HelperIPCConstants.helperExecutableName], required: true),
+           fileMatches(["Contents", "Info.plist"], required: true),
+           fileMatches(["Contents", "_CodeSignature", "CodeResources"]),
+           fileMatches(["Contents", "Resources", "AppIcon.icns"]),
+           fileMatches(["Contents", "Resources", "Assets.car"]) {
+            return destinationURL
         }
 
         do {
@@ -144,11 +139,25 @@ public final class HelperProcessSupervisor: @unchecked Sendable {
                 try fm.removeItem(at: destinationURL)
             }
             try fm.moveItem(at: stagingURL, to: destinationURL)
+            try? fm.setAttributes([.modificationDate: Date()], ofItemAtPath: destinationURL.path)
+            refreshLaunchServicesRegistration(for: destinationURL)
             return destinationURL
         } catch {
             BSLog.system.error("Failed to sync standalone JiestHelper.app: \(error.localizedDescription, privacy: .public)")
             return nil
         }
+    }
+
+    private static func refreshLaunchServicesRegistration(for bundleURL: URL) {
+        let lsregisterPath = "/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister"
+        guard FileManager.default.isExecutableFile(atPath: lsregisterPath) else { return }
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: lsregisterPath)
+        process.arguments = ["-f", bundleURL.path]
+        process.standardOutput = FileHandle.nullDevice
+        process.standardError = FileHandle.nullDevice
+        try? process.run()
+        process.waitUntilExit()
     }
 
     // MARK: - Lifecycle Management
@@ -181,6 +190,7 @@ public final class HelperProcessSupervisor: @unchecked Sendable {
     }
 
     public func terminateHelper() {
+        guard !Self.isUnitTestHost else { return }
         lifecycleLock.lock()
         let trackedPID = launchedHelperPID
         launchedHelperPID = nil
@@ -475,6 +485,38 @@ public final class HelperProcessSupervisor: @unchecked Sendable {
         return granted
     }
 
+    /// A missing reply does not mean a wheel event was not delivered. Never replay it.
+    func sendScrollEvent(at point: CGPoint, deltaPixelsX: Int32, deltaPixelsY: Int32) async -> Bool {
+        guard !Task.isCancelled else { return false }
+        let command = HelperIPCCommand.postScrollWheel(
+            quartzPoint: HelperPointDTO(point), deltaPixelsX: deltaPixelsX, deltaPixelsY: deltaPixelsY,
+            moveCursorFirst: deltaPixelsX == 0
+        )
+        let request = Task.detached(priority: .userInitiated) { [self] in
+            guard !Task.isCancelled, let response = sendRaw(command, timeoutSeconds: 2),
+                  response.ok, case .bool(let delivered) = response.payload else { return false }
+            return delivered
+        }
+        return await withTaskCancellationHandler {
+            await request.value
+        } onCancel: {
+            request.cancel()
+        }
+    }
+
+    /// A transport retry must not restart the process that owns a pending recording.
+    func sendRecordingCommand(_ command: HelperIPCCommand, timeoutSeconds: TimeInterval) async throws -> HelperIPCResponse {
+        try await Task.detached(priority: .userInitiated) { [self] in
+            if case .recordingBegin = command, !ensureRunning() {
+                throw JiestError.recordingFailed(L10n.tr("recording.error.disconnected"))
+            }
+            guard let response = sendRaw(command, timeoutSeconds: timeoutSeconds) else {
+                throw JiestError.recordingFailed(L10n.tr("recording.error.disconnected"))
+            }
+            return response
+        }.value
+    }
+
     public func sendAsync(_ command: HelperIPCCommand, timeoutSeconds: TimeInterval = 15.0) async throws -> HelperIPCResponse {
         try await Task.detached(priority: .userInitiated) { [self] in
             guard self.ensureRunning() else {
@@ -512,6 +554,7 @@ public final class HelperProcessSupervisor: @unchecked Sendable {
     }
 
     private func sendRaw(_ command: HelperIPCCommand, timeoutSeconds: TimeInterval) -> HelperIPCResponse? {
+        guard !Self.isUnitTestHost else { return nil }
         let fd = Darwin.socket(AF_UNIX, SOCK_STREAM, 0)
         guard fd >= 0 else { return nil }
         defer { Darwin.close(fd) }
@@ -548,6 +591,7 @@ public final class HelperProcessSupervisor: @unchecked Sendable {
         guard connectResult == 0 else { return nil }
 
         let request = HelperIPCRequest(command: command)
+        if case .postScrollWheel = command, Task.isCancelled { return nil }
         guard let reqData = try? JSONEncoder().encode(request),
               HelperSocketFraming.writePacket(reqData, to: fd),
               let respData = HelperSocketFraming.readPacket(from: fd),

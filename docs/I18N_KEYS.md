@@ -175,6 +175,19 @@ These properties in `Sources/Core/` already call `L10n.tr(...)` dynamically:
 
 ---
 
+## Capture safety and recovery
+
+- `error.scrolling_timeout`, `scrolling.timeout_partial`
+- `editor.close.{tabs, current_info, current, all, review, retry_info, edit, shortcut, copy_on_escape}`
+- `redact.{output_blocked, output_changed, output_failed, dismiss_remaining}`
+- `library.group.{all, today, week, app}`
+- `library.batch.{collage, diff}`
+- `library.removal.{remove, trash, confirm_remove, confirm_trash, remove_hint, trash_hint, actions, removed, trashed, restored, failed, external, changed, conflict, storage, unavailable}`
+- `recording.exit.{title, detail, save, keep, discard}`
+- `recording.error.{reselect, disconnected, recovery}`
+- `recording.interrupted.{target, stream, gif_limit}`
+- `recording.reselect`
+
 ## 5. Testing Best Practices
 
 - Unit tests asserting localized UI/Core strings should either:

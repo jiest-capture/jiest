@@ -8,7 +8,7 @@ final class MultiWindowPickerAndServiceTests: XCTestCase {
 
     // MARK: - WindowPickerOverlayCoordinator Tests
 
-    func testPlainClickFinishesImmediatelyInSingleSelectMode() {
+    func testPlainClickFinishesImmediatelyInSingleSelectMode() async throws {
         let display = makeDisplay(id: 1, frame: CGRect(x: 0, y: 0, width: 1440, height: 900), scaleFactor: 2.0)
         let winA = makeWindow(id: 101, appName: "Safari", frame: CGRect(x: 100, y: 100, width: 120, height: 80))
         let winB = makeWindow(id: 102, appName: "Terminal", frame: CGRect(x: 320, y: 100, width: 100, height: 80))
@@ -22,10 +22,19 @@ final class MultiWindowPickerAndServiceTests: XCTestCase {
             allowMultiSelect: true
         )
 
-        coordinator.updateHover(at: CGPoint(x: 160, y: 140), promoteDisplayFocus: true)
-        let finished = coordinator.handleLeftClick(at: CGPoint(x: 160, y: 140), modifiers: [])
-
-        XCTAssertTrue(finished)
+        let overlay = try XCTUnwrap(coordinator.overlayWindows.first)
+        let click = Task { @MainActor in
+            defer { coordinator.cancel() }
+            XCTAssertFalse(overlay.isVisible)
+            coordinator.updateHover(at: CGPoint(x: 160, y: 140), promoteDisplayFocus: true)
+            XCTAssertFalse(overlay.isVisible)
+            XCTAssertFalse(overlay.isKeyWindow)
+            XCTAssertTrue(coordinator.handleLeftClick(at: CGPoint(x: 160, y: 140), modifiers: []))
+        }
+        let selected = await coordinator.runMultiSelect()
+        await click.value
+        XCTAssertEqual(selected, [winA])
+        XCTAssertTrue(coordinator.overlayWindows.isEmpty)
         XCTAssertFalse(coordinator.isMultiSelectMode)
     }
 
@@ -43,6 +52,7 @@ final class MultiWindowPickerAndServiceTests: XCTestCase {
             allowMultiSelect: true
         )
 
+        defer { coordinator.cancel() }
         coordinator.updateHover(at: CGPoint(x: 160, y: 140), promoteDisplayFocus: true)
         let firstFinished = coordinator.handleLeftClick(at: CGPoint(x: 160, y: 140), modifiers: [.control])
 
@@ -81,6 +91,7 @@ final class MultiWindowPickerAndServiceTests: XCTestCase {
             allowMultiSelect: true
         )
 
+        defer { coordinator.cancel() }
         coordinator.updateHover(at: CGPoint(x: 160, y: 140), promoteDisplayFocus: true)
         let enterFinished = coordinator.handleLeftClick(at: CGPoint(x: 160, y: 140), modifiers: [.command])
 

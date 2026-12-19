@@ -106,16 +106,14 @@ final class AreaCaptureEscapeMonitorTests: XCTestCase {
         XCTAssertEqual(escapeTriggerCount, 1)
     }
 
-    func testLiveEscapeCarbonHotKeyBackendRegistersAndUnregistersCleanly() {
+    func testLiveEscapeBackendCannotClaimSystemEscapeInTestHost() {
         let liveBackend = LiveEscapeCarbonHotKeyBackend()
         let bound = liveBackend.bindEscape(
             signature: EscapeKeyMonitor.escapeHotKeySignature,
             hotKeyID: 77_777
         ) {}
 
-        if bound {
-            XCTAssertTrue(liveBackend.isBound)
-        }
+        XCTAssertFalse(bound)
         liveBackend.unbindEscape()
         XCTAssertFalse(liveBackend.isBound)
     }
@@ -158,6 +156,9 @@ final class AreaCaptureEscapeMonitorTests: XCTestCase {
         XCTAssertTrue(coordinator.escapeKeyMonitor.isMonitoring)
         XCTAssertTrue(mockCarbon.isBound)
         XCTAssertFalse(coordinator.isFinished)
+        XCTAssertEqual(coordinator.overlayWindows.count, 1)
+        XCTAssertFalse(coordinator.overlayWindows.contains { $0.isVisible || $0.isKeyWindow })
+        XCTAssertTrue(coordinator.overlayWindows.allSatisfy { $0.ignoresMouseEvents && !$0.canBecomeKey })
 
         // Simulate user pressing ESC -> cancels and exits Area Capture, unbinds ESC, tears down windows
         mockCarbon.simulateEscapeHotKeyPress()

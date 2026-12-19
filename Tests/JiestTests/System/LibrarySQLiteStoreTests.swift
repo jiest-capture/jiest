@@ -337,6 +337,10 @@ final class LibrarySQLiteStoreTests: XCTestCase {
         )
         let safe = try OCRRedactionGateway.requireSafeSidecarBaseImage(for: doc, renderedImage: baseImg)
         XCTAssertTrue(safe.strippedRedactionAnnotations)
+        XCTAssertThrowsError(try OCRRedactionGateway.selectSafeSidecarBaseImage(for: doc, renderedImage: nil))
+        var pending = ScreenshotDocument(baseImage: baseImg)
+        pending.outputBlocked = true
+        XCTAssertThrowsError(try OCRRedactionGateway.requireSafeSidecarBaseImage(for: pending, renderedImage: baseImg))
     }
 
     func testSearchQueryParserQuotedNegationAndCJKSynonyms() {

@@ -94,7 +94,7 @@ final class PreferencesAndPinnedTests: XCTestCase {
         XCTAssertNil(conflicts[.instantOCR])
     }
 
-    // MARK: - 4-Tab Preferences Round-Trip Persistence
+    // MARK: - Preferences Round-Trip Persistence
 
     func testPreferencesViewModelRoundTripsAcrossAllFourTabs() throws {
         let manager = try XCTUnwrap(coordinator.uiServices.editorWindows as? EditorWindowManager)
@@ -149,6 +149,7 @@ final class PreferencesAndPinnedTests: XCTestCase {
         XCTAssertNotNil(vm.conflictDescription(for: .captureArea))
         vm.setHotkey(nil, for: .captureArea)
         XCTAssertNil(vm.conflictDescription(for: .captureFullscreen))
+        XCTAssertFalse(HotkeyAction.allCases.contains { coordinator.systemServices.hotkeys.isRegistered($0) })
 
         // Tab 4: Advanced
         vm.selectedTab = .advanced
@@ -192,6 +193,86 @@ final class PreferencesAndPinnedTests: XCTestCase {
         vm.resetAllPreferences()
         XCTAssertEqual(preferencesStore.preferences, AppPreferences())
         XCTAssertTrue(preferencesStore.preferences.afterCaptureActions.contains(.copy))
+    }
+
+    private func makePrivacyViewModel() -> PreferencesViewModel {
+        PreferencesViewModel(
+            initialTab: .privacy, preferencesStore: preferencesStore, tools: coordinator.toolsServices,
+            system: coordinator.systemServices, coordinator: coordinator
+        )
+    }
+
+    func testCustomRedactionRuleDraftValidationAndPersistence() throws {
+        let vm = makePrivacyViewModel()
+        vm.startCreatingCustomRedactionRule()
+        var rule = try XCTUnwrap(vm.editingCustomRedactionRule)
+        XCTAssertEqual(rule.name, "")
+        XCTAssertEqual(rule.pattern, "")
+        XCTAssertTrue(rule.isEnabled)
+        XCTAssertTrue(rule.isCaseInsensitive)
+        rule.name = "Order"
+        rule.pattern = #"Order-\d+"#
+        XCTAssertTrue(vm.saveCustomRedactionRule(rule))
+        XCTAssertNil(vm.editingCustomRedactionRule)
+        XCTAssertEqual(vm.preferences.customRedactionRules, [rule])
+
+        vm.startEditingCustomRedactionRule(rule)
+        XCTAssertEqual(vm.editingCustomRedactionRule, rule)
+        let before = preferencesStore.preferences
+        var invalid = rule
+        invalid.pattern = "("
+        XCTAssertFalse(vm.saveCustomRedactionRule(invalid))
+        invalid.pattern = ".*"
+        XCTAssertFalse(vm.saveCustomRedactionRule(invalid))
+        invalid = rule
+        invalid.name = "  "
+        XCTAssertFalse(vm.saveCustomRedactionRule(invalid))
+        XCTAssertEqual(preferencesStore.preferences, before)
+        XCTAssertNotNil(vm.editingCustomRedactionRule)
+        vm.cancelEditingCustomRedactionRule()
+        XCTAssertNil(vm.editingCustomRedactionRule)
+
+        vm.startEditingCustomRedactionRule(rule)
+        rule.pattern = #"Order-\d{5}"#
+        rule.isCaseInsensitive = false
+        XCTAssertTrue(vm.saveCustomRedactionRule(rule))
+        XCTAssertEqual(vm.preferences.customRedactionRules, [rule])
+        vm.toggleCustomRedactionRule(id: rule.id)
+        rule.isEnabled = false
+        XCTAssertEqual(PreferencesStore(userDefaults: defaults).preferences.customRedactionRules, [rule])
+        vm.deleteCustomRedactionRule(id: rule.id)
+        XCTAssertTrue(PreferencesStore(userDefaults: defaults).preferences.customRedactionRules.isEmpty)
+    }
+
+    func testCustomRedactionRuleLimitAllowsReplacingAnExistingRule() throws {
+        let vm = makePrivacyViewModel()
+        vm.mutate {
+            $0.customRedactionRules = (0..<49).map { CustomRedactionRule(name: "Rule \($0)", pattern: "A") }
+        }
+        var last = CustomRedactionRule(name: "Last", pattern: "B")
+        XCTAssertTrue(vm.saveCustomRedactionRule(last))
+        XCTAssertFalse(vm.saveCustomRedactionRule(.init(name: "Extra", pattern: "C")))
+        last.pattern = "D"
+        XCTAssertTrue(vm.saveCustomRedactionRule(last))
+        XCTAssertEqual(vm.preferences.customRedactionRules.count, 50)
+        XCTAssertEqual(vm.preferences.customRedactionRules.last, last)
+    }
+
+    func testCustomSensitiveKeywordsNormalizeLimitAndClear() {
+        let vm = makePrivacyViewModel()
+        let boundary = String(repeating: "字", count: 64)
+        let result = vm.applyCustomSensitiveKeywords("  Foo \r\n\n  \nAcme, Inc.\nfoo\n\(boundary)字\n\(boundary)\t\nFOO")
+        XCTAssertEqual(result.applied, 3)
+        XCTAssertEqual(result.removed, 3)
+        XCTAssertEqual(vm.preferences.customSensitiveKeywords, ["Foo", "Acme, Inc.", boundary])
+
+        let words = (0..<202).map { "word-\($0)" }
+        let limited = vm.applyCustomSensitiveKeywords(words.joined(separator: "\n"))
+        XCTAssertEqual(limited.applied, 200)
+        XCTAssertEqual(limited.removed, 2)
+        XCTAssertEqual(PreferencesStore(userDefaults: defaults).preferences.customSensitiveKeywords, Array(words.prefix(200)))
+        vm.clearCustomSensitiveKeywords()
+        XCTAssertTrue(PreferencesStore(userDefaults: defaults).preferences.customSensitiveKeywords.isEmpty)
     }
 
     // MARK: - Pinned Window Manager Lifecycle
@@ -378,24 +459,24 @@ final class PreferencesAndPinnedTests: XCTestCase {
         let window = try XCTUnwrap(controller.window)
         let contentView = try XCTUnwrap(window.contentView)
 
-        window.alphaValue = 0.0
+        // SwiftUI dispatches synthetic clicks only when the host is ordered.
+        UIRuntimeEnvironment.isolateTestWindow(window)
         window.orderBack(nil)
         window.layoutIfNeeded()
         contentView.layoutSubtreeIfNeeded()
         window.displayIfNeeded()
         RunLoop.main.run(until: Date().addingTimeInterval(0.1))
 
-        // Locate all 4 hosted Preferences tab buttons (4 KeyViewProxy / _FocusRingView frames in the top tab bar)
+        // Sidebar order runs from top to bottom in the hosting view.
         let focusRingViews = contentView.subviews.filter { String(describing: type(of: $0)).contains("FocusRingView") }
-            .sorted { $0.frame.minX < $1.frame.minX }
         let keyProxies = contentView.subviews.filter { String(describing: type(of: $0)).contains("KeyViewProxy") }
-            .sorted { $0.frame.minX < $1.frame.minX }
-
-        let tabViews = !keyProxies.isEmpty ? keyProxies : focusRingViews
+        let tabViews = (keyProxies.isEmpty ? focusRingViews : keyProxies).sorted {
+            contentView.isFlipped ? $0.frame.minY < $1.frame.minY : $0.frame.minY > $1.frame.minY
+        }
         XCTAssertEqual(
             tabViews.count,
             PreferencesTab.allCases.count,
-            "Expected 4 hosted tab button proxies in top bar; subviews=\(contentView.subviews.map { "\(type(of: $0)):\($0.frame)" })"
+            "Expected one sidebar button per tab; subviews=\(contentView.subviews.map { "\(type(of: $0)):\($0.frame)" })"
         )
 
         var tabFramesInWindow: [PreferencesTab: CGRect] = [:]
@@ -406,10 +487,11 @@ final class PreferencesAndPinnedTests: XCTestCase {
             tabFramesInWindow[tab] = rectInWindow
         }
 
-        // Click empty corner & edge-padding areas (well outside centered icon/text glyphs) across all 4 tabs
+        // Click empty corners and edge padding outside the icon and text.
         let targetSequence: [(tab: PreferencesTab, pointInRect: (CGRect) -> CGPoint)] = [
             (.saveAndExport, { CGPoint(x: $0.minX + 6, y: $0.minY + 6) }),
             (.hotkeys, { CGPoint(x: $0.maxX - 6, y: $0.minY + 6) }),
+            (.privacy, { CGPoint(x: $0.maxX - 6, y: $0.maxY - 6) }),
             (.advanced, { CGPoint(x: $0.minX + 6, y: $0.maxY - 6) }),
             (.general, { CGPoint(x: $0.maxX - 6, y: $0.maxY - 6) }),
             (.saveAndExport, { CGPoint(x: $0.minX + 8, y: $0.midY) }),
@@ -492,7 +574,7 @@ final class PreferencesAndPinnedTests: XCTestCase {
         hosting.sizingOptions = []
         window.contentViewController = hosting
         window.setContentSize(NSSize(width: 120, height: 70))
-        window.alphaValue = 0.0
+        UIRuntimeEnvironment.isolateTestWindow(window)
         window.orderBack(nil)
         defer {
             window.orderOut(nil)
@@ -579,8 +661,7 @@ final class PreferencesAndPinnedTests: XCTestCase {
 
         let window = try XCTUnwrap(controller.window)
         let contentView = try XCTUnwrap(window.contentView)
-        window.alphaValue = 0.0
-        window.orderBack(nil)
+        UIRuntimeEnvironment.isolateTestWindow(window)
         window.layoutIfNeeded()
         contentView.layoutSubtreeIfNeeded()
         window.displayIfNeeded()
@@ -628,8 +709,7 @@ final class PreferencesAndPinnedTests: XCTestCase {
 
         let window = try XCTUnwrap(controller.window as? PreferencesWindow)
         let contentView = try XCTUnwrap(window.contentView)
-        window.alphaValue = 0.0
-        window.orderBack(nil)
+        UIRuntimeEnvironment.isolateTestWindow(window)
         window.layoutIfNeeded()
         contentView.layoutSubtreeIfNeeded()
         window.displayIfNeeded()
@@ -743,10 +823,27 @@ final class PreferencesAndPinnedTests: XCTestCase {
         let stopRecording = viewModel.matchingSearchItems(for: "停止录屏")
         XCTAssertTrue(stopRecording.contains { $0.id == "hotkey.stopRecording" })
 
+        let keywordMatches = viewModel.matchingSearchItems(for: "敏感词")
+        let keywords = try XCTUnwrap(keywordMatches.first { $0.id == "privacy.keywords.editor" })
+        XCTAssertEqual(keywords.tab, .privacy)
+        viewModel.focusSearchItem(keywords)
+        XCTAssertEqual(viewModel.selectedTab, .privacy)
+        XCTAssertEqual(viewModel.focusedSectionID, "privacy.keywords")
+        XCTAssertEqual(viewModel.focusedPreferenceID, keywords.id)
+        XCTAssertTrue(viewModel.matchingSearchItems(for: "正则").contains { $0.id == "privacy.rules.add" })
+        XCTAssertTrue(viewModel.matchingSearchItems(for: "打码").contains { $0.id == "privacy.redaction.auto_on_capture" })
+
         viewModel.selectedTab = .advanced
         XCTAssertNil(viewModel.focusedPreferenceID)
 
         let ids = viewModel.searchItems.map(\.id)
+        XCTAssertFalse(ids.contains { $0.hasPrefix("advanced.redaction.") })
+        let privacyIDs = viewModel.searchItems.filter { $0.tab == .privacy }.map(\.id)
+        let expected = [
+            "privacy.redaction.auto_on_capture", "privacy.redaction.mode", "privacy.rules.add",
+            "privacy.rules.list", "privacy.keywords.editor", "privacy.keywords.apply"
+        ] + SensitiveEntityKind.allCases.map { "privacy.redaction.\($0.rawValue)" }
+        XCTAssertEqual(Set(privacyIDs), Set(expected))
         XCTAssertEqual(Set(ids).count, ids.count, "Search anchors must be unique")
     }
 }

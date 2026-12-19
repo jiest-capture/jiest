@@ -379,15 +379,11 @@ public struct OCRRedactionGateway: Sendable {
         }
     }
 
-    /// Ensures editable sidecars never persist unredacted base pixels when the user applied blur/mosaic/erase.
     public static func selectSafeSidecarBaseImage(
         for document: ScreenshotDocument,
         renderedImage: CGImage?
-    ) -> (image: CGImage, strippedRedactionAnnotations: Bool) {
-        if hasRedactionAnnotations(in: document), let renderedImage {
-            return (renderedImage, true)
-        }
-        return (document.baseImage, false)
+    ) throws -> (image: CGImage, strippedRedactionAnnotations: Bool) {
+        try requireSafeSidecarBaseImage(for: document, renderedImage: renderedImage)
     }
 
     /// Strict sidecar enforcement: refuses to persist unredacted base pixels when conceal annotations exist
@@ -396,6 +392,7 @@ public struct OCRRedactionGateway: Sendable {
         for document: ScreenshotDocument,
         renderedImage: CGImage?
     ) throws -> (image: CGImage, strippedRedactionAnnotations: Bool) {
+        try document.requireOutputReady()
         if hasRedactionAnnotations(in: document) {
             guard let renderedImage else {
                 throw JiestError.fileWriteFailed(

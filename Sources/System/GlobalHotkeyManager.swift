@@ -139,6 +139,7 @@ public final class LiveCarbonHotKeyBackend: CarbonHotKeyBackend {
         hotKeyID: UInt32,
         signature: OSType
     ) -> (status: OSStatus, token: UInt64?) {
+        guard !UIRuntimeEnvironment.isUnitTestHost else { return (OSStatus(eventNotHandledErr), nil) }
         let carbonID = EventHotKeyID(signature: signature, id: hotKeyID)
         var hotKeyRef: EventHotKeyRef?
         let status = RegisterEventHotKey(

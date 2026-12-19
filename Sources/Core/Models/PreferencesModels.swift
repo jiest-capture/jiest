@@ -130,6 +130,7 @@ public enum PreferencesTab: String, Sendable, Codable, CaseIterable, Hashable {
     case editor
     case saveAndExport
     case hotkeys
+    case privacy
     case advanced
 
     public var displayName: String {
@@ -140,6 +141,7 @@ public enum PreferencesTab: String, Sendable, Codable, CaseIterable, Hashable {
         case .editor: return L10n.tr("preferences.tab.editor")
         case .saveAndExport: return L10n.tr("preferences.tab.save_export")
         case .hotkeys: return L10n.tr("preferences.tab.hotkeys")
+        case .privacy: return L10n.tr("preferences.tab.privacy")
         case .advanced: return L10n.tr("preferences.tab.advanced")
         }
     }
@@ -152,6 +154,7 @@ public enum PreferencesTab: String, Sendable, Codable, CaseIterable, Hashable {
         case .editor: return "pencil.and.outline"
         case .saveAndExport: return "square.and.arrow.down"
         case .hotkeys: return "keyboard"
+        case .privacy: return "eye.slash"
         case .advanced: return "slider.horizontal.3"
         }
     }
@@ -221,11 +224,45 @@ public enum DownscaleRetinaPolicy: String, Sendable, Codable, CaseIterable, Hash
 
 /// User-defined regex rule for custom privacy redaction.
 public struct CustomRedactionRule: Sendable, Codable, Identifiable, Equatable, Hashable {
+    public static let maxNameLength = 40
+    public static let maxPatternLength = 512
+
     public let id: UUID
     public var name: String
     public var pattern: String
     public var isEnabled: Bool
     public var isCaseInsensitive: Bool
+
+    public var effectivePattern: String {
+        let trimmed = pattern.trimmingCharacters(in: .whitespacesAndNewlines)
+        return isCaseInsensitive && !trimmed.isEmpty ? "(?i)" + trimmed : trimmed
+    }
+
+    public var patternValidationError: String? {
+        let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedPattern = pattern.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedName.isEmpty else {
+            return L10n.tr("preferences.privacy.rules.error.empty_name")
+        }
+        guard !trimmedPattern.isEmpty else {
+            return L10n.tr("preferences.privacy.rules.error.empty_pattern")
+        }
+        guard trimmedPattern.count <= Self.maxPatternLength else {
+            return L10n.tr("preferences.privacy.rules.error.too_long", Self.maxPatternLength)
+        }
+        guard trimmedName.count <= Self.maxNameLength else {
+            return L10n.tr("preferences.privacy.rules.error.too_long", Self.maxNameLength)
+        }
+        do {
+            let regex = try NSRegularExpression(pattern: effectivePattern)
+            if regex.firstMatch(in: "", range: NSRange(location: 0, length: 0)) != nil {
+                return L10n.tr("preferences.privacy.rules.error.empty_match")
+            }
+            return nil
+        } catch {
+            return L10n.tr("preferences.privacy.rules.error.invalid_pattern", error.localizedDescription)
+        }
+    }
 
     private enum CodingKeys: String, CodingKey {
         case id
@@ -531,6 +568,7 @@ public struct AppPreferences: Sendable, Codable, Equatable {
     public var enableCoreSpotlightIndexing: Bool
     public var enableSemanticVisualIndexing: Bool
     public var customRedactionRules: [CustomRedactionRule]
+    public var customSensitiveKeywords: [String]
     public var libraryAutoCleanupDays: Int
     public var libraryMaxDiskMB: Int
 
@@ -602,6 +640,7 @@ public struct AppPreferences: Sendable, Codable, Equatable {
         case enableCoreSpotlightIndexing
         case enableSemanticVisualIndexing
         case customRedactionRules
+        case customSensitiveKeywords
         case libraryAutoCleanupDays
         case libraryMaxDiskMB
         case quickPreviewAutoDismissSeconds
@@ -675,6 +714,7 @@ public struct AppPreferences: Sendable, Codable, Equatable {
         enableCoreSpotlightIndexing: Bool = true,
         enableSemanticVisualIndexing: Bool = true,
         customRedactionRules: [CustomRedactionRule] = [],
+        customSensitiveKeywords: [String] = [],
         libraryAutoCleanupDays: Int = 0,
         libraryMaxDiskMB: Int = 0,
         quickPreviewAutoDismissSeconds: Double = 12.0,
@@ -739,6 +779,7 @@ public struct AppPreferences: Sendable, Codable, Equatable {
         self.enableCoreSpotlightIndexing = enableCoreSpotlightIndexing
         self.enableSemanticVisualIndexing = enableSemanticVisualIndexing
         self.customRedactionRules = customRedactionRules
+        self.customSensitiveKeywords = customSensitiveKeywords
         self.libraryAutoCleanupDays = max(0, libraryAutoCleanupDays)
         self.libraryMaxDiskMB = max(0, libraryMaxDiskMB)
         self.quickPreviewAutoDismissSeconds = max(0.0, quickPreviewAutoDismissSeconds)
@@ -832,6 +873,7 @@ public struct AppPreferences: Sendable, Codable, Equatable {
             enableCoreSpotlightIndexing: try container.decodeIfPresent(Bool.self, forKey: .enableCoreSpotlightIndexing) ?? defaults.enableCoreSpotlightIndexing,
             enableSemanticVisualIndexing: try container.decodeIfPresent(Bool.self, forKey: .enableSemanticVisualIndexing) ?? defaults.enableSemanticVisualIndexing,
             customRedactionRules: try container.decodeIfPresent([CustomRedactionRule].self, forKey: .customRedactionRules) ?? defaults.customRedactionRules,
+            customSensitiveKeywords: try container.decodeIfPresent([String].self, forKey: .customSensitiveKeywords) ?? defaults.customSensitiveKeywords,
             libraryAutoCleanupDays: try container.decodeIfPresent(Int.self, forKey: .libraryAutoCleanupDays) ?? defaults.libraryAutoCleanupDays,
             libraryMaxDiskMB: try container.decodeIfPresent(Int.self, forKey: .libraryMaxDiskMB) ?? defaults.libraryMaxDiskMB,
             quickPreviewAutoDismissSeconds: try container.decodeIfPresent(Double.self, forKey: .quickPreviewAutoDismissSeconds) ?? defaults.quickPreviewAutoDismissSeconds,

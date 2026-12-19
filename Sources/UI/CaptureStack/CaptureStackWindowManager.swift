@@ -396,7 +396,9 @@ public final class CaptureStackWindowManager: CaptureStackManaging {
         if let existingIdx = viewModel.items.firstIndex(where: { $0.id == document.id }) {
             viewModel.items[existingIdx].document = document
             viewModel.items[existingIdx].revision += 1
-            materializedCache.removeValue(forKey: document.id)
+            if let stale = materializedCache.removeValue(forKey: document.id) {
+                try? fileManager.removeItem(at: stale.fileURL)
+            }
             refreshThumbnail(for: document)
             viewModel.selectedItemID = document.id
             ensureFloatingPanelPresentedAtTopLeft()
@@ -534,8 +536,7 @@ public final class CaptureStackWindowManager: CaptureStackManaging {
 
     public func composeCollageAndOpenEditor(layout: CollageLayout) {
         syncActiveEditorDocumentIfStaged()
-        let images = viewModel.items.map { renderFullDocument($0.document) }
-        guard images.count >= 2 else {
+        guard viewModel.items.count >= 2 else {
             coordinator?.uiServices.editorWindows.showHUDNotification(
                 title: L10n.tr("hud.stack_collage_min_items"),
                 subtitle: nil,
@@ -547,6 +548,7 @@ public final class CaptureStackWindowManager: CaptureStackManaging {
         }
 
         do {
+            let images = try viewModel.items.map { try renderFullDocument($0.document) }
             let config = CollageConfig(layout: layout)
             let composed = try CollageCompositor.compose(images: images, config: config)
             let scale = viewModel.items.first?.document.scaleFactor ?? 2.0
@@ -615,7 +617,10 @@ public final class CaptureStackWindowManager: CaptureStackManaging {
         for item in itemsSnapshot {
             if Task.isCancelled { break }
             do {
-                let rendered = renderFullDocument(item.document)
+                guard viewModel.items.contains(where: { $0.id == item.id && $0.revision == item.revision }) else {
+                    throw JiestError.imageProcessingFailed(L10n.tr("redact.output_changed"))
+                }
+                let rendered = try renderFullDocument(item.document)
                 let encoded = try tools.imageEncoding.encode(
                     rendered,
                     format: prefs.saveFormat,
@@ -699,6 +704,7 @@ public final class CaptureStackWindowManager: CaptureStackManaging {
         var usedFilenames = Set<String>()
 
         for item in viewModel.items {
+            try item.document.requireOutputReady()
             if let cached = materializedCache[item.id],
                cached.revision == item.revision,
                fileManager.fileExists(atPath: cached.fileURL.path) {
@@ -707,7 +713,7 @@ public final class CaptureStackWindowManager: CaptureStackManaging {
                 continue
             }
 
-            let rendered = renderFullDocument(item.document)
+            let rendered = try renderFullDocument(item.document)
             let encoded = try tools.imageEncoding.encode(
                 rendered,
                 format: dragRequestedFormat,
@@ -765,7 +771,7 @@ public final class CaptureStackWindowManager: CaptureStackManaging {
         savedURLs.reserveCapacity(viewModel.items.count)
 
         for item in viewModel.items {
-            let rendered = renderFullDocument(item.document)
+            let rendered = try renderFullDocument(item.document)
             let requestedFormat = prefs.saveFormat
             let encoded = try tools.imageEncoding.encode(
                 rendered,
@@ -1172,19 +1178,18 @@ public final class CaptureStackWindowManager: CaptureStackManaging {
         }
     }
 
-    private func renderFullDocument(_ document: ScreenshotDocument) -> CGImage {
-        if let rendered = try? canvas.renderer.renderDocument(
-            document,
-            includeBackdrop: document.backdrop.isEnabled,
-            downscaleTo1x: false
-        ) {
-            return rendered
-        }
-        return document.baseImage
+    private func renderFullDocument(_ document: ScreenshotDocument) throws -> CGImage {
+        try document.requireOutputReady()
+        return try canvas.renderer.renderDocument(
+            document, includeBackdrop: document.backdrop.isEnabled, downscaleTo1x: false
+        )
     }
 
     private func refreshThumbnail(for document: ScreenshotDocument) {
-        let composite = renderFullDocument(document)
+        guard let composite = try? renderFullDocument(document) else {
+            viewModel.thumbnails.removeValue(forKey: document.id)
+            return
+        }
         let thumbCG = canvas.renderer.renderThumbnail(for: composite, maxPixelDimension: 420) ?? composite
         let nsImage = NSImage(
             cgImage: thumbCG,

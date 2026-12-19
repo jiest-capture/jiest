@@ -493,7 +493,7 @@ struct EditorTopToolbarView: View {
                 viewModel.pinCurrentImage()
             }
 
-            toolbarButton(systemImage: "doc.on.clipboard", tooltip: L10n.tr("editor.toolbar.copy_help")) {
+            toolbarButton(systemImage: "doc.on.clipboard", tooltip: L10n.tr("main_menu.file.copy_image") + " (⇧⌘C)") {
                 viewModel.copyImage()
             }
 

@@ -444,7 +444,9 @@ final class AppDelegateAndCoordinatorFixesTests: XCTestCase {
         capture: (any ScreenCaptureServicing)? = nil,
         utilities: (any ScreenUtilityServicing)? = nil,
         editor: SpyEditorWindowManager,
-        exportClipboard: (any ExportAndClipboardServicing)? = nil
+        exportClipboard: (any ExportAndClipboardServicing)? = nil,
+        renderer: (any CanvasRendering)? = nil,
+        pins: (any PinnedWindowManaging)? = nil
     ) -> AppCoordinator {
         let baseCapture = CaptureModule.makeServices(preferencesStore: store)
         let captureServices = CaptureModuleServices(
@@ -452,22 +454,26 @@ final class AppDelegateAndCoordinatorFixesTests: XCTestCase {
             scrollingCapture: baseCapture.scrollingCapture,
             screenUtilities: utilities ?? baseCapture.screenUtilities
         )
-        let canvasServices = CanvasModule.makeServices(preferencesStore: store, tools: tools)
+        let baseCanvas = CanvasModule.makeServices(preferencesStore: store, tools: tools)
+        let canvasServices = CanvasModuleServices(
+            renderer: renderer ?? baseCanvas.renderer, sessionProvider: baseCanvas.sessionProvider
+        )
         let baseSystem = SystemModule.makeServices(preferencesStore: store, tools: tools)
         let systemServices = SystemModuleServices(
             hotkeys: baseSystem.hotkeys,
             exportClipboard: exportClipboard ?? baseSystem.exportClipboard,
             s3Upload: baseSystem.s3Upload,
             sessionHistory: baseSystem.sessionHistory,
-            library: baseSystem.library,
+            library: CaptureLibrarySpy(unsavedDirectory: tempDir),
             urlRouter: baseSystem.urlRouter,
-            launchAtLogin: baseSystem.launchAtLogin
+            launchAtLogin: baseSystem.launchAtLogin,
+            automationRuleEngine: AutomationRuleEngine(rulesFileURL: tempDir.appendingPathComponent("rules.json"))
         )
         let baseUI = UIModule.makeServices(preferencesStore: store, canvas: canvasServices, tools: tools, system: systemServices)
         let uiServices = UIModuleServices(
             menuBar: baseUI.menuBar,
             editorWindows: editor,
-            pinnedWindows: baseUI.pinnedWindows
+            pinnedWindows: pins ?? baseUI.pinnedWindows
         )
         return AppCoordinator(
             preferencesStore: store,
@@ -490,6 +496,7 @@ private final class SpyEditorWindowManager: EditorWindowManaging {
     var hiddenTransitions: [Bool] = []
     var permissionSheetCalls: [(screenRecording: Bool, accessibility: Bool)] = []
     var hudNotifications: [(title: String, subtitle: String?, actionTitle: String?)] = []
+    var hudAction: (@MainActor () -> Void)?
 
     func configure(coordinator: any AppCoordinating) { _ = coordinator }
     func openEditor(for result: CaptureResult) { openedDocuments.append(ScreenshotDocument(captureResult: result)) }
@@ -508,7 +515,7 @@ private final class SpyEditorWindowManager: EditorWindowManaging {
         actionTitle: String?,
         onAction: (@MainActor () -> Void)?
     ) {
-        _ = (systemImage, onAction)
+        hudAction = onAction
         hudNotifications.append((title, subtitle, actionTitle))
     }
 
@@ -575,6 +582,8 @@ private struct StubOCRWithQRAndCaption: OCRServicing {
 private final class SpyExportAndClipboardService: ExportAndClipboardServicing {
     private let backing: ExportAndClipboardService
     var copiedImages: [(width: Int, height: Int, scaleFactor: CGFloat)] = []
+    var savedURLs: [URL] = []
+    var copiedText: [String] = []
 
     init(backing: ExportAndClipboardService) {
         self.backing = backing
@@ -586,6 +595,7 @@ private final class SpyExportAndClipboardService: ExportAndClipboardServicing {
     }
 
     func copyTextToClipboard(_ text: String) {
+        copiedText.append(text)
         backing.copyTextToClipboard(text)
     }
 
@@ -603,7 +613,9 @@ private final class SpyExportAndClipboardService: ExportAndClipboardServicing {
         preferences: AppPreferences,
         customURL: URL?
     ) throws -> URL {
-        try backing.saveImage(image, metadata: metadata, preferences: preferences, customURL: customURL)
+        let url = try backing.saveImage(image, metadata: metadata, preferences: preferences, customURL: customURL)
+        savedURLs.append(url)
+        return url
     }
 
     func presentSaveAsPanel(
@@ -633,5 +645,556 @@ private final class SpyExportAndClipboardService: ExportAndClipboardServicing {
 
     func presentShareSheet(for image: CGImage, fileURL: URL?, relativeTo view: NSView?) {
         backing.presentShareSheet(for: image, fileURL: fileURL, relativeTo: view)
+    }
+}
+
+@MainActor
+private final class PrivacyScannerSpy: OCRServicing {
+    var failure: JiestError?
+    var regions: [SensitiveRegion] = []
+    var inspected: [CGImage] = []
+    var recognized: [CGImage] = []
+    var receivedPatterns: [[String]] = []
+    var receivedKeywords: [[String]] = []
+
+    func detectSensitiveRegions(
+        in image: CGImage, config: AutoRedactionConfig, primaryLanguage: String
+    ) async throws -> [SensitiveRegion] {
+        try await detectSensitiveRegions(
+            in: image, config: config, primaryLanguage: primaryLanguage, customRegexPatterns: [], customKeywords: []
+        )
+    }
+
+    func detectSensitiveRegions(
+        in image: CGImage, config: AutoRedactionConfig, primaryLanguage: String,
+        customRegexPatterns: [String], customKeywords: [String]
+    ) async throws -> [SensitiveRegion] {
+        inspected.append(image)
+        receivedPatterns.append(customRegexPatterns)
+        receivedKeywords.append(customKeywords)
+        if let failure { throw failure }
+        return regions
+    }
+
+    func recognizeText(
+        in image: CGImage, regionOfInterest: CGRect?, primaryLanguage: String,
+        removeLineBreaks: Bool, detectQRCodes: Bool
+    ) async throws -> OCRResult {
+        recognized.append(image)
+        return OCRResult(fullText: "recognized", blocks: [], qrCodes: [], languages: ["en-US"])
+    }
+
+    func detectQRCodes(in image: CGImage, regionOfInterest: CGRect?) async throws -> [QRCodePayload] { [] }
+    nonisolated func supportedLanguages() -> [String] { ["en-US"] }
+}
+
+@MainActor
+private final class CapturePinsSpy: PinnedWindowManaging {
+    var pinnedWindowIDs: [UUID] = []
+    var lastPinnedImage: CGImage?
+    var arePinnedWindowsVisible: Bool { !pinnedWindowIDs.isEmpty }
+    func configure(coordinator: any AppCoordinating) {}
+    func pinImage(_ image: CGImage, scaleFactor: CGFloat, initialFrame: CGRect?, title: String?) -> UUID {
+        let id = UUID()
+        lastPinnedImage = image
+        pinnedWindowIDs.append(id)
+        return id
+    }
+    func closePinnedWindow(id: UUID) { pinnedWindowIDs.removeAll { $0 == id } }
+    func closeAllPinnedWindows() { pinnedWindowIDs.removeAll() }
+    func togglePinnedWindowsVisibility() {}
+}
+
+private struct BrokenCaptureRenderer: CanvasRendering {
+    func renderDocument(_ document: ScreenshotDocument, includeBackdrop: Bool, downscaleTo1x: Bool) throws -> CGImage {
+        throw JiestError.imageProcessingFailed("Injected failure")
+    }
+    func renderAnnotations(on baseImage: CGImage, annotations: [Annotation], scaleFactor: CGFloat) throws -> CGImage {
+        throw JiestError.imageProcessingFailed("Injected failure")
+    }
+    func renderBackdrop(around image: CGImage, backdrop: BackdropConfig, scaleFactor: CGFloat) throws -> CGImage {
+        throw JiestError.imageProcessingFailed("Injected failure")
+    }
+    func renderThumbnail(for image: CGImage, maxPixelDimension: Int) -> CGImage? { nil }
+    func computeExtendedCanvasInsets(for document: ScreenshotDocument) -> ExtendedCanvasInsets { .zero }
+}
+
+extension AppDelegateAndCoordinatorFixesTests {
+    private func toolsWithScanner(_ scanner: PrivacyScannerSpy, store: PreferencesStore) -> ToolsModuleServices {
+        let tools = ToolsModule.makeServices(preferencesStore: store)
+        return ToolsModuleServices(ocr: scanner, imageProcessing: tools.imageProcessing, imageEncoding: tools.imageEncoding)
+    }
+
+    private func waitForResult(timeout: Duration = .seconds(1), line: UInt = #line, _ ready: () -> Bool) async throws {
+        let deadline = ContinuousClock.now + timeout
+        while ContinuousClock.now < deadline {
+            if ready() { return }
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        XCTFail("Timed out waiting for result", line: line)
+    }
+
+    func testAreaToolbarPerformsOnlyTheSelectedActionEvenWithAutomation() async throws {
+        let store = PreferencesStore(userDefaults: defaults)
+        store.update {
+            $0.saveFolderPath = tempDir.path
+            $0.saveEditableSidecar = false
+            $0.afterCaptureActions = [.copy, .save, .pin, .show]
+        }
+        let scanner = PrivacyScannerSpy()
+        let tools = toolsWithScanner(scanner, store: store)
+        let pasteboard = NSPasteboard.withUniqueName()
+        defer { pasteboard.releaseGlobally() }
+        let output = SpyExportAndClipboardService(backing: ExportAndClipboardService(
+            imageEncoding: tools.imageEncoding, imageProcessing: tools.imageProcessing, pasteboard: pasteboard
+        ))
+        let pins = CapturePinsSpy()
+        let editor = SpyEditorWindowManager()
+        let coordinator = makeTestCoordinator(store: store, tools: tools, editor: editor, exportClipboard: output, pins: pins)
+        coordinator.start(isUnitTestHost: true)
+        coordinator.systemServices.automationRuleEngine.saveRules([
+            CaptureAutomationRule(name: "Extra actions", actions: [.copyToClipboard, .pinToScreen])
+        ])
+        let base = makeTestImage(width: 240, height: 160)
+        for action in AreaQuickAction.allCases {
+            let result = try ScreenCaptureService.areaResult(
+                image: base, selection: CGRect(x: 80, y: 70, width: 120, height: 80),
+                metadata: CaptureMetadata(mode: .area, backingScaleFactor: 2), shape: .rectangle, lasso: [],
+                strokes: [.init(tool: .arrow, start: CGPoint(x: 20, y: 30), end: CGPoint(x: 90, y: 60))],
+                action: action
+            )
+            let history = coordinator.systemServices.sessionHistory
+            let previousCount = history.allDocuments().count
+            let before = [output.copiedImages.count, output.savedURLs.count, pins.pinnedWindowIDs.count,
+                          output.copiedText.count, editor.openedDocuments.count]
+            coordinator.handleCaptureCompletion(result)
+            if action == .ocr { try await waitForResult { !output.copiedText.isEmpty } }
+            let after = [output.copiedImages.count, output.savedURLs.count, pins.pinnedWindowIDs.count,
+                         output.copiedText.count, editor.openedDocuments.count]
+            let expected = [AreaQuickAction.copy, .save, .pin, .ocr, .edit].map { action == $0 ? 1 : 0 }
+            XCTAssertEqual(zip(after, before).map(-), expected, action.rawValue)
+            XCTAssertEqual(history.allDocuments().count, previousCount + ([.ocr, .cancel].contains(action) ? 0 : 1))
+            XCTAssertTrue(editor.shownThumbnails.isEmpty)
+        }
+        XCTAssertEqual(output.copiedText, ["recognized"])
+        XCTAssertFalse(try XCTUnwrap(scanner.recognized.first) === base)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: try XCTUnwrap(output.savedURLs.first).path))
+        let doc = try XCTUnwrap(editor.openedDocuments.first)
+        XCTAssertTrue(doc.baseImage === base)
+        let arrow = try XCTUnwrap(doc.annotations.first)
+        let session = coordinator.canvasServices.sessionProvider.makeSession(
+            for: doc, defaultStyle: .init(), measurementUnit: .pixels, snapToObjects: false, tools: tools
+        )
+        session.selectedAnnotationID = arrow.id
+        session.nudgeSelectionOrAnnotation(dx: 10, dy: 0)
+        XCTAssertNotEqual(session.document.annotations.first?.kind, arrow.kind)
+        XCTAssertTrue(session.document.baseImage === base)
+    }
+
+    func testTimedOutScrollOnlyOpensCompleteFramesForReview() throws {
+        let store = PreferencesStore(userDefaults: defaults)
+        store.update {
+            $0.afterCaptureActions = [.save, .copy, .pin, .thumbnail]
+            $0.confirmationStyle = .none
+        }
+        let tools = ToolsModule.makeServices(preferencesStore: store)
+        let clipboard = EditorClipboardSpy()
+        let pins = CapturePinsSpy()
+        let editor = SpyEditorWindowManager()
+        let coordinator = makeTestCoordinator(
+            store: store, tools: tools, editor: editor, exportClipboard: clipboard, pins: pins
+        )
+        coordinator.start(isUnitTestHost: true)
+        coordinator.systemServices.automationRuleEngine.saveRules([
+            CaptureAutomationRule(name: "Share", actions: [.copyToClipboard, .pinToScreen])
+        ])
+        var result = CaptureResult(image: makeTestImage(), metadata: CaptureMetadata(
+            mode: .scrollingDown, isScrollingCapture: true
+        ))
+        result.scrollingTimedOut = true
+        for needsReview in [false, true] {
+            store.update { $0.autoRedactionConfig.autoRedactOnCapture = needsReview }
+            coordinator.handleCaptureCompletion(result, overridePostActions: [.pin, .copy, .save])
+            let doc = try XCTUnwrap(editor.openedDocuments.last)
+            XCTAssertTrue(doc.baseImage === result.image)
+            XCTAssertTrue(doc.isDirty)
+            XCTAssertEqual(doc.outputBlocked, needsReview)
+            XCTAssertEqual(editor.hudNotifications.last?.title, L10n.tr("scrolling.timeout_partial"))
+        }
+        XCTAssertEqual(editor.openedDocuments.count, 2)
+        XCTAssertTrue(editor.shownThumbnails.isEmpty)
+        XCTAssertEqual(clipboard.copyAttempts, 0)
+        XCTAssertTrue(pins.pinnedWindowIDs.isEmpty)
+        XCTAssertNil(coordinator.lastCaptureResult)
+    }
+
+    func testCustomRedactionInputsReachCapturePreviewAndEditorAndRescanOpenPopover() async throws {
+        let store = PreferencesStore(userDefaults: defaults)
+        let keywords = ["Project, Orion", "内部"]
+        store.update {
+            $0.autoRedactionConfig.autoRedactOnCapture = true
+            $0.customRedactionRules = [
+                .init(name: "Ticket", pattern: #"  Order-\d+  "#),
+                .init(name: "Disabled", pattern: "(", isEnabled: false),
+                .init(name: "Blank", pattern: "  ")
+            ]
+            $0.customSensitiveKeywords = keywords
+        }
+        let scanner = PrivacyScannerSpy()
+        scanner.regions = [.init(kind: .apiKey, imageBoundingBox: CGRect(x: 5, y: 6, width: 18, height: 12))]
+        let tools = toolsWithScanner(scanner, store: store)
+        let clipboard = EditorClipboardSpy()
+        let coordinator = makeTestCoordinator(
+            store: store, tools: tools, editor: SpyEditorWindowManager(), exportClipboard: clipboard
+        )
+        coordinator.start(isUnitTestHost: true)
+        let image = makeTestImage()
+        coordinator.handleCaptureCompletion(CaptureResult(image: image, quickAction: .copy))
+        try await waitForResult { clipboard.copyAttempts == 1 }
+
+        let preview = QuickPreviewWindowController(
+            result: CaptureResult(image: image), preferencesStore: store,
+            system: coordinator.systemServices, coordinator: coordinator
+        )
+        defer { preview.dismiss() }
+        preview.performQuickRedact()
+        try await waitForResult { preview.captureResult?.image !== image }
+        XCTAssertNotNil(preview.captureResult)
+
+        let canvas = coordinator.canvasServices
+        let session = canvas.sessionProvider.makeSession(
+            for: ScreenshotDocument(baseImage: image, scaleFactor: 1),
+            defaultStyle: .init(), measurementUnit: .pixels, snapToObjects: false, tools: tools
+        )
+        let vm = EditorViewModel(session: session, preferencesStore: store, canvas: canvas, tools: tools,
+                                 system: coordinator.systemServices, coordinator: coordinator)
+        vm.presentAutoRedactPopover()
+        try await waitForResult { !vm.isScanningRedaction }
+        let patterns = [#"(?i)Order-\d+"#]
+        XCTAssertEqual(scanner.receivedPatterns, Array(repeating: patterns, count: 3))
+        XCTAssertEqual(scanner.receivedKeywords, Array(repeating: keywords, count: 3))
+        XCTAssertEqual(vm.selectedRedactionRegions.first?.kind, .apiKey)
+
+        store.update { $0.customSensitiveKeywords = ["New"] }
+        try await waitForResult { scanner.inspected.count == 4 && !vm.isScanningRedaction }
+        XCTAssertEqual(scanner.receivedPatterns.last, patterns)
+        XCTAssertEqual(scanner.receivedKeywords.last, ["New"])
+
+        store.update { $0.customRedactionRules[0].isCaseInsensitive = false }
+        try await waitForResult { scanner.inspected.count == 5 && !vm.isScanningRedaction }
+        XCTAssertEqual(scanner.receivedPatterns.last, [#"Order-\d+"#])
+        XCTAssertEqual(scanner.receivedKeywords.last, ["New"])
+
+        vm.toggleAutoRedactPopover()
+        store.update { $0.customSensitiveKeywords = [] }
+        try await waitForResult { vm.selectedRedactionRegions.isEmpty && !vm.isScanningRedaction }
+        XCTAssertEqual(scanner.inspected.count, 5)
+    }
+
+    private func assertUndoableMasks(
+        in doc: ScreenshotDocument, original: CaptureResult, count: Int, coordinator: AppCoordinator
+    ) {
+        XCTAssertEqual(doc.id, original.id)
+        XCTAssertTrue(doc.baseImage === original.image)
+        XCTAssertFalse(doc.outputBlocked)
+        let added = doc.annotations.dropFirst(original.initialAnnotations.count)
+        XCTAssertEqual(added.count, count)
+        for annotation in added {
+            guard case .conceal = annotation.kind else { return XCTFail("Missing conceal annotation") }
+        }
+        let session = coordinator.canvasServices.sessionProvider.makeSession(
+            for: doc, defaultStyle: .init(), measurementUnit: .pixels,
+            snapToObjects: false, tools: coordinator.toolsServices
+        )
+        XCTAssertTrue(session.canUndo)
+        session.undo()
+        XCTAssertEqual(session.document.annotations, original.initialAnnotations)
+        XCTAssertTrue(session.document.outputBlocked)
+        XCTAssertTrue(session.canRedo)
+        session.redo()
+        XCTAssertEqual(session.document.annotations, doc.annotations)
+        XCTAssertFalse(session.document.outputBlocked)
+    }
+
+    func testCustomMatchesAreBurnedIntoCapturePixelsAndUndoableWhenReopened() async throws {
+        let store = PreferencesStore(userDefaults: defaults)
+        store.update {
+            $0.primaryOCRLanguage = "en-US"
+            $0.autoRedactionConfig = AutoRedactionConfig(autoRedactOnCapture: true, enabledKinds: [])
+            $0.customRedactionRules = [.init(name: "Project", pattern: "proj[a-z]+")]
+            $0.customSensitiveKeywords = ["secret"]
+        }
+        let image = ToolsTestFixtures.makeCoreTextImage(
+            width: 640, height: 300, lines: [
+                ("PROJECT", CGPoint(x: 40, y: 35), 40, .black),
+                ("SECRET", CGPoint(x: 40, y: 125), 40, .black),
+                ("PUBLIC", CGPoint(x: 40, y: 215), 40, .black)
+            ]
+        )
+        let clipboard = EditorClipboardSpy()
+        let editor = SpyEditorWindowManager()
+        let coordinator = makeTestCoordinator(
+            store: store, tools: ToolsModule.makeServices(preferencesStore: store),
+            editor: editor, exportClipboard: clipboard
+        )
+        coordinator.start(isUnitTestHost: true)
+        let original = CaptureResult(image: image, initialAnnotations: [
+            Annotation(kind: .rectangle(rect: CGRect(x: 410, y: 90, width: 150, height: 65))),
+            Annotation(kind: .conceal(rect: CGRect(x: 440, y: 200, width: 66, height: 32),
+                                      mode: .mosaic, shape: .rectangle, textBoxes: nil), zIndex: 1)
+        ])
+        coordinator.handleCaptureCompletion(original, overridePostActions: [.copy, .thumbnail])
+        try await waitForResult(timeout: .seconds(5)) { clipboard.copyAttempts > 0 }
+        let copy = try XCTUnwrap(clipboard.copiedImages.first)
+        XCTAssertTrue(copy === coordinator.lastCaptureResult?.image)
+        XCTAssertTrue(editor.openedDocuments.isEmpty)
+        XCTAssertEqual(editor.hudNotifications.map(\.title), [L10n.tr("hud.copied_to_clipboard")])
+        func change(at y: CGFloat) -> Double {
+            ToolsTestFixtures.meanAbsoluteError(
+                between: copy, and: image, in: CGRect(x: 30, y: y, width: 240, height: 55)
+            )
+        }
+        XCTAssertGreaterThan(change(at: 35), 5)
+        XCTAssertGreaterThan(change(at: 125), 5)
+        XCTAssertLessThan(change(at: 215), 1)
+        coordinator.bringEditorToFront()
+        let reopened = try XCTUnwrap(editor.openedDocuments.last)
+        assertUndoableMasks(in: reopened, original: original, count: 2, coordinator: coordinator)
+
+        let preview = QuickPreviewWindowController(
+            result: try XCTUnwrap(editor.shownThumbnails.first), preferencesStore: store,
+            system: coordinator.systemServices, coordinator: coordinator
+        )
+        preview.performEdit()
+        XCTAssertEqual(editor.openedDocuments.count, 2)
+        XCTAssertTrue(try XCTUnwrap(editor.openedDocuments.last).hasSameContent(as: reopened))
+    }
+
+    func testInvalidCustomPatternBlocksCaptureBeforeOCRAndOffersRetry() async throws {
+        let store = PreferencesStore(userDefaults: defaults)
+        store.update {
+            $0.autoRedactionConfig.autoRedactOnCapture = true
+            $0.customRedactionRules = [.init(name: "Imported", pattern: "(")]
+            $0.afterCaptureActions = [.copy, .pin]
+        }
+        let scanner = PrivacyScannerSpy()
+        let clipboard = EditorClipboardSpy()
+        let pins = CapturePinsSpy()
+        let editor = SpyEditorWindowManager()
+        let coordinator = makeTestCoordinator(
+            store: store, tools: toolsWithScanner(scanner, store: store),
+            editor: editor, exportClipboard: clipboard, pins: pins
+        )
+        coordinator.start(isUnitTestHost: true)
+        coordinator.handleCaptureCompletion(CaptureResult(image: makeTestImage()))
+        try await waitForResult { editor.hudAction != nil }
+        XCTAssertEqual(editor.hudNotifications.last?.title, L10n.tr("redact.output_failed"))
+        XCTAssertEqual(editor.hudNotifications.last?.actionTitle, L10n.tr("hud.retry"))
+        XCTAssertTrue(scanner.inspected.isEmpty)
+        XCTAssertEqual(clipboard.copyAttempts, 0)
+        XCTAssertTrue(pins.pinnedWindowIDs.isEmpty)
+        XCTAssertNil(coordinator.lastCaptureResult)
+    }
+
+    func testAutomationBlocksOutputsOnFailureAndSilentlyRedactsBeforeRetryingActions() async throws {
+        let store = PreferencesStore(userDefaults: defaults)
+        let scanner = PrivacyScannerSpy()
+        scanner.failure = .ocrFailed("Failed to inspect")
+        let tools = toolsWithScanner(scanner, store: store)
+        let clipboard = EditorClipboardSpy()
+        let pins = CapturePinsSpy()
+        let editor = SpyEditorWindowManager()
+        let coordinator = makeTestCoordinator(store: store, tools: tools, editor: editor, exportClipboard: clipboard, pins: pins)
+        coordinator.start(isUnitTestHost: true)
+        coordinator.systemServices.automationRuleEngine.saveRules([
+            CaptureAutomationRule(name: "Check after copy", actions: [.copyToClipboard, .autoRedact, .pinToScreen])
+        ])
+        let result = CaptureResult(image: makeTestImage(), metadata: CaptureMetadata(mode: .area))
+        coordinator.handleCaptureCompletion(result, overridePostActions: [])
+        try await waitForResult { editor.hudAction != nil }
+        XCTAssertNil(coordinator.lastCaptureResult)
+        XCTAssertTrue(editor.openedDocuments.isEmpty)
+        XCTAssertEqual(clipboard.copyAttempts, 0)
+        XCTAssertTrue(pins.pinnedWindowIDs.isEmpty)
+        XCTAssertTrue(coordinator.systemServices.sessionHistory.allDocuments().isEmpty)
+
+        scanner.failure = nil
+        scanner.regions = [.init(kind: .email, imageBoundingBox: CGRect(x: 10, y: 10, width: 18, height: 12))]
+        try XCTUnwrap(editor.hudAction)()
+        try await waitForResult { clipboard.copyAttempts == 1 }
+        let rendered = try XCTUnwrap(coordinator.lastCaptureResult?.image)
+        XCTAssertFalse(rendered === result.image)
+        XCTAssertTrue(clipboard.copiedImages.first === rendered)
+        XCTAssertTrue(pins.lastPinnedImage === rendered)
+        XCTAssertEqual(pins.pinnedWindowIDs.count, 1)
+        XCTAssertEqual(scanner.inspected.count, 2)
+        XCTAssertEqual(editor.hudNotifications.map(\.title), [L10n.tr("redact.output_failed")])
+        XCTAssertTrue(editor.openedDocuments.isEmpty)
+    }
+
+    func testCaptureAndPreviewWithoutMatchesKeepPixelsAndStaySilent() async throws {
+        let store = PreferencesStore(userDefaults: defaults)
+        store.update { $0.autoRedactionConfig.autoRedactOnCapture = true }
+        let scanner = PrivacyScannerSpy()
+        let editor = SpyEditorWindowManager()
+        let coordinator = makeTestCoordinator(
+            store: store, tools: toolsWithScanner(scanner, store: store), editor: editor
+        )
+        coordinator.start(isUnitTestHost: true)
+        let result = CaptureResult(image: makeTestImage())
+        coordinator.handleCaptureCompletion(result, overridePostActions: [.thumbnail])
+        try await waitForResult { !editor.shownThumbnails.isEmpty }
+        let thumbnail = try XCTUnwrap(editor.shownThumbnails.first)
+        XCTAssertTrue(thumbnail.image === result.image)
+        XCTAssertEqual(scanner.inspected.count, 1)
+        let preview = QuickPreviewWindowController(
+            result: thumbnail, preferencesStore: store, system: coordinator.systemServices, coordinator: coordinator
+        )
+        defer { preview.dismiss() }
+        preview.performQuickRedact()
+        try await waitForResult { scanner.inspected.count == 2 }
+        XCTAssertTrue(preview.captureResult?.image === result.image)
+        XCTAssertTrue(editor.hudNotifications.isEmpty)
+        XCTAssertTrue(editor.openedDocuments.isEmpty)
+    }
+
+    func testPreviewRedactionFailureTransfersToBlockedEditorAndSuccessPreservesUndo() async throws {
+        let store = PreferencesStore(userDefaults: defaults)
+        let scanner = PrivacyScannerSpy()
+        let tools = toolsWithScanner(scanner, store: store)
+        let clipboard = EditorClipboardSpy()
+        let editor = SpyEditorWindowManager()
+        let coordinator = makeTestCoordinator(store: store, tools: tools, editor: editor, exportClipboard: clipboard)
+        let image = ToolsTestFixtures.makeCoreTextImage(
+            width: 300, height: 100, lines: [("SECRET", CGPoint(x: 20, y: 20), 30, .black)]
+        )
+        let original = CaptureResult(image: image, initialAnnotations: [
+            Annotation(kind: .rectangle(rect: CGRect(x: 190, y: 10, width: 50, height: 30)))
+        ])
+        let system = coordinator.systemServices
+        coordinator.handleCaptureCompletion(original, overridePostActions: [.thumbnail])
+        let result = try XCTUnwrap(editor.shownThumbnails.first)
+        let failed = QuickPreviewWindowController(result: result, preferencesStore: store, system: system, coordinator: coordinator)
+        scanner.failure = .ocrFailed("failed")
+        failed.performQuickRedact()
+        try await waitForResult { !editor.openedDocuments.isEmpty }
+        XCTAssertTrue(try XCTUnwrap(editor.openedDocuments.last).outputBlocked)
+        XCTAssertNil(failed.captureResult)
+        let preview = QuickPreviewWindowController(result: result, preferencesStore: store, system: system, coordinator: coordinator)
+        scanner.failure = nil
+        let target = CGRect(x: 16, y: 15, width: 145, height: 42)
+        scanner.regions = [.init(kind: .apiKey, imageBoundingBox: target)]
+        editor.hudNotifications.removeAll()
+        preview.performQuickRedact()
+        try await waitForResult { preview.captureResult?.image !== result.image }
+        let rendered = try XCTUnwrap(preview.captureResult?.image)
+        XCTAssertGreaterThan(ToolsTestFixtures.meanAbsoluteError(between: rendered, and: image, in: target), 5)
+        XCTAssertTrue(editor.hudNotifications.isEmpty)
+        XCTAssertEqual(editor.openedDocuments.count, 1)
+        XCTAssertEqual(clipboard.copyAttempts, 0)
+        preview.performEdit()
+        XCTAssertEqual(editor.openedDocuments.count, 2)
+        assertUndoableMasks(in: try XCTUnwrap(editor.openedDocuments.last), original: original,
+                            count: 1, coordinator: coordinator)
+    }
+
+    func testRenderFailureBlocksCaptureAndStackFiles() throws {
+        let store = PreferencesStore(userDefaults: defaults)
+        let tools = ToolsModule.makeServices(preferencesStore: store)
+        let editor = SpyEditorWindowManager()
+        let clipboard = EditorClipboardSpy()
+        let coordinator = makeTestCoordinator(store: store, tools: tools, editor: editor,
+                                              exportClipboard: clipboard, renderer: BrokenCaptureRenderer())
+        coordinator.start(isUnitTestHost: true)
+        let mask = SensitiveRegion(kind: .email, imageBoundingBox: CGRect(x: 2, y: 3, width: 26, height: 8))
+        let result = CaptureResult(image: makeTestImage(), initialAnnotations: [
+            mask.concealAnnotation(config: store.preferences.autoRedactionConfig, zIndex: 0)
+        ], quickAction: .copy)
+        coordinator.handleCaptureCompletion(result)
+        XCTAssertNotNil(editor.hudAction)
+        XCTAssertNil(coordinator.lastCaptureResult)
+        XCTAssertEqual(clipboard.copyAttempts, 0)
+        let stack = CaptureStackWindowManager(preferencesStore: store, canvas: coordinator.canvasServices,
+                                              tools: tools, system: coordinator.systemServices)
+        defer { stack.closeFloatingWindowAndDestroyData() }
+        stack.pushCapture(ScreenshotDocument(captureResult: result))
+        stack.finishTransaction()
+        XCTAssertThrowsError(try stack.materializeDragFiles())
+        XCTAssertThrowsError(try stack.saveAll(to: tempDir))
+        XCTAssertFalse(try FileManager.default.contentsOfDirectory(atPath: tempDir.path).contains { $0.hasSuffix(".png") })
+    }
+
+    func testCroppedScanUsesVisiblePixelsAndUndoRestoresPrivacyBlock() async throws {
+        let store = PreferencesStore(userDefaults: defaults)
+        store.update { $0.autoRedactionConfig.concealMode = .mosaic }
+        let scanner = PrivacyScannerSpy()
+        let tools = toolsWithScanner(scanner, store: store)
+        let clipboard = EditorClipboardSpy()
+        let pins = CapturePinsSpy()
+        let coordinator = makeTestCoordinator(store: store, tools: tools, editor: SpyEditorWindowManager(),
+                                              exportClipboard: clipboard, pins: pins)
+        let context = try XCTUnwrap(CGContext(data: nil, width: 300, height: 100, bitsPerComponent: 8, bytesPerRow: 0,
+                                             space: CGColorSpaceCreateDeviceRGB(),
+                                             bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
+        context.setFillColor(BSColor.white.cgColor)
+        context.fill(CGRect(x: 0, y: 0, width: 300, height: 100))
+        context.setFillColor(BSColor.black.cgColor)
+        context.fill(CGRect(x: 180, y: 49, width: 1, height: 1))
+        let canvas = coordinator.canvasServices
+        let session = canvas.sessionProvider.makeSession(
+            for: ScreenshotDocument(baseImage: try XCTUnwrap(context.makeImage()), scaleFactor: 1),
+            defaultStyle: .init(), measurementUnit: .pixels, snapToObjects: false, tools: tools
+        )
+        let vm = EditorViewModel(session: session, preferencesStore: store, canvas: canvas, tools: tools,
+                                 system: coordinator.systemServices, coordinator: coordinator)
+        func red(_ image: CGImage, _ x: Int, _ y: Int) throws -> Double {
+            try XCTUnwrap(tools.imageProcessing.samplePixelColor(at: CGPoint(x: x, y: y), in: image)).red
+        }
+        session.applyCrop(CGRect(x: 100, y: 0, width: 200, height: 100))
+        let target = CGRect(x: 80, y: 40, width: 30, height: 20)
+        scanner.regions = [.init(kind: .email, imageBoundingBox: target)]
+        vm.scanSensitiveRegions()
+        XCTAssertThrowsError(try vm.renderCurrentImage())
+        try await waitForResult { !vm.isScanningRedaction }
+        let scanned = try XCTUnwrap(scanner.inspected.first)
+        XCTAssertEqual(scanned.width, 200)
+        XCTAssertLessThan(try red(scanned, 80, 50), 0.1)
+        XCTAssertEqual(vm.selectedRedactionRegions.first?.imageBoundingBox, target)
+        XCTAssertFalse(vm.copyImage())
+        XCTAssertNil(vm.makeDragOutPayload())
+        XCTAssertNil(vm.saveImage(to: tempDir))
+        vm.runOCR()
+        vm.pinCurrentImage()
+        XCTAssertTrue(pins.pinnedWindowIDs.isEmpty)
+        XCTAssertTrue(scanner.recognized.isEmpty)
+        vm.applySelectedRedactions()
+        XCTAssertGreaterThan(try red(vm.renderCurrentImage(), 80, 50), 0.8)
+        let mask = try XCTUnwrap(session.document.annotations.first)
+        session.undo()
+        XCTAssertTrue(session.document.outputBlocked)
+        XCTAssertFalse(vm.copyImage())
+        XCTAssertEqual(clipboard.copyAttempts, 0)
+        session.redo()
+        session.toggleAnnotationHidden(id: mask.id)
+        XCTAssertThrowsError(try vm.renderCurrentImage())
+        session.undo()
+        session.selectedAnnotationID = mask.id
+        session.nudgeSelectionOrAnnotation(dx: 20, dy: 0)
+        XCTAssertThrowsError(try vm.renderCurrentImage())
+        session.undo()
+        session.rotateClockwise()
+        let rotated = try vm.renderCurrentImage()
+        XCTAssertEqual(rotated.width, 100)
+        XCTAssertEqual(rotated.height, 200)
+        XCTAssertGreaterThan(try red(rotated, 49, 80), 0.8)
+        session.deleteAnnotation(id: mask.id)
+        XCTAssertTrue(session.document.outputBlocked)
+        scanner.regions = [.init(kind: .email, imageBoundingBox: CGRect(x: 40, y: 80, width: 20, height: 30))]
+        vm.scanSensitiveRegions()
+        try await waitForResult { !vm.isScanningRedaction }
+        XCTAssertLessThan(try red(XCTUnwrap(scanner.inspected.last), 49, 80), 0.1)
+        vm.applySelectedRedactions()
+        XCTAssertTrue(vm.copyImage())
+        XCTAssertGreaterThan(try red(XCTUnwrap(clipboard.copiedImages.first), 49, 80), 0.8)
     }
 }

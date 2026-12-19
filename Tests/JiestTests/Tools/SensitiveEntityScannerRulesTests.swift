@@ -102,6 +102,87 @@ final class SensitiveEntityScannerRulesTests: XCTestCase {
         XCTAssertTrue(hits.isEmpty)
     }
 
+    func testCustomRuleCaseFlagOverridesAndBackreferences() {
+        var rule = CustomRedactionRule(name: "Project", pattern: " Orchid \n")
+        func matches(_ text: String) -> [String] {
+            SensitiveEntityScanner.matchTextEntities(
+                in: text, enabledKinds: [], customRegexPatterns: [rule.effectivePattern]
+            ).map(\.match)
+        }
+
+        XCTAssertEqual(rule.effectivePattern, "(?i)Orchid")
+        XCTAssertEqual(matches("ORCHID Orchid"), ["ORCHID", "Orchid"])
+        rule.isCaseInsensitive = false
+        XCTAssertEqual(rule.effectivePattern, "Orchid")
+        XCTAssertEqual(matches("ORCHID Orchid"), ["Orchid"])
+        rule.isCaseInsensitive = true
+        rule.pattern = "(?-i)Orchid"
+        XCTAssertEqual(matches("ORCHID Orchid"), ["Orchid"])
+        rule.pattern = #"(\w+)\s+\1"#
+        XCTAssertEqual(matches("Orchid ORCHID"), ["Orchid ORCHID"])
+    }
+
+    func testCustomKeywordsMatchLiteralSubstringsWithBuiltInsDisabled() {
+        let hits = SensitiveEntityScanner.matchTextEntities(
+            in: "banner A+B aab 13800138000", enabledKinds: [],
+            customKeywords: ["ANN", "", "  \n", "a+b"]
+        )
+        XCTAssertEqual(hits.map(\.match), ["ann", "A+B"])
+        XCTAssertTrue(hits.allSatisfy { $0.kind == .apiKey })
+    }
+
+    func testCustomRuleValidationRejectsBlankInvalidOrEmptyMatches() {
+        var rule = CustomRedactionRule(name: " \n", pattern: "\t")
+        XCTAssertEqual(rule.patternValidationError, L10n.tr("preferences.privacy.rules.error.empty_name"))
+        rule.name = "Test"
+        XCTAssertEqual(rule.effectivePattern, "")
+        XCTAssertEqual(rule.patternValidationError, L10n.tr("preferences.privacy.rules.error.empty_pattern"))
+        rule.pattern = "("
+        XCTAssertNotNil(rule.patternValidationError)
+        for pattern in [".*", #"\d*"#] {
+            rule.pattern = pattern
+            XCTAssertEqual(rule.patternValidationError, L10n.tr("preferences.privacy.rules.error.empty_match"))
+        }
+        rule.pattern = ".+"
+        XCTAssertNil(rule.patternValidationError)
+    }
+
+    func testCustomRuleLengthLimitsExcludeImplicitCaseFlag() {
+        var rule = CustomRedactionRule(
+            name: String(repeating: "词", count: 40),
+            pattern: String(repeating: "a", count: 512)
+        )
+        XCTAssertNil(rule.patternValidationError)
+        rule.name += "词"
+        XCTAssertEqual(rule.patternValidationError, L10n.tr("preferences.privacy.rules.error.too_long", 40))
+        rule.name = "Test"
+        rule.pattern += "a"
+        XCTAssertEqual(rule.patternValidationError, L10n.tr("preferences.privacy.rules.error.too_long", 512))
+    }
+
+    func testScanLocatesCustomRegexAndKeywordWithBuiltInsDisabled() throws {
+        let image = ToolsTestFixtures.makeCoreTextImage(
+            width: 640, height: 240,
+            lines: [
+                ("SECRET", CGPoint(x: 40, y: 30), 40, .black),
+                ("PROJECT", CGPoint(x: 340, y: 150), 40, .black)
+            ]
+        )
+        let rule = CustomRedactionRule(name: "Project", pattern: "proj[a-z]+")
+        let regions = try SensitiveEntityScanner.scan(
+            in: image, config: AutoRedactionConfig(enabledKinds: []), primaryLanguage: "en-US",
+            customRegexPatterns: [rule.effectivePattern], customKeywords: ["secret"]
+        )
+        XCTAssertTrue(regions.allSatisfy { $0.kind == .apiKey })
+        let textAreas = [
+            CGRect(x: 20, y: 10, width: 220, height: 85),
+            CGRect(x: 320, y: 130, width: 245, height: 85)
+        ]
+        for area in textAreas {
+            XCTAssertTrue(regions.contains { area.contains($0.imageBoundingBox) }, "No custom hit in \(area)")
+        }
+    }
+
     func testLegacyRedactionConfigGainsAddressAndPrivateKeyOnce() throws {
         let legacy = """
         {"enabledKinds":["email","phone","ipv4","ipv6","apiKey","jwt","creditCard","idCard","face"],"concealMode":"mosaic","concealIntensity":6}

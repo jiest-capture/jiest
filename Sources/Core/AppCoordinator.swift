@@ -17,6 +17,7 @@ public final class AppCoordinator: ObservableObject, AppCoordinating {
 
     @Published public private(set) var lastCaptureResult: CaptureResult?
     @Published public private(set) var activeScrollingState: ScrollingCaptureState = .idle
+    private var scrollingRequestID: UUID?
     @Published public private(set) var isScreenRecording: Bool = false
 
     private var cancellables: Set<AnyCancellable> = []
@@ -26,7 +27,15 @@ public final class AppCoordinator: ObservableObject, AppCoordinating {
     private var isUnitTestHost = false
     private let filenameEngine = FilenameTemplateEngine()
 
-    private let screenRecorder = ScreenRecordingService()
+    var screenRecorder = ScreenRecordingService()
+    var recordingPrompt: @MainActor () -> RecordingExitChoice = RecordingExitChoice.ask
+    private var recordingSessionID: UUID?
+    private var recordingDestination: RecordingDestination?
+    private var isSelectingRecording = false
+    private var isPromptingForRecording = false
+    private var recordingInterruption: RecordingInterruption?
+    private var recordingFinishTask: Task<Bool, Never>?
+    private var recordingStartTask: Task<Void, Never>?
     private let recordingHUD = RecordingControlHUDController()
     private var recordingLimitTask: Task<Void, Never>?
 
@@ -196,14 +205,6 @@ public final class AppCoordinator: ObservableObject, AppCoordinating {
         systemServices.localIPC.stop()
         recordingLimitTask?.cancel()
         recordingLimitTask = nil
-        if isScreenRecording {
-            isScreenRecording = false
-            recordingHUD.dismiss()
-            let recorder = screenRecorder
-            Task {
-                await recorder.cancelRecording()
-            }
-        }
         HelperProcessSupervisor.shared.terminateHelper()
     }
 
@@ -277,36 +278,23 @@ public final class AppCoordinator: ObservableObject, AppCoordinating {
             return try await captureServices.screenCapture.captureActiveWindow(options: options)
         case .anyWindow:
             return try await captureServices.screenCapture.captureAnyWindow(windowID: nil, options: options)
-        case .scrollingDown:
+        case .scrollingDown, .scrollingUp, .scrollingRight:
+            guard !captureServices.scrollingCapture.isCapturing else { throw JiestError.captureCancelled }
+            let direction: ScrollDirection = mode == .scrollingDown ? .down : (mode == .scrollingUp ? .up : .right)
+            let requestID = UUID()
+            scrollingRequestID = requestID
             var opts = options
-            opts.scrollDirection = .down
-            return try await captureServices.scrollingCapture.startScrollingCapture(
-                direction: .down,
-                in: nil,
-                options: opts
+            opts.scrollDirection = direction
+            let result = try await captureServices.scrollingCapture.startScrollingCapture(
+                direction: direction, in: nil, options: opts
             ) { [weak self] state in
-                Task { @MainActor [weak self] in self?.activeScrollingState = state }
+                Task { @MainActor [weak self] in
+                    guard let self, self.scrollingRequestID == requestID else { return }
+                    self.activeScrollingState = state
+                }
             }
-        case .scrollingUp:
-            var opts = options
-            opts.scrollDirection = .up
-            return try await captureServices.scrollingCapture.startScrollingCapture(
-                direction: .up,
-                in: nil,
-                options: opts
-            ) { [weak self] state in
-                Task { @MainActor [weak self] in self?.activeScrollingState = state }
-            }
-        case .scrollingRight:
-            var opts = options
-            opts.scrollDirection = .right
-            return try await captureServices.scrollingCapture.startScrollingCapture(
-                direction: .right,
-                in: nil,
-                options: opts
-            ) { [weak self] state in
-                Task { @MainActor [weak self] in self?.activeScrollingState = state }
-            }
+            guard scrollingRequestID == requestID else { throw JiestError.captureCancelled }
+            return result
         case .delayed(let seconds, let target):
             return try await captureServices.screenCapture.captureDelayed(
                 seconds: seconds,
@@ -324,106 +312,109 @@ public final class AppCoordinator: ObservableObject, AppCoordinating {
         mode: CaptureMode? = nil,
         overridePostActions: PostCaptureActions? = nil
     ) {
-        let shouldAutoRedact = preferencesStore.preferences.autoRedactionConfig.autoRedactOnCapture
-        let pixelSize = CGSize(width: result.image.width, height: result.image.height)
-        let matchedRules = systemServices.automationRuleEngine.matchingRules(
-            for: result.metadata,
-            pixelSize: pixelSize
-        )
+        processCapture(result, override: overridePostActions, quickOCR: mode == .ocrArea)
+    }
 
-        if !shouldAutoRedact && matchedRules.isEmpty {
-            finalizeCaptureCompletion(result, mode: mode, overridePostActions: overridePostActions)
-        } else {
-            Task { @MainActor [weak self] in
-                guard let self else { return }
-                var workingImage = result.image
-                var layeredAnnotations = result.initialAnnotations
-                let ruleAlreadyRedacts = matchedRules.contains { $0.actions.contains(.autoRedact) }
-                if shouldAutoRedact && !ruleAlreadyRedacts {
-                    let currentPrefs = self.preferencesStore.preferences
-                    let customPatterns = currentPrefs.customRedactionRules
-                        .filter { $0.isEnabled }
-                        .map { $0.pattern }
-                    if let regions = try? await self.toolsServices.ocr.detectSensitiveRegions(
-                        in: workingImage,
-                        config: currentPrefs.autoRedactionConfig,
-                        primaryLanguage: currentPrefs.primaryOCRLanguage,
-                        customRegexPatterns: customPatterns,
-                        customKeywords: []
-                    ), !regions.isEmpty {
-                        let config = currentPrefs.autoRedactionConfig
-                        var concealStyle = AnnotationStyle()
-                        concealStyle.concealMode = config.concealMode
-                        concealStyle.concealIntensity = config.concealIntensity
-                        if config.concealMode == .mosaic {
-                            concealStyle.mosaicGranularity = min(max(config.concealIntensity * 5, 4), 48)
-                        }
-                        let baseZ = layeredAnnotations.count
-                        let concealAnnotations = regions.enumerated().map { idx, region in
-                            Annotation(
-                                kind: .conceal(
-                                    rect: region.imageBoundingBox,
-                                    mode: config.concealMode,
-                                    shape: .rectangle,
-                                    textBoxes: nil
-                                ),
-                                style: concealStyle,
-                                zIndex: baseZ + idx
-                            )
-                        }
-                        layeredAnnotations.append(contentsOf: concealAnnotations)
-                    }
+    private func processCapture(
+        _ result: CaptureResult, override: PostCaptureActions? = nil, quickOCR: Bool = false,
+        appendTo session: (any CanvasSessionControlling)? = nil
+    ) {
+        guard result.quickAction != .cancel else { return }
+        let prefs = preferencesStore.preferences
+        let rules = systemServices.automationRuleEngine.matchingRules(for: result.metadata, pixelSize: result.pixelSize)
+        let checkPrivacy = prefs.autoRedactionConfig.autoRedactOnCapture ||
+            rules.contains { $0.actions.contains(.autoRedact) }
+        let original = ScreenshotDocument(captureResult: result, defaultBackdrop: prefs.defaultBackdrop)
+
+        if result.scrollingTimedOut {
+            // Never publish a partial capture through an automatic action.
+            var partial = original
+            partial.outputBlocked = checkPrivacy
+            partial.isDirty = true
+            uiServices.editorWindows.openEditor(for: partial)
+            notifyError(title: L10n.tr("scrolling.timeout_partial"), subtitle: nil)
+            return
+        }
+
+        func retry(_ error: Error) {
+            notifyError(title: L10n.tr("redact.output_failed"), subtitle: error.localizedDescription,
+                        actionTitle: L10n.tr("hud.retry")) { [weak self] in
+                self?.processCapture(result, override: override, quickOCR: quickOCR, appendTo: session)
+            }
+        }
+
+        func publish(_ doc: ScreenshotDocument, image: CGImage) throws {
+            if result.quickAction == .ocr || (result.quickAction == nil && quickOCR) {
+                performOCR(on: image, region: nil)
+                return
+            }
+            if result.quickAction == nil, let session {
+                try session.insertImageOverlay(image, at: nil)
+                uiServices.editorWindows.bringEditorToFront()
+                return
+            }
+            let rendered = CaptureResult(id: doc.id, image: image, scaleFactor: doc.scaleFactor, metadata: doc.metadata)
+            if result.quickAction == nil {
+                systemServices.automationRuleEngine.executeOutputs(rules: rules, rendered: rendered, coordinator: self)
+            }
+            let action: PostCaptureActions?
+            switch result.quickAction {
+            case .save: action = .save
+            case .copy: action = .copy
+            case .pin: action = .pin
+            case .edit: action = .edit
+            case .ocr, .cancel: return
+            case nil: action = override
+            }
+            finalizeCaptureCompletion(doc, rendered: rendered, overridePostActions: action,
+                                      allowStack: result.quickAction == nil)
+        }
+
+        let snapshot: RedactionSnapshot
+        do {
+            snapshot = try RedactionSnapshot(document: original, renderer: canvasServices.renderer)
+            guard checkPrivacy else {
+                try publish(original, image: snapshot.image)
+                return
+            }
+        } catch {
+            retry(error)
+            return
+        }
+
+        Task { @MainActor in
+            do {
+                let regions = try await snapshot.detect(using: toolsServices.ocr, preferences: prefs)
+                try Task.checkCancellation()
+                guard !regions.isEmpty else {
+                    try publish(original, image: snapshot.image)
+                    return
                 }
-                if !matchedRules.isEmpty {
-                    workingImage = await self.systemServices.automationRuleEngine.execute(
-                        rules: matchedRules,
-                        image: workingImage,
-                        scaleFactor: result.scaleFactor,
-                        metadata: result.metadata,
-                        coordinator: self
-                    )
-                }
-                let finalResult = CaptureResult(
-                    id: result.id,
-                    image: workingImage,
-                    scaleFactor: result.scaleFactor,
-                    metadata: result.metadata,
-                    initialAnnotations: layeredAnnotations
+                var (doc, rendered) = try RedactionSnapshot.renderMasks(
+                    regions, on: original, config: prefs.autoRedactionConfig, renderer: canvasServices.renderer
                 )
-                self.finalizeCaptureCompletion(finalResult, mode: mode, overridePostActions: overridePostActions)
+                doc.finishAutomaticRedaction(from: original.annotations.count)
+                try publish(doc, image: rendered)
+            } catch {
+                retry(error)
             }
         }
     }
 
     private func finalizeCaptureCompletion(
-        _ result: CaptureResult,
-        mode: CaptureMode?,
-        overridePostActions: PostCaptureActions?
+        _ doc: ScreenshotDocument,
+        rendered result: CaptureResult,
+        overridePostActions: PostCaptureActions?,
+        allowStack: Bool
     ) {
         lastCaptureResult = result
         let prefs = preferencesStore.preferences
         let effectiveMode = result.metadata.mode
         let actions = overridePostActions ?? prefs.afterCaptureActions
-
-        let doc = ScreenshotDocument(captureResult: result, defaultBackdrop: prefs.defaultBackdrop)
         systemServices.sessionHistory.record(doc)
+        let flattenedImage = result.image
 
-        // Flatten layered annotations only for immediate pixel outputs (save/upload/pin/thumbnail/library/silent copy).
-        // `doc` retains the original untouched `baseImage` + editable `annotations` for interactive editing.
-        let flattenedImage: CGImage = {
-            guard !doc.annotations.isEmpty else { return result.image }
-            return (try? canvasServices.renderer.renderDocument(doc, includeBackdrop: false, downscaleTo1x: false))
-                ?? result.image
-        }()
-        let flattenedCaptureResult = CaptureResult(
-            id: result.id,
-            image: flattenedImage,
-            scaleFactor: result.scaleFactor,
-            metadata: result.metadata,
-            initialAnnotations: []
-        )
-
-        if uiServices.captureStack.state.isRecording {
+        if allowStack && uiServices.captureStack.state.isRecording {
             uiServices.captureStack.pushCapture(doc)
             uiServices.menuBar.flashConfirmationIcon()
             if !isUnitTestHost {
@@ -455,7 +446,7 @@ public final class AppCoordinator: ObservableObject, AppCoordinating {
                 pinImage(flattenedImage, scaleFactor: result.scaleFactor, title: result.metadata.sourceWindowTitle)
             }
             if actions.contains(.thumbnail) {
-                uiServices.editorWindows.showQuickPreviewThumbnail(for: flattenedCaptureResult)
+                uiServices.editorWindows.showQuickPreviewThumbnail(for: result)
             } else if stackOpensEditor {
                 uiServices.editorWindows.openEditor(for: doc)
             } else {
@@ -466,7 +457,7 @@ public final class AppCoordinator: ObservableObject, AppCoordinating {
                 )
             }
 
-            persistSidecarAndRecordLibrary(doc: doc, capture: flattenedCaptureResult, savedURL: savedURL)
+            persistSidecarAndRecordLibrary(doc: doc, capture: result, savedURL: savedURL)
             return
         }
 
@@ -541,7 +532,7 @@ public final class AppCoordinator: ObservableObject, AppCoordinating {
         }
 
         if actions.contains(.thumbnail) {
-            uiServices.editorWindows.showQuickPreviewThumbnail(for: flattenedCaptureResult)
+            uiServices.editorWindows.showQuickPreviewThumbnail(for: result)
         } else if actions.contains(.edit) {
             uiServices.editorWindows.openEditor(for: doc)
         } else if actions.contains(.show) {
@@ -551,7 +542,7 @@ public final class AppCoordinator: ObservableObject, AppCoordinating {
                 case .editor:
                     uiServices.editorWindows.openEditor(for: doc)
                 case .thumbnail:
-                    uiServices.editorWindows.showQuickPreviewThumbnail(for: flattenedCaptureResult)
+                    uiServices.editorWindows.showQuickPreviewThumbnail(for: result)
                 case .none:
                     break
                 }
@@ -560,7 +551,7 @@ public final class AppCoordinator: ObservableObject, AppCoordinating {
             }
         }
 
-        persistSidecarAndRecordLibrary(doc: doc, capture: flattenedCaptureResult, savedURL: savedURL)
+        persistSidecarAndRecordLibrary(doc: doc, capture: result, savedURL: savedURL)
     }
 
     private func persistSidecarAndRecordLibrary(
@@ -602,18 +593,25 @@ public final class AppCoordinator: ObservableObject, AppCoordinating {
     // MARK: - Native Screen Recording (MP4 / GIF)
 
     public func startWindowScreenRecording(format: RecordingFormat) {
-        guard !isScreenRecording else { return }
-        Task { @MainActor [weak self] in
+        guard !isSelectingRecording, recordingSessionID == nil else { return }
+        isSelectingRecording = true
+        Task { [weak self] in
             guard let self else { return }
+            let window: WindowInfo
             do {
+                defer { self.isSelectingRecording = false }
                 let options = CaptureOptions.from(preferences: self.preferencesStore.preferences)
-                let window = try await self.captureServices.screenCapture.pickWindow(options: options)
-                self.startScreenRecording(format: format, fullscreen: false, lockedWindow: window)
+                window = try await self.captureServices.screenCapture.pickWindow(options: options)
             } catch JiestError.captureCancelled {
+                return
+            } catch JiestError.screenRecordingPermissionDenied {
+                self.uiServices.editorWindows.showPermissionSheet(missingScreenRecording: true, missingAccessibility: false)
                 return
             } catch {
                 self.notifyError(title: L10n.tr("hud.recording_start_failed"), subtitle: error.localizedDescription)
+                return
             }
+            self.startScreenRecording(format: format, fullscreen: false, lockedWindow: window)
         }
     }
 
@@ -622,181 +620,231 @@ public final class AppCoordinator: ObservableObject, AppCoordinating {
     }
 
     public func startScreenRecording(format: RecordingFormat, fullscreen: Bool, lockedWindow: WindowInfo?) {
-        guard !isScreenRecording else { return }
-
-        var config = preferencesStore.preferences.recordingConfig
-        config.format = format
-
-        let folderURL = URL(
-            fileURLWithPath: (preferencesStore.preferences.saveFolderPath as NSString).expandingTildeInPath,
-            isDirectory: true
-        )
-        try? FileManager.default.createDirectory(at: folderURL, withIntermediateDirectories: true)
-
-        let timestamp = ISO8601DateFormatter().string(from: Date())
-            .replacingOccurrences(of: ":", with: "-")
-        let outputURL = folderURL.appendingPathComponent("Jiest-Recording-\(timestamp).\(format.fileExtension)")
-
-        Task { @MainActor [weak self] in
+        guard !isSelectingRecording, recordingSessionID == nil else { return }
+        isSelectingRecording = true
+        recordingStartTask = Task { [weak self] in
             guard let self else { return }
+            defer {
+                self.isSelectingRecording = false
+                self.recordingStartTask = nil
+            }
             do {
-                let region: CGRect?
-                if let lockedWindow {
-                    region = RecordingRegionGeometry.appKitRecordingRegion(
-                        fromQuartzCaptureRect: lockedWindow.frame,
-                        primaryDisplayHeight: CaptureCoordinateConverter.currentPrimaryDisplayHeight()
-                    )
-                } else if fullscreen {
-                    region = nil
-                } else {
-                    var options = CaptureOptions.from(preferences: self.preferencesStore.preferences)
-                    options.inlineWindowCapturePolicy = .disabled
-                    let areaCapture = try await self.captureServices.screenCapture.captureArea(rect: nil, options: options)
-                    // captureRect is Quartz global. The recording border is an NSWindow, and the recorder
-                    // matches NSScreen frames, so both need AppKit global coordinates.
-                    if let quartzRect = areaCapture.metadata.captureRect {
-                        let appKitRect = RecordingRegionGeometry.appKitRecordingRegion(
-                            fromQuartzCaptureRect: quartzRect,
-                            primaryDisplayHeight: CaptureCoordinateConverter.currentPrimaryDisplayHeight()
-                        )
-                        region = RecordingRegionGeometry.clippedAppKitRecordingRegion(
-                            appKitRegion: appKitRect,
-                            displayFrames: NSScreen.screens.map(\.frame)
-                        )
-                    } else {
-                        region = nil
-                    }
-                }
-
-                self.isScreenRecording = true
-                if !self.isUnitTestHost {
-                    self.uiServices.menuBar.refreshMenu()
-                }
-
-                let maxDuration = format == .gif ? min(config.maxDurationSeconds, 60) : config.maxDurationSeconds
-                self.recordingHUD.onStop = { [weak self] in
-                    self?.stopScreenRecording()
-                }
-                self.recordingHUD.onCancel = { [weak self] in
-                    self?.cancelScreenRecording()
-                }
-                self.recordingHUD.onTogglePause = { [weak self] in
-                    self?.toggleScreenRecordingPause()
-                }
-                self.recordingHUD.show(format: format, region: region, maxDurationSeconds: maxDuration)
-
-                try await self.screenRecorder.startRecording(
-                    region: region,
-                    config: config,
-                    outputURL: outputURL,
-                    lockedWindowID: lockedWindow?.windowID
-                ) { [weak self] state in
-                    Task { @MainActor [weak self] in
-                        guard let self else { return }
-                        if case .recording(_, let frames, let elapsed) = state {
-                            self.recordingHUD.update(elapsedSeconds: elapsed, frameCount: frames)
-                        }
-                    }
-                }
-
-                self.recordingLimitTask?.cancel()
-                self.recordingLimitTask = Task { @MainActor [weak self] in
-                    var activeElapsed: TimeInterval = 0
-                    let tickInterval: TimeInterval = 0.25
-                    while let self, !Task.isCancelled, self.isScreenRecording {
-                        try? await Task.sleep(for: .milliseconds(250))
-                        guard !Task.isCancelled, self.isScreenRecording else { return }
-                        let paused = await self.screenRecorder.isPaused()
-                        if !paused {
-                            activeElapsed += tickInterval
-                            if activeElapsed >= Double(maxDuration) {
-                                self.stopScreenRecording()
-                                return
-                            }
-                        }
-                    }
-                }
+                let (target, region) = try await self.selectRecordingTarget(fullscreen: fullscreen, window: lockedWindow)
+                let id = UUID()
+                var config = self.preferencesStore.preferences.recordingConfig
+                config.format = format
+                let folder = (self.preferencesStore.preferences.saveFolderPath as NSString).expandingTildeInPath
+                let files = try RecordingDestination.make(folder: URL(fileURLWithPath: folder), format: format, sessionID: id)
+                try await self.beginRecording(id: id, target: target, region: region, files: files, config: config)
             } catch JiestError.captureCancelled {
-                self.isScreenRecording = false
-                self.recordingHUD.dismiss()
-                if !self.isUnitTestHost {
-                    self.uiServices.menuBar.refreshMenu()
-                }
+                return
             } catch JiestError.screenRecordingPermissionDenied {
-                self.isScreenRecording = false
-                self.recordingHUD.dismiss()
                 self.uiServices.editorWindows.showPermissionSheet(missingScreenRecording: true, missingAccessibility: false)
+            } catch is RecordingTarget.Missing {
+                self.notifyError(
+                    title: L10n.tr("hud.recording_start_failed"), subtitle: L10n.tr("recording.error.reselect"),
+                    actionTitle: L10n.tr("recording.reselect"), onAction: { [weak self] in
+                        if lockedWindow != nil { self?.startWindowScreenRecording(format: format) }
+                        else { self?.startScreenRecording(format: format, fullscreen: fullscreen) }
+                    }
+                )
             } catch {
-                self.isScreenRecording = false
-                self.recordingHUD.dismiss()
-                if !self.isUnitTestHost {
-                    self.uiServices.menuBar.refreshMenu()
-                }
                 self.notifyError(title: L10n.tr("hud.recording_start_failed"), subtitle: error.localizedDescription)
             }
         }
     }
 
-    public func stopScreenRecording() {
-        guard isScreenRecording else { return }
-        recordingLimitTask?.cancel()
-        recordingLimitTask = nil
+    private func selectRecordingTarget(fullscreen: Bool, window: WindowInfo?) async throws -> (RecordingTarget, CGRect?) {
+        let displayID: CGDirectDisplayID
+        let selection: RecordingTarget.Selection
+        let region: CGRect?
+        let primaryHeight = CaptureCoordinateConverter.currentPrimaryDisplayHeight()
+        if let window {
+            guard let display = CaptureCoordinateConverter.displayIntersectingMost(
+                quartzRect: window.frame, displays: try await captureServices.screenCapture.availableDisplays()
+            ), display.frame.intersects(window.frame) else { throw RecordingTarget.Missing() }
+            displayID = display.displayID
+            selection = .window(id: window.windowID, ownerPID: window.ownerPID)
+            region = RecordingRegionGeometry.appKitRecordingRegion(fromQuartzCaptureRect: window.frame, primaryDisplayHeight: primaryHeight)
+        } else if fullscreen {
+            let mouse = NSEvent.mouseLocation
+            guard let screen = NSScreen.screens.first(where: { $0.frame.contains(mouse) }),
+                  let number = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber else {
+                throw RecordingTarget.Missing()
+            }
+            displayID = number.uint32Value
+            selection = .display
+            region = nil
+        } else {
+            var options = CaptureOptions.from(preferences: preferencesStore.preferences)
+            options.inlineWindowCapturePolicy = .disabled
+            let capture = try await captureServices.screenCapture.captureArea(rect: nil, options: options)
+            guard let id = capture.metadata.displayID, let rect = capture.metadata.captureRect else {
+                throw RecordingTarget.Missing()
+            }
+            displayID = id
+            let clipped = rect.intersection(CGDisplayBounds(id))
+            guard clipped.width >= 16, clipped.height >= 16 else { throw RecordingTarget.Missing() }
+            selection = .area(clipped)
+            region = RecordingRegionGeometry.appKitRecordingRegion(fromQuartzCaptureRect: clipped, primaryDisplayHeight: primaryHeight)
+        }
+        guard CGDisplayIsOnline(displayID) != 0 else { throw RecordingTarget.Missing() }
+        return (RecordingTarget(displayID: displayID, displayBounds: CGDisplayBounds(displayID), selection: selection), region)
+    }
 
-        Task { @MainActor [weak self] in
-            guard let self else { return }
-            self.recordingHUD.dismiss()
-            do {
-                let url = try await self.screenRecorder.stopRecording()
-                self.isScreenRecording = false
-                self.uiServices.menuBar.flashConfirmationIcon()
-                if !self.isUnitTestHost {
-                    self.uiServices.menuBar.refreshMenu()
-                }
-                self.uiServices.editorWindows.showHUDNotification(
-                    title: L10n.tr("hud.recording_saved"),
-                    subtitle: url.lastPathComponent,
-                    systemImage: "checkmark.circle.fill",
-                    actionTitle: L10n.tr("preferences.save.reveal_in_finder"),
-                    onAction: { [weak self] in
-                        self?.systemServices.exportClipboard.revealInFinder(url)
+    func beginRecording(
+        id: UUID, target: RecordingTarget, region: CGRect?, files: RecordingDestination, config: RecordingConfig
+    ) async throws {
+        guard recordingSessionID == nil else { throw JiestError.recordingFailed(L10n.tr("recording.exit.title")) }
+        recordingSessionID = id
+        recordingDestination = files
+        recordingInterruption = nil
+        do {
+            try await screenRecorder.startRecording(
+                id: id, target: target, region: region, config: config, outputURL: files.working,
+                onStateChange: { [weak self] state in
+                    Task { @MainActor [weak self] in
+                        guard let self, self.recordingSessionID == id, self.recordingFinishTask == nil else { return }
+                        if case .recording(_, let frames, let elapsed) = state {
+                            self.recordingHUD.update(elapsedSeconds: elapsed, frameCount: frames)
+                        }
                     }
-                )
-            } catch {
-                self.isScreenRecording = false
-                if !self.isUnitTestHost {
-                    self.uiServices.menuBar.refreshMenu()
+                },
+                onInterruption: { [weak self] reason in
+                    Task { @MainActor [weak self] in
+                        guard let self, self.recordingSessionID == id else { return }
+                        self.recordingInterruption = reason
+                        self.stopScreenRecording()
+                    }
                 }
-                self.notifyError(title: L10n.tr("hud.recording_save_failed"), subtitle: error.localizedDescription)
+            )
+        } catch {
+            recordingSessionID = nil
+            recordingDestination = nil
+            throw error
+        }
+        isScreenRecording = true
+        if !isUnitTestHost { uiServices.menuBar.refreshMenu() }
+        if recordingInterruption != nil { stopScreenRecording(); return }
+        recordingHUD.onStop = { [weak self] in self?.stopScreenRecording() }
+        recordingHUD.onCancel = { [weak self] in self?.requestRecordingExit() }
+        recordingHUD.onTogglePause = { [weak self] in self?.toggleScreenRecordingPause() }
+        let limit = config.format == .gif ? min(config.maxDurationSeconds, 60) : config.maxDurationSeconds
+        recordingHUD.show(format: config.format, region: region, maxDurationSeconds: limit)
+        recordingLimitTask = Task { [weak self] in
+            var activeElapsed: TimeInterval = 0
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .milliseconds(250))
+                guard let self, !Task.isCancelled, self.recordingSessionID == id else { return }
+                if !(await self.screenRecorder.isPaused()) { activeElapsed += 0.25 }
+                if activeElapsed >= Double(limit), !Task.isCancelled {
+                    self.stopScreenRecording()
+                    return
+                }
             }
         }
     }
 
-    private func cancelScreenRecording() {
+    public func stopScreenRecording() {
+        _ = finishRecording(discard: false)
+    }
+
+    /// A second stop or Cmd-Q joins the pending write instead of starting another finalization.
+    @discardableResult
+    func requestRecordingExit() -> Task<Bool, Never>? {
+        if let recordingFinishTask { return recordingFinishTask }
+        guard isScreenRecording, !isPromptingForRecording, let id = recordingSessionID else { return nil }
+        isPromptingForRecording = true
+        let choice = recordingPrompt()
+        isPromptingForRecording = false
+        guard recordingSessionID == id else { return nil }
+        if let recordingFinishTask { return recordingFinishTask }
+        switch choice {
+        case .keep: return nil
+        case .save: return finishRecording(discard: false)
+        case .discard: return finishRecording(discard: true)
+        }
+    }
+
+    func recordingTerminationReply(_ reply: @escaping @MainActor (Bool) -> Void) -> NSApplication.TerminateReply {
+        guard recordingSessionID != nil else { return .terminateNow }
+        if !isScreenRecording, let recordingStartTask {
+            Task {
+                await recordingStartTask.value
+                if let work = requestRecordingExit() { reply(await work.value) }
+                else { reply(recordingSessionID == nil) }
+            }
+            return .terminateLater
+        }
+        guard let work = requestRecordingExit() else { return .terminateCancel }
+        Task { reply(await work.value) }
+        return .terminateLater
+    }
+
+    private func finishRecording(discard: Bool) -> Task<Bool, Never>? {
+        if let recordingFinishTask { return recordingFinishTask }
+        guard isScreenRecording, let files = recordingDestination else { return nil }
         recordingLimitTask?.cancel()
         recordingLimitTask = nil
-        Task { @MainActor [weak self] in
-            guard let self else { return }
-            await self.screenRecorder.cancelRecording()
-            self.isScreenRecording = false
-            self.recordingHUD.dismiss()
-            if !self.isUnitTestHost {
-                self.uiServices.menuBar.refreshMenu()
+        recordingHUD.dismiss()
+        let task = Task { [self] in
+            defer {
+                isScreenRecording = false
+                recordingSessionID = nil
+                recordingDestination = nil
+                recordingFinishTask = nil
+                if !isUnitTestHost { uiServices.menuBar.refreshMenu() }
             }
-            self.notifyInfo(title: L10n.tr("hud.recording_cancelled"), subtitle: nil, systemImage: "xmark.circle")
+            do {
+                guard let file = try await screenRecorder.finish(discard: discard) else {
+                    notifyInfo(title: L10n.tr("hud.recording_cancelled"), subtitle: nil, systemImage: "xmark.circle")
+                    return true
+                }
+                guard file.url == files.working else { throw CocoaError(.fileReadCorruptFile) }
+                let url = try await Task.detached(priority: .userInitiated) { try files.publish() }.value
+                let reason = recordingInterruption ?? file.interruption
+                if reason == nil { uiServices.menuBar.flashConfirmationIcon() }
+                let title: String
+                switch reason {
+                case .targetLost: title = L10n.tr("recording.interrupted.target")
+                case .gifLimit: title = L10n.tr("recording.interrupted.gif_limit")
+                case .streamFailed, .disconnected: title = L10n.tr("recording.interrupted.stream")
+                case nil: title = L10n.tr("hud.recording_saved")
+                }
+                uiServices.editorWindows.showHUDNotification(
+                    title: title, subtitle: url.lastPathComponent,
+                    systemImage: reason == nil ? "checkmark.circle.fill" : "exclamationmark.triangle",
+                    actionTitle: L10n.tr("preferences.save.reveal_in_finder"),
+                    onAction: { [weak self] in self?.systemServices.exportClipboard.revealInFinder(url) }
+                )
+                return reason != .disconnected
+            } catch {
+                let retained = FileManager.default.fileExists(atPath: files.working.path)
+                notifyError(
+                    title: L10n.tr("hud.recording_save_failed"),
+                    subtitle: retained ? L10n.tr("recording.error.recovery", files.working.path) : error.localizedDescription,
+                    actionTitle: retained ? L10n.tr("preferences.save.reveal_in_finder") : nil,
+                    onAction: { [weak self] in self?.systemServices.exportClipboard.revealInFinder(files.working) }
+                )
+                return false
+            }
         }
+        recordingFinishTask = task
+        return task
     }
 
     public func toggleScreenRecordingPause() {
-        guard isScreenRecording else { return }
-        Task { @MainActor [weak self] in
+        guard isScreenRecording, recordingFinishTask == nil, let id = recordingSessionID else { return }
+        Task { [weak self] in
             guard let self else { return }
-            let paused = await self.screenRecorder.isPaused()
-            if paused {
-                await self.screenRecorder.resumeRecording()
-                self.recordingHUD.setPaused(false)
-            } else {
-                await self.screenRecorder.pauseRecording()
-                self.recordingHUD.setPaused(true)
+            do {
+                let paused = await self.screenRecorder.isPaused()
+                try await self.screenRecorder.setPaused(!paused)
+                if self.recordingSessionID == id { self.recordingHUD.setPaused(!paused) }
+            } catch {
+                guard self.recordingSessionID == id else { return }
+                self.recordingInterruption = .disconnected
+                self.stopScreenRecording()
             }
         }
     }
@@ -930,15 +978,22 @@ public final class AppCoordinator: ObservableObject, AppCoordinating {
     }
 
     public func bringEditorToFront() {
+        func reopen(_ capture: CaptureResult) {
+            if let doc = systemServices.sessionHistory.allDocuments().first(where: { $0.id == capture.id }) {
+                uiServices.editorWindows.openEditor(for: doc)
+            } else {
+                uiServices.editorWindows.openEditor(for: capture)
+            }
+        }
         if let editorManager = uiServices.editorWindows as? EditorWindowManager,
            let last = lastCaptureResult,
            editorManager.activeSession?.document.id != last.id,
            (editorManager.activeEditorController == nil || editorManager.activeEditorController?.isWindowClosed == true) {
-            uiServices.editorWindows.openEditor(for: last)
+            reopen(last)
         } else if uiServices.editorWindows.activeSession != nil {
             uiServices.editorWindows.bringEditorToFront()
         } else if let last = lastCaptureResult {
-            uiServices.editorWindows.openEditor(for: last)
+            reopen(last)
         } else {
             showPreferences(tab: .general)
         }
@@ -1026,6 +1081,7 @@ public final class AppCoordinator: ObservableObject, AppCoordinating {
         formatOverride: ImageExportFormat?,
         destinationFolderURL: URL? = nil
     ) throws -> URL {
+        try document.requireOutputReady()
         var effectivePrefs = preferencesStore.preferences
         if let destinationFolderURL {
             effectivePrefs.saveFolderPath = destinationFolderURL.path
@@ -1082,26 +1138,30 @@ public final class AppCoordinator: ObservableObject, AppCoordinating {
         return savedURL
     }
 
-    public func saveRenderedImageAs(_ image: CGImage, metadata: CaptureMetadata) {
+    public func saveRenderedImageAs(
+        _ image: CGImage, document: ScreenshotDocument, formatOverride: ImageExportFormat?,
+        completion: @escaping @MainActor (Result<URL, Error>) -> Void
+    ) {
+        do {
+            try document.requireOutputReady()
+        } catch {
+            completion(.failure(error))
+            return
+        }
+        var preferences = preferencesStore.preferences
+        if let formatOverride { preferences.saveFormat = formatOverride }
         systemServices.exportClipboard.presentSaveAsPanel(
             for: image,
-            metadata: metadata,
-            preferences: preferencesStore.preferences
+            metadata: document.metadata,
+            preferences: preferences
         ) { [weak self] result in
-            switch result {
-            case .success(let url):
-                if let activeDoc = self?.uiServices.editorWindows.activeSession?.document {
-                    let capture = CaptureResult(id: activeDoc.id, image: image, scaleFactor: activeDoc.scaleFactor, metadata: metadata)
-                    self?.persistSidecarAndRecordLibrary(doc: activeDoc, capture: capture, savedURL: url)
-                }
-                self?.uiServices.editorWindows.activeSession?.markSaved(at: url)
-                self?.uiServices.menuBar.flashConfirmationIcon()
-                self?.notifyInfo(title: L10n.tr("hud.saved_screenshot"), subtitle: url.lastPathComponent, systemImage: "checkmark.circle")
-            case .failure(JiestError.captureCancelled):
-                break
-            case .failure(let error):
-                self?.notifyError(title: L10n.tr("hud.save_failed"), subtitle: error.localizedDescription)
+            if case .success(let url) = result {
+                let capture = CaptureResult(
+                    id: document.id, image: image, scaleFactor: document.scaleFactor, metadata: document.metadata
+                )
+                self?.persistSidecarAndRecordLibrary(doc: document, capture: capture, savedURL: url)
             }
+            completion(result)
         }
     }
 
@@ -1236,7 +1296,7 @@ public final class AppCoordinator: ObservableObject, AppCoordinating {
             guard let self else { return }
             do {
                 let captured = try await self.captureServices.screenCapture.captureArea(rect: nil, options: options)
-                self.performOCR(on: captured.image, region: nil)
+                self.processCapture(captured, quickOCR: true)
             } catch JiestError.captureCancelled {
                 BSLog.capture.debug("Instant OCR cancelled.")
             } catch JiestError.screenRecordingPermissionDenied {
@@ -1250,8 +1310,14 @@ public final class AppCoordinator: ObservableObject, AppCoordinating {
     }
 
     public func performOCR(on image: CGImage, region: CGRect?) {
+        _ = recognizeForClipboard(on: image, region: region) { true }
+    }
+
+    func recognizeForClipboard(
+        on image: CGImage, region: CGRect?, isCurrent: @escaping @MainActor () -> Bool
+    ) -> Task<Void, Never> {
         let prefs = preferencesStore.preferences
-        Task { [weak self] in
+        return Task { [weak self] in
             guard let self else { return }
             do {
                 let ocrResult = try await self.toolsServices.ocr.recognizeText(
@@ -1261,6 +1327,7 @@ public final class AppCoordinator: ObservableObject, AppCoordinating {
                     removeLineBreaks: prefs.ocrRemoveLineBreaks,
                     detectQRCodes: true
                 )
+                guard !Task.isCancelled, isCurrent() else { return }
                 if let qr = ocrResult.qrCodes.first, (ocrResult.fullText.isEmpty || qr.url != nil) {
                     self.systemServices.exportClipboard.copyTextToClipboard(qr.payload)
                     let qrURL = qr.url
@@ -1287,6 +1354,7 @@ public final class AppCoordinator: ObservableObject, AppCoordinating {
                         onAction: {
                             Task { @MainActor in
                                 if let translated = await SelectionTranslator.translateToPreferredChinese(recognized) {
+                                    guard isCurrent() else { return }
                                     self.systemServices.exportClipboard.copyTextToClipboard(translated)
                                     self.notifyInfo(title: L10n.tr("hud.translated"), subtitle: String(translated.prefix(80)), systemImage: "character.book.closed")
                                 } else {
@@ -1357,8 +1425,7 @@ public final class AppCoordinator: ObservableObject, AppCoordinating {
             defer { self.uiServices.editorWindows.setEditorHidden(false) }
             do {
                 let captured = try await self.captureServices.screenCapture.captureArea(rect: nil, options: options)
-                try session.insertImageOverlay(captured.image, at: nil)
-                self.uiServices.editorWindows.bringEditorToFront()
+                self.processCapture(captured, appendTo: session)
             } catch JiestError.captureCancelled {
                 BSLog.capture.debug("Append capture cancelled.")
             } catch JiestError.screenRecordingPermissionDenied {

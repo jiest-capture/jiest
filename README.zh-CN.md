@@ -57,8 +57,13 @@
 # 生成 Jiest.xcodeproj 并编译 Debug 版本
 ./scripts/build.sh build
 
-# 运行完整 XCTest 单元测试套件
+# 后台运行 XCTest，使用独立剪贴板，不注册全局快捷键
+# 默认 TestOptimized (-O)，可指定 CONFIGURATION=Debug
 ./scripts/build.sh test
+
+# 滚动截图基准，查找 JIEST_SCROLL_METRICS。使用独立测试构建和合成帧
+./scripts/build.sh benchmark
+CONFIGURATION=Release ./scripts/build.sh benchmark
 
 # 一键编译并运行全部单元测试
 ./scripts/build.sh all
@@ -100,7 +105,7 @@ open .build/DerivedData/Build/Products/Debug/Jiest.app
 ## `jiest://` URL Scheme 示例
 
 - `jiest://show` — 激活编辑器主窗口
-- `jiest://settings?tab=general|saveAndExport|hotkeys|advanced` — 打开指定偏好设置标签页
+- `jiest://settings?tab=general|capture|recording|editor|saveAndExport|hotkeys|privacy|advanced` — 打开指定偏好设置标签页
 - `jiest://grab/fullscreen?then=copy,save,pin` — 全屏截图并串联复制、保存、置顶动作
 - `jiest://grab/area` · `jiest://grab/window` · `jiest://grab/scrolling` · `jiest://grab/delayed=5`
 - `jiest://ocr` — 区域框选并执行离线文字/二维码识别

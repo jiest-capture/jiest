@@ -20,8 +20,14 @@ struct VectorPDFExporter: Sendable {
         // Split annotations into raster-dependent layers (conceal, spotlight, magnifier, imageOverlay)
         // and crisp vector layers (line, arrow, rectangle, oval, text, freehand, highlighter, counter, ruler).
         var rasterOnlyDoc = document
-        let vectorAnnotations = document.annotations.filter { Self.isVectorEligible($0) }
-        let rasterAnnotations = document.annotations.filter { !Self.isVectorEligible($0) }
+        try document.requireOutputReady()
+        // Never embed readable text or paths beneath a redaction in the exported PDF.
+        let flatten = document.annotations.contains {
+            if case .conceal = $0.kind { return true }
+            return false
+        }
+        let vectorAnnotations = flatten ? [] : document.annotations.filter { Self.isVectorEligible($0) }
+        let rasterAnnotations = flatten ? document.annotations : document.annotations.filter { !Self.isVectorEligible($0) }
 
         let insets = renderer.computeExtendedCanvasInsets(for: document)
         rasterOnlyDoc.annotations = rasterAnnotations

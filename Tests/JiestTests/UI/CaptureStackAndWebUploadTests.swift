@@ -1245,8 +1245,6 @@ final class CaptureStackAndWebUploadTests: XCTestCase {
         XCTAssertFalse(editorController.isWindowClosed)
 
         // Layout the hosted toolbar hierarchy and verify the rightmost top-toolbar button is indeed at the far right edge
-        window.alphaValue = 0.0
-        window.orderBack(nil)
         window.layoutIfNeeded()
         contentView.layoutSubtreeIfNeeded()
         window.displayIfNeeded()
