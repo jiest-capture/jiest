@@ -2,6 +2,8 @@
 
 # Jiest
 
+![Jiest-logo.png](https://avatars.githubusercontent.com/u/368960197)
+
 **Jiest** 是一款基于 **Swift 6**（`SWIFT_STRICT_CONCURRENCY = complete`）与 **AppKit + SwiftUI** 混合架构构建的 macOS 原生截图、录屏、屏幕测量取色、无损矢量标注、背景美化与本地视觉索引工作流工具，面向 **macOS 14.0+**，所有图像处理与视觉识别均 **100% 在本地离线完成**。
 
 ---

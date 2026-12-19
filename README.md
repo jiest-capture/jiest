@@ -2,6 +2,8 @@
 
 # Jiest
 
+![Jiest-logo.png](https://avatars.githubusercontent.com/u/368960197)
+
 **Jiest** is a native macOS screenshot, screen recording, pixel measurement & color picking, non-destructive vector annotation, background beautification, and local visual indexing workflow utility built with **Swift 6** (`SWIFT_STRICT_CONCURRENCY = complete`) and a hybrid **AppKit + SwiftUI** architecture. Designed for **macOS 14.0+**, all image processing and visual recognition run **100% offline on-device**.
 
 ---
