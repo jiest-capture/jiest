@@ -7,6 +7,7 @@ CONFIGURATION="${CONFIGURATION:-Release}"
 DERIVED_DATA="${DERIVED_DATA:-$ROOT_DIR/.build/DerivedDataRelease}"
 OUT_DIR="${OUT_DIR:-$ROOT_DIR/.build/dist}"
 VOLUME_NAME="${VOLUME_NAME:-$APP_NAME}"
+ARCH="${ARCH:-all}"
 
 APP_PATH=""
 OUTPUT_DMG=""
@@ -23,13 +24,17 @@ usage() {
 Usage: $(basename "$0") [options]
 
 Default behavior:
-  1. Clean build from scratch (xcodegen + xcodebuild clean build, Release)
+  1. Clean build from scratch for both Apple Silicon (arm64) and Intel (x86_64) (Release)
   2. Strip debug symbols (no debugging info / no dSYM)
-  3. Sign and package into compressed UDZO .dmg
+  3. Sign and package each architecture into a compressed UDZO .dmg:
+       $OUT_DIR/${APP_NAME}-<version>-arm64.dmg
+       $OUT_DIR/${APP_NAME}-<version>-x86_64.dmg
 
 Options:
+  --arch <target>             Target architecture: all (default: arm64 + x86_64),
+                              arm64, x86_64 (aliases: x64, intel), or universal
   --app <path>                Use existing .app bundle (implies --skip-build)
-  --output <path>             Output .dmg file path (default: $OUT_DIR/${APP_NAME}-<version>.dmg)
+  --output <path>             Output .dmg file path (single-target only)
   --out-dir <dir>             Output directory when --output is omitted (default: $OUT_DIR)
   --config <Debug|Release>    Build configuration (default: $CONFIGURATION)
   --volume-name <name>        Mounted DMG volume name (default: $VOLUME_NAME)
@@ -45,8 +50,44 @@ Options:
 USAGE
 }
 
+normalize_arch() {
+  local raw="$1"
+  case "$raw" in
+    all|both)
+      printf 'all'
+      ;;
+    arm64|apple-silicon|apple_silicon|m1)
+      printf 'arm64'
+      ;;
+    x86_64|x64|intel|amd64)
+      printf 'x86_64'
+      ;;
+    universal|fat)
+      printf 'universal'
+      ;;
+    *)
+      echo "Error: Unsupported --arch '$raw'. Expected: all, arm64, x86_64 (or x64/intel), universal." >&2
+      exit 2
+      ;;
+  esac
+}
+
+ensure_xcode_developer_dir() {
+  if [ -z "${DEVELOPER_DIR:-}" ]; then
+    if ! xcodebuild -version >/dev/null 2>&1 && [ -d "/Applications/Xcode.app/Contents/Developer" ]; then
+      export DEVELOPER_DIR="/Applications/Xcode.app/Contents/Developer"
+      echo "==> Using DEVELOPER_DIR=$DEVELOPER_DIR"
+    fi
+  fi
+}
+
 while [ $# -gt 0 ]; do
   case "$1" in
+    --arch)
+      [ $# -ge 2 ] || { echo "Error: --arch requires a target (all|arm64|x86_64|universal)." >&2; exit 2; }
+      ARCH="$2"
+      shift 2
+      ;;
     --app)
       [ $# -ge 2 ] || { echo "Error: --app requires a path." >&2; exit 2; }
       APP_PATH="$2"
@@ -119,22 +160,132 @@ while [ $# -gt 0 ]; do
   esac
 done
 
+ARCH="$(normalize_arch "$ARCH")"
+
 command -v hdiutil >/dev/null 2>&1 || { echo "Error: hdiutil not found (macOS required)." >&2; exit 1; }
 
-# 1. Clean build from scratch without debug symbols (unless skipped)
-if [ "$SKIP_BUILD" -eq 0 ]; then
-  echo "==> Generating Xcode project via XcodeGen..."
-  xcodegen generate --spec "$ROOT_DIR/project.yml"
+TARGET_ARCHS=()
+if [ -n "$APP_PATH" ]; then
+  TARGET_ARCHS=("custom")
+else
+  case "$ARCH" in
+    all)
+      TARGET_ARCHS=("arm64" "x86_64")
+      ;;
+    arm64|x86_64|universal)
+      TARGET_ARCHS=("$ARCH")
+      ;;
+  esac
+fi
 
-  BUILD_ARGS=(
+if [ "${#TARGET_ARCHS[@]}" -gt 1 ] && [ -n "$OUTPUT_DMG" ]; then
+  echo "Error: --output cannot be used when packaging multiple architectures (--arch all)." >&2
+  echo "Use --out-dir <dir> instead, or pass --arch arm64 / --arch x86_64 / --arch universal." >&2
+  exit 2
+fi
+
+CURRENT_WORK_DIR=""
+CURRENT_MOUNT_DEV=""
+CURRENT_MOUNT_POINT=""
+
+cleanup_current_work() {
+  if [ -n "$CURRENT_MOUNT_DEV" ]; then
+    hdiutil detach "$CURRENT_MOUNT_DEV" -quiet 2>/dev/null || hdiutil detach "$CURRENT_MOUNT_DEV" -force -quiet 2>/dev/null || true
+  elif [ -n "$CURRENT_MOUNT_POINT" ] && [ -d "$CURRENT_MOUNT_POINT" ]; then
+    hdiutil detach "$CURRENT_MOUNT_POINT" -quiet 2>/dev/null || hdiutil detach "$CURRENT_MOUNT_POINT" -force -quiet 2>/dev/null || true
+  fi
+  if [ -n "$CURRENT_WORK_DIR" ] && [ -d "$CURRENT_WORK_DIR" ]; then
+    rm -rf "$CURRENT_WORK_DIR"
+  fi
+  CURRENT_WORK_DIR=""
+  CURRENT_MOUNT_DEV=""
+  CURRENT_MOUNT_POINT=""
+}
+trap cleanup_current_work EXIT
+
+detect_bundle_arch_label() {
+  local app_bundle="$1"
+  local bin_path="$app_bundle/Contents/MacOS/$APP_NAME"
+  if [ ! -f "$bin_path" ] || ! command -v lipo >/dev/null 2>&1; then
+    printf ''
+    return
+  fi
+  local archs
+  archs="$(lipo -archs "$bin_path" 2>/dev/null || true)"
+  case "$archs" in
+    "arm64")
+      printf 'arm64'
+      ;;
+    "x86_64")
+      printf 'x86_64'
+      ;;
+    *"arm64"*"x86_64"*|*"x86_64"*"arm64"*)
+      printf 'universal'
+      ;;
+    *)
+      printf ''
+      ;;
+  esac
+}
+
+verify_bundle_archs() {
+  local app_bundle="$1"
+  local target_arch="$2"
+  local expected=""
+  case "$target_arch" in
+    arm64) expected="arm64" ;;
+    x86_64) expected="x86_64" ;;
+    universal) expected="universal" ;;
+    *) return 0 ;;
+  esac
+
+  local binaries=("$app_bundle/Contents/MacOS/$APP_NAME")
+  local helper_bin="$app_bundle/Contents/Helpers/JiestHelper.app/Contents/MacOS/JiestHelper"
+  if [ -f "$helper_bin" ]; then
+    binaries+=("$helper_bin")
+  fi
+
+  local bin actual
+  for bin in "${binaries[@]}"; do
+    actual="$(lipo -archs "$bin" 2>/dev/null || true)"
+    if [ "$expected" = "universal" ]; then
+      if [[ "$actual" != *arm64* ]] || [[ "$actual" != *x86_64* ]]; then
+        echo "Error: Expected universal (arm64 + x86_64) binary at '$bin', got '$actual'." >&2
+        exit 1
+      fi
+    elif [ "$actual" != "$expected" ]; then
+      echo "Error: Expected '$expected' binary at '$bin', got '$actual'." >&2
+      exit 1
+    fi
+  done
+}
+
+build_for_arch() {
+  local target_arch="$1"
+  local arch_derived_data="$2"
+  local xcode_archs=""
+
+  case "$target_arch" in
+    arm64) xcode_archs="arm64" ;;
+    x86_64) xcode_archs="x86_64" ;;
+    universal) xcode_archs="arm64 x86_64" ;;
+    *)
+      echo "Error: Cannot build unknown arch '$target_arch'." >&2
+      exit 1
+      ;;
+  esac
+
+  local build_args=(
     -project "$ROOT_DIR/Jiest.xcodeproj"
     -scheme "$APP_NAME"
     -configuration "$CONFIGURATION"
-    -derivedDataPath "$DERIVED_DATA"
+    -derivedDataPath "$arch_derived_data"
+    "ARCHS=$xcode_archs"
+    ONLY_ACTIVE_ARCH=NO
   )
 
   if [ "$STRIP_DEBUG" -eq 1 ]; then
-    BUILD_ARGS+=(
+    build_args+=(
       GCC_GENERATE_DEBUGGING_SYMBOLS=NO
       COPY_PHASE_STRIP=YES
       STRIP_INSTALLED_PRODUCT=YES
@@ -144,94 +295,110 @@ if [ "$SKIP_BUILD" -eq 0 ]; then
   fi
 
   if [ "$CLEAN_BUILD" -eq 1 ]; then
-    echo "==> Clean building ${APP_NAME} (${CONFIGURATION}, strip_debug=${STRIP_DEBUG})..."
-    BUILD_ARGS+=(clean build)
+    echo "==> Clean building ${APP_NAME} (${CONFIGURATION}, arch=${target_arch}, strip_debug=${STRIP_DEBUG})..."
+    build_args+=(clean build)
   else
-    echo "==> Building ${APP_NAME} (${CONFIGURATION}, strip_debug=${STRIP_DEBUG})..."
-    BUILD_ARGS+=(build)
+    echo "==> Building ${APP_NAME} (${CONFIGURATION}, arch=${target_arch}, strip_debug=${STRIP_DEBUG})..."
+    build_args+=(build)
   fi
 
-  xcodebuild "${BUILD_ARGS[@]}"
-fi
-
-if [ -z "$APP_PATH" ]; then
-  APP_PATH="$DERIVED_DATA/Build/Products/$CONFIGURATION/${APP_NAME}.app"
-fi
-
-if [ ! -d "$APP_PATH" ]; then
-  echo "Error: App bundle not found at '$APP_PATH'." >&2
-  exit 1
-fi
-
-# 2. Read version from Info.plist
-INFO_PLIST="$APP_PATH/Contents/Info.plist"
-VERSION=""
-if [ -f "$INFO_PLIST" ]; then
-  VERSION="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$INFO_PLIST" 2>/dev/null || true)"
-fi
-VERSION="${VERSION:-0.0.0}"
-
-if [ -z "$OUTPUT_DMG" ]; then
-  mkdir -p "$OUT_DIR"
-  OUTPUT_DMG="$OUT_DIR/${APP_NAME}-${VERSION}.dmg"
-else
-  mkdir -p "$(dirname "$OUTPUT_DMG")"
-fi
-
-# 3. Prepare staging directory with cleanup trap
-WORK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/${APP_NAME}-dmg.XXXXXX")"
-STAGING_DIR="$WORK_DIR/staging"
-RW_DMG="$WORK_DIR/${APP_NAME}-rw.dmg"
-MOUNT_POINT=""
-MOUNT_DEV=""
-
-cleanup() {
-  if [ -n "$MOUNT_DEV" ]; then
-    hdiutil detach "$MOUNT_DEV" -quiet 2>/dev/null || hdiutil detach "$MOUNT_DEV" -force -quiet 2>/dev/null || true
-  elif [ -n "$MOUNT_POINT" ] && [ -d "$MOUNT_POINT" ]; then
-    hdiutil detach "$MOUNT_POINT" -quiet 2>/dev/null || hdiutil detach "$MOUNT_POINT" -force -quiet 2>/dev/null || true
-  fi
-  rm -rf "$WORK_DIR"
+  xcodebuild "${build_args[@]}"
 }
-trap cleanup EXIT
 
-mkdir -p "$STAGING_DIR"
-STAGED_APP="$STAGING_DIR/${APP_NAME}.app"
-echo "==> Staging ${APP_NAME}.app..."
-ditto "$APP_PATH" "$STAGED_APP"
-ln -s /Applications "$STAGING_DIR/Applications"
+SUMMARY_LINES=()
 
-# 4. Sign staged app using scripts/install.sh (keeps signing logic consistent)
-if [ "$SKIP_SIGN" -eq 0 ]; then
-  echo "==> Signing staged ${APP_NAME}.app (identity: ${SIGN_IDENTITY})..."
-  SIGN_IDENTITY="$SIGN_IDENTITY" "$ROOT_DIR/scripts/install.sh" --sign-only "$STAGED_APP"
-fi
+package_single_target() {
+  local target_arch="$1"
+  local arch_derived_data="${DERIVED_DATA}-${target_arch}"
+  local current_app_path="$APP_PATH"
+  local current_output_dmg="$OUTPUT_DMG"
 
-# 5. Create temporary read-write DMG
-APP_KB="$(du -sk "$STAGING_DIR" | awk '{print $1}')"
-DMG_SIZE_MB="$(( (APP_KB / 1024) + 32 ))"
-echo "==> Creating temporary read-write DMG (${DMG_SIZE_MB}MB)..."
-hdiutil create \
-  -srcfolder "$STAGING_DIR" \
-  -volname "$VOLUME_NAME" \
-  -fs HFS+ \
-  -fsargs "-c c=64,a=16,e=16" \
-  -format UDRW \
-  -size "${DMG_SIZE_MB}m" \
-  "$RW_DMG" >/dev/null
+  if [ "$SKIP_BUILD" -eq 0 ]; then
+    build_for_arch "$target_arch" "$arch_derived_data"
+  fi
 
-# 6. Mount and apply optional Finder layout
-if [ "$APPLY_LAYOUT" -eq 1 ] && command -v osascript >/dev/null 2>&1; then
-  echo "==> Mounting DMG to configure Finder layout..."
-  ATTACH_OUT="$(hdiutil attach -readwrite -noverify -noautoopen "$RW_DMG")"
-  MOUNT_DEV="$(printf '%s\n' "$ATTACH_OUT" | awk '/^\/dev\// {print $1; exit}')"
-  MOUNT_POINT="$(printf '%s\n' "$ATTACH_OUT" | awk -F'\t' 'NF >= 3 && $3 != "" {print $3; exit}')"
+  if [ -z "$current_app_path" ]; then
+    current_app_path="$arch_derived_data/Build/Products/$CONFIGURATION/${APP_NAME}.app"
+  fi
 
-  if [ -n "$MOUNT_POINT" ]; then
-    VOL_BASENAME="$(basename "$MOUNT_POINT")"
-    osascript <<APPLESCRIPT >/dev/null 2>&1 || echo "Warning: Finder layout skipped (GUI session unavailable)."
+  if [ ! -d "$current_app_path" ]; then
+    echo "Error: App bundle not found at '$current_app_path'." >&2
+    exit 1
+  fi
+
+  if [ "$target_arch" != "custom" ]; then
+    verify_bundle_archs "$current_app_path" "$target_arch"
+  fi
+
+  # Read version from Info.plist
+  local info_plist="$current_app_path/Contents/Info.plist"
+  local version=""
+  if [ -f "$info_plist" ]; then
+    version="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$info_plist" 2>/dev/null || true)"
+  fi
+  version="${version:-0.0.0}"
+
+  local arch_suffix="$target_arch"
+  if [ "$target_arch" = "custom" ]; then
+    arch_suffix="$(detect_bundle_arch_label "$current_app_path")"
+  fi
+
+  if [ -z "$current_output_dmg" ]; then
+    mkdir -p "$OUT_DIR"
+    if [ -n "$arch_suffix" ]; then
+      current_output_dmg="$OUT_DIR/${APP_NAME}-${version}-${arch_suffix}.dmg"
+    else
+      current_output_dmg="$OUT_DIR/${APP_NAME}-${version}.dmg"
+    fi
+  else
+    mkdir -p "$(dirname "$current_output_dmg")"
+  fi
+
+  # Prepare staging directory
+  CURRENT_WORK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/${APP_NAME}-dmg.XXXXXX")"
+  local staging_dir="$CURRENT_WORK_DIR/staging"
+  local rw_dmg="$CURRENT_WORK_DIR/${APP_NAME}-rw.dmg"
+
+  mkdir -p "$staging_dir"
+  local staged_app="$staging_dir/${APP_NAME}.app"
+  echo "==> Staging ${APP_NAME}.app (${arch_suffix:-custom})..."
+  ditto "$current_app_path" "$staged_app"
+  ln -s /Applications "$staging_dir/Applications"
+
+  # Sign staged app using scripts/install.sh (keeps signing logic consistent)
+  if [ "$SKIP_SIGN" -eq 0 ]; then
+    echo "==> Signing staged ${APP_NAME}.app (identity: ${SIGN_IDENTITY})..."
+    SIGN_IDENTITY="$SIGN_IDENTITY" "$ROOT_DIR/scripts/install.sh" --sign-only "$staged_app"
+  fi
+
+  # Create temporary read-write DMG
+  local app_kb dmg_size_mb
+  app_kb="$(du -sk "$staging_dir" | awk '{print $1}')"
+  dmg_size_mb="$(( (app_kb / 1024) + 32 ))"
+  echo "==> Creating temporary read-write DMG (${dmg_size_mb}MB)..."
+  hdiutil create \
+    -srcfolder "$staging_dir" \
+    -volname "$VOLUME_NAME" \
+    -fs HFS+ \
+    -fsargs "-c c=64,a=16,e=16" \
+    -format UDRW \
+    -size "${dmg_size_mb}m" \
+    "$rw_dmg" >/dev/null
+
+  # Mount and apply optional Finder layout
+  if [ "$APPLY_LAYOUT" -eq 1 ] && command -v osascript >/dev/null 2>&1; then
+    echo "==> Mounting DMG to configure Finder layout..."
+    local attach_out
+    attach_out="$(hdiutil attach -readwrite -noverify -noautoopen "$rw_dmg")"
+    CURRENT_MOUNT_DEV="$(printf '%s\n' "$attach_out" | awk '/^\/dev\// {print $1; exit}')"
+    CURRENT_MOUNT_POINT="$(printf '%s\n' "$attach_out" | awk -F'\t' 'NF >= 3 && $3 != "" {print $3; exit}')"
+
+    if [ -n "$CURRENT_MOUNT_POINT" ]; then
+      local vol_basename
+      vol_basename="$(basename "$CURRENT_MOUNT_POINT")"
+      osascript <<APPLESCRIPT >/dev/null 2>&1 || echo "Warning: Finder layout skipped (GUI session unavailable)."
 tell application "Finder"
-  tell disk "${VOL_BASENAME}"
+  tell disk "${vol_basename}"
     open
     set current view of container window to icon view
     set toolbar visible of container window to false
@@ -250,47 +417,65 @@ tell application "Finder"
   end tell
 end tell
 APPLESCRIPT
-    sync
-    hdiutil detach "$MOUNT_DEV" -quiet || { sleep 2; hdiutil detach "$MOUNT_DEV" -force -quiet; }
-    MOUNT_DEV=""
-    MOUNT_POINT=""
+      sync
+      hdiutil detach "$CURRENT_MOUNT_DEV" -quiet || { sleep 2; hdiutil detach "$CURRENT_MOUNT_DEV" -force -quiet; }
+      CURRENT_MOUNT_DEV=""
+      CURRENT_MOUNT_POINT=""
+    fi
   fi
+
+  # Convert to compressed read-only UDZO DMG
+  rm -f "$current_output_dmg"
+  echo "==> Compressing final DMG to $current_output_dmg..."
+  hdiutil convert "$rw_dmg" \
+    -format UDZO \
+    -imagekey zlib-level=9 \
+    -o "$current_output_dmg" >/dev/null
+
+  cleanup_current_work
+
+  # Sign final DMG if using a non-ad-hoc certificate
+  if [ "$SKIP_SIGN" -eq 0 ] && [ "$SIGN_IDENTITY" != "-" ]; then
+    local resolved_id="$SIGN_IDENTITY"
+    if [ "$resolved_id" = "auto" ]; then
+      resolved_id="$(security find-identity -v -p codesigning 2>/dev/null | awk -F'"' '/Developer ID Application:/ {print $2; exit}')"
+    fi
+    if [ -n "$resolved_id" ] && [ "$resolved_id" != "-" ]; then
+      echo "==> Signing DMG with '${resolved_id}'..."
+      codesign --force --sign "$resolved_id" --timestamp "$current_output_dmg"
+      codesign --verify --verbose=2 "$current_output_dmg"
+    fi
+  fi
+
+  # Optional notarization + stapling
+  if [ -n "$NOTARIZE_PROFILE" ]; then
+    echo "==> Submitting DMG for notarization (profile: ${NOTARIZE_PROFILE})..."
+    xcrun notarytool submit "$current_output_dmg" --keychain-profile "$NOTARIZE_PROFILE" --wait
+    echo "==> Stapling notarization ticket..."
+    xcrun stapler staple "$current_output_dmg"
+  fi
+
+  local dmg_size dmg_sha256
+  dmg_size="$(du -h "$current_output_dmg" | awk '{print $1}')"
+  dmg_sha256="$(shasum -a 256 "$current_output_dmg" | awk '{print $1}')"
+
+  SUMMARY_LINES+=("    [${arch_suffix:-custom}] $current_output_dmg ($dmg_size)  SHA256: $dmg_sha256")
+}
+
+# 1. Generate Xcode project once up front when building
+if [ "$SKIP_BUILD" -eq 0 ]; then
+  ensure_xcode_developer_dir
+  echo "==> Generating Xcode project via XcodeGen..."
+  xcodegen generate --spec "$ROOT_DIR/project.yml"
 fi
 
-# 7. Convert to compressed read-only UDZO DMG
-rm -f "$OUTPUT_DMG"
-echo "==> Compressing final DMG to $OUTPUT_DMG..."
-hdiutil convert "$RW_DMG" \
-  -format UDZO \
-  -imagekey zlib-level=9 \
-  -o "$OUTPUT_DMG" >/dev/null
-
-# 8. Sign final DMG if using a non-ad-hoc certificate
-if [ "$SKIP_SIGN" -eq 0 ] && [ "$SIGN_IDENTITY" != "-" ]; then
-  RESOLVED_ID="$SIGN_IDENTITY"
-  if [ "$RESOLVED_ID" = "auto" ]; then
-    RESOLVED_ID="$(security find-identity -v -p codesigning 2>/dev/null | awk -F'"' '/Developer ID Application:/ {print $2; exit}')"
-  fi
-  if [ -n "$RESOLVED_ID" ] && [ "$RESOLVED_ID" != "-" ]; then
-    echo "==> Signing DMG with '${RESOLVED_ID}'..."
-    codesign --force --sign "$RESOLVED_ID" --timestamp "$OUTPUT_DMG"
-    codesign --verify --verbose=2 "$OUTPUT_DMG"
-  fi
-fi
-
-# 9. Optional notarization + stapling
-if [ -n "$NOTARIZE_PROFILE" ]; then
-  echo "==> Submitting DMG for notarization (profile: ${NOTARIZE_PROFILE})..."
-  xcrun notarytool submit "$OUTPUT_DMG" --keychain-profile "$NOTARIZE_PROFILE" --wait
-  echo "==> Stapling notarization ticket..."
-  xcrun stapler staple "$OUTPUT_DMG"
-fi
-
-DMG_SIZE="$(du -h "$OUTPUT_DMG" | awk '{print $1}')"
-DMG_SHA256="$(shasum -a 256 "$OUTPUT_DMG" | awk '{print $1}')"
+# 2. Build and package each target architecture
+for target in "${TARGET_ARCHS[@]}"; do
+  package_single_target "$target"
+done
 
 echo ""
 echo "==> DMG ready:"
-echo "    Path:   $OUTPUT_DMG"
-echo "    Size:   $DMG_SIZE"
-echo "    SHA256: $DMG_SHA256"
+for line in "${SUMMARY_LINES[@]}"; do
+  printf '%s\n' "$line"
+done

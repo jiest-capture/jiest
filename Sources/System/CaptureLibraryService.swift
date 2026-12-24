@@ -161,31 +161,45 @@ public actor CaptureLibraryService: CaptureLibraryServicing {
         let resolvedSidecarURL: URL
         #if DEBUG
         let isXCTest = ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil
-        #else
-        let isXCTest = false
         #endif
 
         if let databaseURL {
             resolvedDBURL = databaseURL
-        } else if isXCTest {
-            let sandboxDir = URL(fileURLWithPath: NSTemporaryDirectory())
-                .appendingPathComponent("JiestTestSandbox-\(UUID().uuidString)", isDirectory: true)
-            try? FileManager.default.createDirectory(at: sandboxDir, withIntermediateDirectories: true)
-            resolvedDBURL = sandboxDir.appendingPathComponent("library_index.sqlite3")
         } else {
+            #if DEBUG
+            if isXCTest {
+                let sandboxDir = URL(fileURLWithPath: NSTemporaryDirectory())
+                    .appendingPathComponent("JiestTestSandbox-\(UUID().uuidString)", isDirectory: true)
+                try? FileManager.default.createDirectory(at: sandboxDir, withIntermediateDirectories: true)
+                resolvedDBURL = sandboxDir.appendingPathComponent("library_index.sqlite3")
+            } else {
+                resolvedDBURL = nil
+            }
+            #else
             resolvedDBURL = nil
+            #endif
+        }
+
+        let defaultSidecarURL = {
+            let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+                ?? URL(fileURLWithPath: NSTemporaryDirectory())
+            return appSupport
+                .appendingPathComponent("Jiest", isDirectory: true)
+                .appendingPathComponent("Sidecars", isDirectory: true)
         }
 
         if let sidecarsDirectoryURL {
             resolvedSidecarURL = sidecarsDirectoryURL
-        } else if isXCTest, let dbDir = resolvedDBURL?.deletingLastPathComponent() {
-            resolvedSidecarURL = dbDir.appendingPathComponent("Sidecars", isDirectory: true)
         } else {
-            let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
-                ?? URL(fileURLWithPath: NSTemporaryDirectory())
-            resolvedSidecarURL = appSupport
-                .appendingPathComponent("Jiest", isDirectory: true)
-                .appendingPathComponent("Sidecars", isDirectory: true)
+            #if DEBUG
+            if isXCTest, let dbDir = resolvedDBURL?.deletingLastPathComponent() {
+                resolvedSidecarURL = dbDir.appendingPathComponent("Sidecars", isDirectory: true)
+            } else {
+                resolvedSidecarURL = defaultSidecarURL()
+            }
+            #else
+            resolvedSidecarURL = defaultSidecarURL()
+            #endif
         }
 
         self.sqliteStore = LibrarySQLiteStore(databaseURL: resolvedDBURL)
