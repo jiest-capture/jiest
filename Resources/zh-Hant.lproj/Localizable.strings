@@ -937,7 +937,7 @@
 "redact.kind.credit_card" = "信用卡號";
 "redact.kind.id_card" = "證件號碼";
 "redact.kind.address" = "地址";
-"redact.kind.private_key" = "私鑰";
+"redact.kind.private_key" = "私鑰 / 憑證 / CSR";
 "redact.kind.birthday" = "生日";
 "redact.kind.face" = "人臉";
 "editor.toolbar.auto_redact" = "智慧脫敏";

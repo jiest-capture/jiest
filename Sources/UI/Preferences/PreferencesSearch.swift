@@ -588,11 +588,24 @@ enum PreferencesSearchCatalog {
             )
         ]
         for kind in SensitiveEntityKind.allCases {
+            var kindKeywords = ["redact", "privacy", "脱敏", "脫敏", "遮蔽", kind.rawValue]
+            switch kind {
+            case .apiKey:
+                kindKeywords.append(contentsOf: ["sk-", "openai", "anthropic", "token", "secret", "密钥", "金鑰"])
+            case .privateKey:
+                kindKeywords.append(contentsOf: [
+                    "私钥", "私鑰", "密钥", "金鑰", "证书", "憑證", "CSR",
+                    "SSH", "SM2", "RSA", "EC", "ECDSA", "Ed25519", "PuTTY", "PEM", "PKCS", "X.509",
+                    "certificate", "cert", "key", "private key", "encrypted", "protected"
+                ])
+            default:
+                break
+            }
             results.append(
                 item(
                     "privacy.redaction.\(kind.rawValue)", tab: .privacy, sectionID: "privacy.redaction",
                     section: redaction, title: kind.displayName,
-                    keywords: ["redact", "privacy", "脱敏", "脫敏", "遮蔽", kind.rawValue]
+                    keywords: kindKeywords
                 )
             )
         }

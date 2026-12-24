@@ -937,7 +937,7 @@
 "redact.kind.credit_card" = "Credit Card";
 "redact.kind.id_card" = "ID Number";
 "redact.kind.address" = "Address";
-"redact.kind.private_key" = "Private Key";
+"redact.kind.private_key" = "Keys / Certs / CSR";
 "redact.kind.birthday" = "Birthday";
 "redact.kind.face" = "Face";
 "editor.toolbar.auto_redact" = "Auto-Redact";

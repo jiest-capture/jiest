@@ -92,10 +92,10 @@ public struct OCRRedactionGateway: Sendable {
             replacement: "[REDACTED_SECRET]",
             options: [.caseInsensitive]
         ),
-        // OpenAI / Anthropic / GitHub / Stripe / AWS / Slack / Google API keys
+        // OpenAI / Anthropic / general sk-xxxx / GitHub / Stripe / AWS / Slack / Google API keys
         CompiledRule(
             name: "api_key",
-            pattern: #"\b(?:sk-(?:proj-|ant-)?[A-Za-z0-9_-]{20,}|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|AKIA[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{35}|xox[baprs]-[0-9A-Za-z-]{10,}|pk_(?:live|test)_[0-9A-Za-z]{16,}|sk_(?:live|test)_[0-9A-Za-z]{16,})\b"#,
+            pattern: #"\b(?:sk-(?!ssh-|ecdsa-)[A-Za-z0-9_-]{4,}|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|AKIA[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{35}|xox[baprs]-[0-9A-Za-z-]{10,}|pk_(?:live|test)_[0-9A-Za-z]{16,}|sk_(?:live|test)_[0-9A-Za-z]{16,})\b"#,
             replacement: "[REDACTED_KEY]"
         ),
         // Bearer / Authorization headers & explicit password/secret assignments
@@ -132,11 +132,14 @@ public struct OCRRedactionGateway: Sendable {
             replacement: "[REDACTED_IP]",
             validator: { $0 != "127.0.0.1" && $0 != "0.0.0.0" }
         ),
-        // Email addresses
+        // Email addresses (skip OpenSSH key/cert algorithm names such as `sk-ssh-ed25519@openssh.com`
+        // and `ssh-ed25519-cert-v01@openssh.com` so the key-type identifier stays intact while the key
+        // blob is masked by `maskPrivateKeys`).
         CompiledRule(
             name: "email",
             pattern: #"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b"#,
-            replacement: "[REDACTED_EMAIL]"
+            replacement: "[REDACTED_EMAIL]",
+            validator: { !SensitiveEntityScanner.isOpenSSHAlgorithmIdentifier($0) }
         ),
         // Mainland China mobile: non-digit or start, 1[3-9] + 9 digits, non-digit or end
         CompiledRule(
