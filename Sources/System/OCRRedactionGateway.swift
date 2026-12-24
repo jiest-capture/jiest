@@ -471,6 +471,9 @@ public struct OCRRedactionGateway: Sendable {
         let maskedAddresses = SensitiveEntityScanner.maskAddresses(in: working)
         working = maskedAddresses.0
         totalRedactions += maskedAddresses.1
+        let maskedCVVs = SensitiveEntityScanner.maskCardSecurityCodes(in: working)
+        working = maskedCVVs.0
+        totalRedactions += maskedCVVs.1
         let activeRules = extraRules.isEmpty ? compiledRules : (compiledRules + extraRules)
 
         for rule in activeRules {

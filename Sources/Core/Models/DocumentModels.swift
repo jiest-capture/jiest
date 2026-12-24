@@ -668,6 +668,7 @@ public enum SensitiveEntityKind: String, Sendable, Codable, CaseIterable, Hashab
     case apiKey
     case jwt
     case creditCard
+    case cardSecurityCode
     case idCard
     case address
     case privateKey
@@ -701,10 +702,10 @@ public enum SensitiveEntityKind: String, Sendable, Codable, CaseIterable, Hashab
     case chatAvatars
     case chatMentions
 
-    /// Only the 12 core kinds are enabled by default; all 19 extended kinds are opt-in in Preferences.
+    /// Only the 13 core kinds are enabled by default; all 19 extended kinds are opt-in in Preferences.
     public var isEnabledByDefault: Bool {
         switch self {
-        case .email, .phone, .ipv4, .ipv6, .apiKey, .jwt, .creditCard, .idCard, .address, .privateKey, .birthday, .face:
+        case .email, .phone, .ipv4, .ipv6, .apiKey, .jwt, .creditCard, .cardSecurityCode, .idCard, .address, .privateKey, .birthday, .face:
             return true
         case .qrAndBarcode, .authCodesAndLicenses, .signedAndShareLinks, .httpSessionHeaders,
              .cloudAndDevSecrets, .localPathsAndIntranet, .cryptoSecretsAndWallets, .bankAndCardDetails,
@@ -717,7 +718,7 @@ public enum SensitiveEntityKind: String, Sendable, Codable, CaseIterable, Hashab
 
     public var group: SensitiveEntityGroup {
         switch self {
-        case .email, .phone, .ipv4, .ipv6, .apiKey, .jwt, .creditCard, .idCard, .address, .privateKey, .birthday, .face:
+        case .email, .phone, .ipv4, .ipv6, .apiKey, .jwt, .creditCard, .cardSecurityCode, .idCard, .address, .privateKey, .birthday, .face:
             return .core
         case .qrAndBarcode, .authCodesAndLicenses, .signedAndShareLinks, .httpSessionHeaders,
              .cloudAndDevSecrets, .localPathsAndIntranet:
@@ -741,6 +742,7 @@ public enum SensitiveEntityKind: String, Sendable, Codable, CaseIterable, Hashab
         case .apiKey: return L10n.tr("redact.kind.api_key")
         case .jwt: return L10n.tr("redact.kind.jwt")
         case .creditCard: return L10n.tr("redact.kind.credit_card")
+        case .cardSecurityCode: return L10n.tr("redact.kind.card_security_code")
         case .idCard: return L10n.tr("redact.kind.id_card")
         case .address: return L10n.tr("redact.kind.address")
         case .privateKey: return L10n.tr("redact.kind.private_key")
@@ -802,8 +804,8 @@ public struct AutoRedactionConfig: Sendable, Codable, Equatable {
     /// without turning a kind back on after the user disables it.
     private var kindSchema: Int
 
-    private static let currentKindSchema = 2
-    /// Default enabled entity kinds (12 core kinds only; extended categories are opt-in).
+    private static let currentKindSchema = 3
+    /// Default enabled entity kinds (13 core kinds only; extended categories are opt-in).
     public static let defaultEnabledKinds: Set<SensitiveEntityKind> = Set(
         SensitiveEntityKind.allCases.filter(\.isEnabledByDefault)
     )
@@ -855,6 +857,11 @@ public struct AutoRedactionConfig: Sendable, Codable, Equatable {
             if schema < 2 {
                 if kinds == Self.legacyDefaultKinds || kinds.contains(.idCard) || kinds.contains(.address) {
                     kinds.insert(.birthday)
+                }
+            }
+            if schema < 3 {
+                if kinds == Self.legacyDefaultKinds || kinds.contains(.creditCard) || kinds.contains(.bankAndCardDetails) {
+                    kinds.insert(.cardSecurityCode)
                 }
             }
             self.enabledKinds = kinds

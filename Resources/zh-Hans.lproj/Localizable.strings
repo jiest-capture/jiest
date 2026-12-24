@@ -935,6 +935,7 @@
 "redact.kind.api_key" = "API 密钥 / Token";
 "redact.kind.jwt" = "JWT 令牌";
 "redact.kind.credit_card" = "银行卡号";
+"redact.kind.card_security_code" = "CVV / CV2 安全码";
 "redact.kind.id_card" = "证件号码";
 "redact.kind.address" = "地址";
 "redact.kind.private_key" = "私钥 / 证书 / CSR";

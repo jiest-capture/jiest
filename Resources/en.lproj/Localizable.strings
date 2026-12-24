@@ -935,6 +935,7 @@
 "redact.kind.api_key" = "API Key / Token";
 "redact.kind.jwt" = "JWT";
 "redact.kind.credit_card" = "Credit Card";
+"redact.kind.card_security_code" = "CVV / CV2 Code";
 "redact.kind.id_card" = "ID Number";
 "redact.kind.address" = "Address";
 "redact.kind.private_key" = "Keys / Certs / CSR";

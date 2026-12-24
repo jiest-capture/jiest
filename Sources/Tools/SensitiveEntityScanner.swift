@@ -379,6 +379,11 @@ public enum SensitiveEntityScanner {
                 hits.append((rule.kind, str))
             }
         }
+        if enabledKinds.contains(.cardSecurityCode) {
+            for range in cardSecurityCodeRanges(in: text) {
+                hits.append((.cardSecurityCode, String(text[range])))
+            }
+        }
         if enabledKinds.contains(.address) {
             for range in addressRanges(in: text) {
                 hits.append((.address, String(text[range])))
@@ -417,6 +422,10 @@ public enum SensitiveEntityScanner {
 
     public static func maskPrivateKeys(in text: String) -> (String, Int) {
         replaceRanges(privateKeyRanges(in: text), in: text, with: "[REDACTED_KEY]")
+    }
+
+    public static func maskCardSecurityCodes(in text: String) -> (String, Int) {
+        replaceRanges(cardSecurityCodeRanges(in: text), in: text, with: "[REDACTED_CVV]")
     }
 
     private struct OCRTextLine {
@@ -711,7 +720,45 @@ public enum SensitiveEntityScanner {
     ) {
         let wantAddress = enabledKinds.contains(.address)
         let wantPrivateKey = enabledKinds.contains(.privateKey)
-        guard wantAddress || wantPrivateKey, !lines.isEmpty else { return }
+        let wantCardSecurityCode = enabledKinds.contains(.cardSecurityCode)
+        guard wantAddress || wantPrivateKey || wantCardSecurityCode, !lines.isEmpty else { return }
+
+        if wantCardSecurityCode {
+            let imageBounds = CGRect(x: 0, y: 0, width: imageWidth, height: imageHeight)
+            let cvvLines: [CardSecurityCodeOCRLine] = lines.map { line in
+                CardSecurityCodeOCRLine(
+                    text: line.text,
+                    pixelBox: rawPixelBox(fromNormalized: line.box, imageWidth: imageWidth, imageHeight: imageHeight),
+                    confidence: line.candidate.confidence
+                )
+            }
+            let cvvMatches = Self.detectCardSecurityCodeRegions(
+                lines: cvvLines,
+                imageWidth: imageWidth,
+                imageHeight: imageHeight,
+                subBoxProvider: { lineIndex, range in
+                    guard lines.indices.contains(lineIndex),
+                          let normSub = lines[lineIndex].subBox(for: range) else { return nil }
+                    return rawPixelBox(fromNormalized: normSub, imageWidth: imageWidth, imageHeight: imageHeight)
+                }
+            )
+            for match in cvvMatches {
+                let padded = match.pixelBox
+                    .insetBy(dx: -3.0, dy: -2.0)
+                    .intersection(imageBounds)
+                guard !padded.isNull, !padded.isEmpty, padded.width >= 4, padded.height >= 4 else { continue }
+                results.append(
+                    SensitiveRegion(
+                        kind: .cardSecurityCode,
+                        imageBoundingBox: padded.integral,
+                        matchedPreview: maskPreview(match.digits),
+                        confidence: match.confidence
+                    )
+                )
+            }
+        }
+
+        guard wantAddress || wantPrivateKey else { return }
 
         let sorted = lines.sorted { lhs, rhs in
             let ly = lhs.box.midY

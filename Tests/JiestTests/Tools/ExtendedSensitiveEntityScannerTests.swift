@@ -8,11 +8,11 @@ final class ExtendedSensitiveEntityScannerTests: XCTestCase {
     func testDefaultEnabledKindsContainOnlyOriginalThirteenCoreKinds() {
         let expectedCore: Set<SensitiveEntityKind> = [
             .email, .phone, .ipv4, .ipv6, .apiKey, .jwt,
-            .creditCard, .idCard, .address, .privateKey, .birthday, .face
+            .creditCard, .cardSecurityCode, .idCard, .address, .privateKey, .birthday, .face
         ]
         XCTAssertEqual(AutoRedactionConfig.defaultEnabledKinds, expectedCore)
         XCTAssertEqual(AutoRedactionConfig().enabledKinds, expectedCore)
-        XCTAssertEqual(SensitiveEntityKind.allCases.count, 31)
+        XCTAssertEqual(SensitiveEntityKind.allCases.count, 32)
 
         let optInKinds = Set(SensitiveEntityKind.allCases).subtracting(expectedCore)
         XCTAssertEqual(optInKinds.count, 19)

@@ -592,6 +592,11 @@ enum PreferencesSearchCatalog {
             switch kind {
             case .apiKey:
                 kindKeywords.append(contentsOf: ["sk-", "openai", "anthropic", "token", "secret", "密钥", "金鑰"])
+            case .cardSecurityCode:
+                kindKeywords.append(contentsOf: [
+                    "cvv", "cv2", "cvv2", "cvc", "cvc2", "security code", "card",
+                    "安全码", "安全碼", "卡背面", "校验码", "校驗碼", "银行卡", "信用卡"
+                ])
             case .privateKey:
                 kindKeywords.append(contentsOf: [
                     "私钥", "私鑰", "密钥", "金鑰", "证书", "憑證", "CSR",

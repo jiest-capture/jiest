@@ -192,6 +192,19 @@ final class SensitiveEntityScannerRulesTests: XCTestCase {
         XCTAssertTrue(decoded.enabledKinds.contains(.address))
         XCTAssertTrue(decoded.enabledKinds.contains(.privateKey))
         XCTAssertTrue(decoded.enabledKinds.contains(.birthday))
+        XCTAssertTrue(decoded.enabledKinds.contains(.cardSecurityCode))
+
+        let schema2WithCard = try JSONDecoder().decode(
+            AutoRedactionConfig.self,
+            from: Data(#"{"enabledKinds":["email","creditCard"],"concealMode":"mosaic","concealIntensity":6,"kindSchema":2}"#.utf8)
+        )
+        XCTAssertTrue(schema2WithCard.enabledKinds.contains(.cardSecurityCode))
+
+        let schema3OptedOut = try JSONDecoder().decode(
+            AutoRedactionConfig.self,
+            from: Data(#"{"enabledKinds":["email","creditCard"],"concealMode":"mosaic","concealIntensity":6,"kindSchema":3}"#.utf8)
+        )
+        XCTAssertFalse(schema3OptedOut.enabledKinds.contains(.cardSecurityCode))
 
         let optedOut = try JSONDecoder().decode(
             AutoRedactionConfig.self,
@@ -199,6 +212,7 @@ final class SensitiveEntityScannerRulesTests: XCTestCase {
         )
         XCTAssertFalse(optedOut.enabledKinds.contains(.address))
         XCTAssertFalse(optedOut.enabledKinds.contains(.privateKey))
+        XCTAssertFalse(optedOut.enabledKinds.contains(.cardSecurityCode))
         XCTAssertTrue(optedOut.enabledKinds.contains(.phone))
         XCTAssertFalse(optedOut.autoRedactOnCapture)
 
