@@ -697,8 +697,11 @@ public enum SensitiveEntityKind: String, Sendable, Codable, CaseIterable, Hashab
 
     // Extended Opt-In: Visual & Layout (default OFF)
     case officialSeals
+    case chatNicknames
+    case chatAvatars
+    case chatMentions
 
-    /// Only the 12 core kinds are enabled by default; all 16 extended kinds are opt-in in Preferences.
+    /// Only the 12 core kinds are enabled by default; all 19 extended kinds are opt-in in Preferences.
     public var isEnabledByDefault: Bool {
         switch self {
         case .email, .phone, .ipv4, .ipv6, .apiKey, .jwt, .creditCard, .idCard, .address, .privateKey, .birthday, .face:
@@ -706,7 +709,8 @@ public enum SensitiveEntityKind: String, Sendable, Codable, CaseIterable, Hashab
         case .qrAndBarcode, .authCodesAndLicenses, .signedAndShareLinks, .httpSessionHeaders,
              .cloudAndDevSecrets, .localPathsAndIntranet, .cryptoSecretsAndWallets, .bankAndCardDetails,
              .moneyFigures, .globalPhoneAndAddress, .passportAndGlobalIDs, .travelAndOrders,
-             .locationAndVehicles, .socialAndAccountIDs, .medicalAndHRRecords, .officialSeals:
+             .locationAndVehicles, .socialAndAccountIDs, .medicalAndHRRecords, .officialSeals,
+             .chatNicknames, .chatAvatars, .chatMentions:
             return false
         }
     }
@@ -723,7 +727,7 @@ public enum SensitiveEntityKind: String, Sendable, Codable, CaseIterable, Hashab
         case .globalPhoneAndAddress, .passportAndGlobalIDs, .travelAndOrders,
              .locationAndVehicles, .socialAndAccountIDs, .medicalAndHRRecords:
             return .globalAndLife
-        case .officialSeals:
+        case .officialSeals, .chatNicknames, .chatAvatars, .chatMentions:
             return .visualAndLayout
         }
     }
@@ -758,6 +762,9 @@ public enum SensitiveEntityKind: String, Sendable, Codable, CaseIterable, Hashab
         case .socialAndAccountIDs: return L10n.tr("redact.kind.social_and_account_ids")
         case .medicalAndHRRecords: return L10n.tr("redact.kind.medical_and_hr_records")
         case .officialSeals: return L10n.tr("redact.kind.official_seals")
+        case .chatNicknames: return L10n.tr("redact.kind.chat_nicknames")
+        case .chatAvatars: return L10n.tr("redact.kind.chat_avatars")
+        case .chatMentions: return L10n.tr("redact.kind.chat_mentions")
         }
     }
 }

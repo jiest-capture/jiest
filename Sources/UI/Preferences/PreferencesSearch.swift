@@ -630,6 +630,24 @@ enum PreferencesSearchCatalog {
                 kindKeywords.append(contentsOf: ["medical", "patient", "diagnosis", "employee", "hr", "病历", "体检", "工号", "醫療", "紀錄"])
             case .officialSeals:
                 kindKeywords.append(contentsOf: ["seal", "stamp", "chop", "red", "公章", "印章", "合同章", "财务章"])
+            case .chatNicknames:
+                kindKeywords.append(contentsOf: [
+                    "chat", "wechat", "weixin", "im", "message", "nickname", "nick", "display name", "sender", "username", "group", "group title", "group name", "chat title",
+                    "聊天", "微信", "群聊", "消息", "昵称", "群昵称", "用户名", "发送者", "备注", "群名", "群标题", "会话标题",
+                    "暱稱", "群暱稱", "使用者名稱", "發送者", "備註", "群標題", "會話標題"
+                ])
+            case .chatAvatars:
+                kindKeywords.append(contentsOf: [
+                    "chat", "wechat", "weixin", "im", "avatar", "profile", "profile picture", "pfp", "headshot", "photo", "user icon",
+                    "聊天", "微信", "群聊", "头像", "用户头像", "个人头像", "群头像", "照片",
+                    "頭像", "使用者頭像", "個人頭像", "群頭像"
+                ])
+            case .chatMentions:
+                kindKeywords.append(contentsOf: [
+                    "chat", "wechat", "weixin", "im", "mention", "@", "at", "tag", "quote", "quoted", "reply", "cited sender", "reference",
+                    "聊天", "微信", "群聊", "@", "提及", "艾特", "引用", "回复", "引用发送者", "被引用",
+                    "回覆", "引用發送者"
+                ])
             default:
                 break
             }

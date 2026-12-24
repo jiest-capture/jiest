@@ -12,10 +12,10 @@ final class ExtendedSensitiveEntityScannerTests: XCTestCase {
         ]
         XCTAssertEqual(AutoRedactionConfig.defaultEnabledKinds, expectedCore)
         XCTAssertEqual(AutoRedactionConfig().enabledKinds, expectedCore)
-        XCTAssertEqual(SensitiveEntityKind.allCases.count, 28)
+        XCTAssertEqual(SensitiveEntityKind.allCases.count, 31)
 
         let optInKinds = Set(SensitiveEntityKind.allCases).subtracting(expectedCore)
-        XCTAssertEqual(optInKinds.count, 16)
+        XCTAssertEqual(optInKinds.count, 19)
         for kind in optInKinds {
             XCTAssertFalse(kind.isEnabledByDefault, "\(kind.rawValue) must default OFF")
             XCTAssertNotEqual(kind.group, .core, "\(kind.rawValue) must not be in .core group")

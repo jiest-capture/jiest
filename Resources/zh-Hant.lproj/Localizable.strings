@@ -956,6 +956,9 @@
 "redact.kind.social_and_account_ids" = "社群 / 帳號 ID";
 "redact.kind.medical_and_hr_records" = "醫療 / HR 紀錄";
 "redact.kind.official_seals" = "公章 / 印章";
+"redact.kind.chat_nicknames" = "聊天暱稱與群名";
+"redact.kind.chat_avatars" = "聊天頭像";
+"redact.kind.chat_mentions" = "聊天 @ 提及與引用";
 "redact.group.core" = "核心";
 "redact.group.dev_and_web" = "開發與網路";
 "redact.group.finance_and_crypto" = "金融與加密";

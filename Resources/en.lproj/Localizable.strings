@@ -956,6 +956,9 @@
 "redact.kind.social_and_account_ids" = "Social / Account IDs";
 "redact.kind.medical_and_hr_records" = "Medical / HR Records";
 "redact.kind.official_seals" = "Official Seals";
+"redact.kind.chat_nicknames" = "Chat Nicknames & Group Titles";
+"redact.kind.chat_avatars" = "Chat Avatars";
+"redact.kind.chat_mentions" = "Chat Mentions & Quotes";
 "redact.group.core" = "Core";
 "redact.group.dev_and_web" = "Dev & Web";
 "redact.group.finance_and_crypto" = "Finance & Crypto";

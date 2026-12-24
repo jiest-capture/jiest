@@ -118,7 +118,10 @@ public enum SensitiveEntityScanner {
         let imageHeight = CGFloat(image.height)
         let wantFaces = config.enabledKinds.contains(.face)
         let wantVisual = config.enabledKinds.contains(.qrAndBarcode) || config.enabledKinds.contains(.officialSeals)
-        let textKinds = config.enabledKinds.subtracting([.face, .qrAndBarcode, .officialSeals])
+        let wantChatAvatars = config.enabledKinds.contains(.chatAvatars)
+        let wantChatNicknames = config.enabledKinds.contains(.chatNicknames)
+        let needChatAvatarBoxes = wantChatAvatars || wantChatNicknames
+        let textKinds = config.enabledKinds.subtracting([.face, .qrAndBarcode, .officialSeals, .chatAvatars])
 
         var requests: [VNRequest] = []
         var textRequest: VNRecognizeTextRequest?
@@ -146,7 +149,9 @@ public enum SensitiveEntityScanner {
                let en = matchSupportedLanguage("en-US", in: supported) {
                 langs.append(en)
             }
-            if textKinds.contains(.address),
+            if (textKinds.contains(.address)
+                || textKinds.contains(.chatNicknames)
+                || textKinds.contains(.chatMentions)),
                !langs.contains(where: { $0.lowercased().hasPrefix("zh") }),
                let zh = matchSupportedLanguage("zh-Hans", in: supported) {
                 langs.append(zh)
@@ -234,6 +239,7 @@ public enum SensitiveEntityScanner {
                     + matchFinanceCryptoEntities(in: text, enabledKinds: textKinds)
                     + matchGlobalPIIEntities(in: text, enabledKinds: textKinds)
                     + matchTravelLogisticsEntities(in: text, enabledKinds: textKinds)
+                    + matchChatTextEntities(in: text, enabledKinds: textKinds).map { (kind: $0.kind, range: $0.range, match: $0.match) }
 
                 for hit in extendedHits {
                     let normBox: CGRect
@@ -267,6 +273,49 @@ public enum SensitiveEntityScanner {
             )
 
             results.append(contentsOf: extendedResults)
+
+            if needChatAvatarBoxes {
+                let avatarRegions = Self.detectChatAvatarRegions(in: image)
+                let chatAvatarBoxes = avatarRegions.map(\.imageBoundingBox)
+                if wantChatAvatars {
+                    results.append(contentsOf: avatarRegions)
+                }
+                if wantChatNicknames {
+                    let chatOCRLines: [ChatOCRLine] = ocrLines.map { line in
+                        ChatOCRLine(
+                            text: line.text,
+                            pixelBox: pixelBox(fromNormalized: line.box, imageWidth: imageWidth, imageHeight: imageHeight)
+                        )
+                    }
+                    let layoutMatches = Self.detectChatNicknamesAndHeaders(
+                        lines: chatOCRLines,
+                        avatarBoxes: chatAvatarBoxes,
+                        imageWidth: imageWidth,
+                        imageHeight: imageHeight
+                    )
+                    for match in layoutMatches {
+                        var rect = match.pixelBox
+                        if let lineIndex = match.sourceLineIndex,
+                           ocrLines.indices.contains(lineIndex),
+                           let rangeInLine = match.rangeInLine {
+                            let line = ocrLines[lineIndex]
+                            if line.canSubBox,
+                               let subBox = try? line.candidate.boundingBox(for: rangeInLine)?.boundingBox {
+                                rect = pixelBox(fromNormalized: subBox, imageWidth: imageWidth, imageHeight: imageHeight)
+                            }
+                        }
+                        guard rect.width >= 4, rect.height >= 4 else { continue }
+                        results.append(
+                            SensitiveRegion(
+                                kind: match.kind,
+                                imageBoundingBox: rect.integral,
+                                matchedPreview: maskPreview(match.preview),
+                                confidence: match.confidence
+                            )
+                        )
+                    }
+                }
+            }
         }
 
         if let faces = faceRequest?.results {
@@ -352,6 +401,9 @@ public enum SensitiveEntityScanner {
             hits.append((hit.kind, hit.match))
         }
         for hit in matchTravelLogisticsEntities(in: text, enabledKinds: enabledKinds) {
+            hits.append((hit.kind, hit.match))
+        }
+        for hit in matchChatTextEntities(in: text, enabledKinds: enabledKinds) {
             hits.append((hit.kind, hit.match))
         }
         return hits
@@ -5558,10 +5610,32 @@ public enum SensitiveEntityScanner {
         return "\(prefix)•••\(suffix)"
     }
 
+    private static func shouldKeepBothOverlappingKinds(
+        _ lhs: SensitiveEntityKind,
+        _ rhs: SensitiveEntityKind
+    ) -> Bool {
+        if (lhs == .chatNicknames && rhs == .socialAndAccountIDs)
+            || (lhs == .socialAndAccountIDs && rhs == .chatNicknames) {
+            return true
+        }
+        if (lhs == .chatAvatars && rhs == .face)
+            || (lhs == .face && rhs == .chatAvatars) {
+            return true
+        }
+        if (lhs == .chatNicknames && rhs == .chatMentions)
+            || (lhs == .chatMentions && rhs == .chatNicknames) {
+            return true
+        }
+        return false
+    }
+
     private static func deduplicate(_ regions: [SensitiveRegion]) -> [SensitiveRegion] {
         var kept: [SensitiveRegion] = []
         for candidate in regions {
             let overlapsExisting = kept.contains { existing in
+                if shouldKeepBothOverlappingKinds(candidate.kind, existing.kind) {
+                    return false
+                }
                 let inter = existing.imageBoundingBox.intersection(candidate.imageBoundingBox)
                 guard !inter.isNull && !inter.isEmpty else { return false }
                 let interArea = inter.width * inter.height
