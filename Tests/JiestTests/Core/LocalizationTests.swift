@@ -381,6 +381,159 @@ final class LocalizationTests: XCTestCase {
         }
     }
 
+    // MARK: - 6. Static Source & Preferences UI Regression Guards
+
+    func testAllSourceL10nKeysExistInAllThreeLocalizableStrings() throws {
+        let repoRoot = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent() // Core
+            .deletingLastPathComponent() // JiestTests
+            .deletingLastPathComponent() // Tests
+            .deletingLastPathComponent() // repo root
+        let sourcesURL = repoRoot.appendingPathComponent("Sources", isDirectory: true)
+
+        XCTAssertTrue(
+            FileManager.default.fileExists(atPath: sourcesURL.path),
+            "Expected Sources directory at \(sourcesURL.path)"
+        )
+
+        let enumerator = try XCTUnwrap(
+            FileManager.default.enumerator(
+                at: sourcesURL,
+                includingPropertiesForKeys: [.isRegularFileKey],
+                options: [.skipsHiddenFiles]
+            ),
+            "Failed to enumerate \(sourcesURL.path)"
+        )
+
+        let l10nRegex = try NSRegularExpression(
+            pattern: #"L10n\.tr\(\s*"((?:\\.|[^"\\])*)""#,
+            options: []
+        )
+        let cjkRegex = try NSRegularExpression(
+            pattern: "[\u{4E00}-\u{9FFF}]",
+            options: []
+        )
+
+        var keyLocations: [String: Set<String>] = [:]
+        var scannedFileCount = 0
+
+        for case let fileURL as URL in enumerator {
+            guard fileURL.pathExtension == "swift" else { continue }
+            scannedFileCount += 1
+
+            let content = try String(contentsOf: fileURL, encoding: .utf8)
+            let range = NSRange(content.startIndex..<content.endIndex, in: content)
+            let relativePath = fileURL.path.replacingOccurrences(of: repoRoot.path + "/", with: "")
+
+            for match in l10nRegex.matches(in: content, options: [], range: range) {
+                guard match.numberOfRanges > 1,
+                      let keyRange = Range(match.range(at: 1), in: content) else {
+                    continue
+                }
+                let rawKey = String(content[keyRange])
+                guard !rawKey.contains("\\(") else { continue }
+                let key = rawKey
+                    .replacingOccurrences(of: #"\""#, with: #"""#)
+                    .replacingOccurrences(of: #"\\"#, with: #"\"#)
+                keyLocations[key, default: []].insert(relativePath)
+            }
+        }
+
+        XCTAssertGreaterThan(scannedFileCount, 0)
+        XCTAssertFalse(keyLocations.isEmpty)
+
+        let tablesByLanguage: [(language: ResolvedAppLanguage, table: [String: String])] = [
+            (.english, try loadStringsDictionary(table: "Localizable", language: .english)),
+            (.simplifiedChinese, try loadStringsDictionary(table: "Localizable", language: .simplifiedChinese)),
+            (.traditionalChinese, try loadStringsDictionary(table: "Localizable", language: .traditionalChinese)),
+        ]
+
+        var missingReport: [String] = []
+        for entry in tablesByLanguage {
+            let missingKeys = keyLocations.keys.filter { entry.table[$0] == nil }.sorted()
+            if !missingKeys.isEmpty {
+                let details = missingKeys.map { key in
+                    let files = (keyLocations[key] ?? []).sorted().joined(separator: ", ")
+                    return "  - \"\(key)\" (used in: \(files))"
+                }.joined(separator: "\n")
+                missingReport.append("[\(entry.language.lprojCode)] missing \(missingKeys.count) key(s):\n\(details)")
+            }
+        }
+
+        XCTAssertTrue(
+            missingReport.isEmpty,
+            "Source L10n.tr keys missing from Localizable.strings:\n" + missingReport.joined(separator: "\n")
+        )
+
+        let enTable = tablesByLanguage[0].table
+        let cjkInEnglish = enTable
+            .filter { _, value in
+                let nsRange = NSRange(value.startIndex..<value.endIndex, in: value)
+                return cjkRegex.firstMatch(in: value, options: [], range: nsRange) != nil
+            }
+            .sorted { $0.key < $1.key }
+
+        XCTAssertTrue(
+            cjkInEnglish.isEmpty,
+            "en.lproj/Localizable.strings contains CJK characters in \(cjkInEnglish.count) value(s):\n"
+                + cjkInEnglish.map { "  - \"\($0.key)\" = \"\($0.value)\"" }.joined(separator: "\n")
+        )
+    }
+
+    func testPreferencesWindowControllerHasNoHardcodedChineseUILiterals() throws {
+        let repoRoot = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+        let fileURL = repoRoot.appendingPathComponent("Sources/UI/Preferences/PreferencesWindowController.swift")
+        let source = try String(contentsOf: fileURL, encoding: .utf8)
+
+        let tokenRegex = try NSRegularExpression(
+            pattern: #"(\"{3}[\s\S]*?\"{3}|"(?:\\.|[^"\\])*")|//[^\n]*|/\*[\s\S]*?\*/"#,
+            options: []
+        )
+        let cjkRegex = try NSRegularExpression(pattern: "[\u{4E00}-\u{9FFF}]", options: [])
+
+        let fullRange = NSRange(source.startIndex..<source.endIndex, in: source)
+        var violations: [String] = []
+
+        for match in tokenRegex.matches(in: source, options: [], range: fullRange) {
+            let literalNSRange = match.range(at: 1)
+            guard literalNSRange.location != NSNotFound,
+                  let literalRange = Range(literalNSRange, in: source) else {
+                continue
+            }
+            let literal = String(source[literalRange])
+            let searchRange = NSRange(literal.startIndex..<literal.endIndex, in: literal)
+            if cjkRegex.firstMatch(in: literal, options: [], range: searchRange) != nil {
+                let lineNumber = source[..<literalRange.lowerBound].filter { $0 == "\n" }.count + 1
+                violations.append("  - line \(lineNumber): \(literal)")
+            }
+        }
+
+        XCTAssertTrue(
+            violations.isEmpty,
+            "PreferencesWindowController.swift contains hardcoded CJK string literal(s):\n" + violations.joined(separator: "\n")
+        )
+
+        LocalizationManager.shared.apply(language: .english)
+        let catalogItems = PreferencesSearchCatalog.items()
+        let cjkCatalogItems = catalogItems.compactMap { item -> String? in
+            let titleRange = NSRange(item.title.startIndex..<item.title.endIndex, in: item.title)
+            let sectionRange = NSRange(item.sectionTitle.startIndex..<item.sectionTitle.endIndex, in: item.sectionTitle)
+            let hasTitleCJK = cjkRegex.firstMatch(in: item.title, options: [], range: titleRange) != nil
+            let hasSectionCJK = cjkRegex.firstMatch(in: item.sectionTitle, options: [], range: sectionRange) != nil
+            guard hasTitleCJK || hasSectionCJK else { return nil }
+            return "  - section: \"\(item.sectionTitle)\", title: \"\(item.title)\""
+        }
+
+        XCTAssertTrue(
+            cjkCatalogItems.isEmpty,
+            "PreferencesSearchCatalog.items() returned CJK text in .english mode:\n" + cjkCatalogItems.joined(separator: "\n")
+        )
+    }
+
     // MARK: - Helpers
 
     private func loadStringsDictionary(table: String, language: ResolvedAppLanguage) throws -> [String: String] {

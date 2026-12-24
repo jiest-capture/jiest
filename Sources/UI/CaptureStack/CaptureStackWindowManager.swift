@@ -1352,7 +1352,7 @@ private struct CaptureStackFloatingView: View {
             Text("\(viewModel.batchUploadState.completed)/\(viewModel.batchUploadState.total)")
                 .font(.system(size: 10, design: .monospaced))
                 .foregroundStyle(.secondary)
-            Button("取消", action: onCancelBatchUpload)
+            Button(L10n.tr("common.cancel"), action: onCancelBatchUpload)
                 .buttonStyle(.borderless)
                 .font(.system(size: 10, weight: .medium))
                 .foregroundStyle(.red)
@@ -1599,7 +1599,7 @@ private struct CaptureStackFloatingView: View {
             .menuStyle(.borderlessButton)
             .fixedSize()
             .disabled(viewModel.items.isEmpty)
-            .help("拼图导出与批量上传")
+            .help(L10n.tr("stack.action.stitch_and_batch_upload"))
 
             Spacer(minLength: 2)
 

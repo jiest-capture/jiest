@@ -55,6 +55,7 @@ struct PrivacyPreferencesTab: View {
                     .labelsHidden()
                     .pickerStyle(.segmented)
                     .frame(width: 220)
+                    .id(localization.revision)
                 }
             }
 

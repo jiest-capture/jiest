@@ -440,7 +440,7 @@ private struct GeneralPreferencesTab: View {
 
                 row("capture.smart_element") {
                 Toggle(
-                    "区域截图智能识别窗口与 UI 元素",
+                    L10n.tr("preferences.general.smart_element_detection"),
                     isOn: Binding(
                         get: { viewModel.preferences.enableSmartElementDetection },
                         set: { v in viewModel.mutate { $0.enableSmartElementDetection = v } }
@@ -450,7 +450,7 @@ private struct GeneralPreferencesTab: View {
 
                 row("capture.confirm_before_finish") {
                 Toggle(
-                    "选区松手后等待回车确认（支持微调）",
+                    L10n.tr("preferences.general.confirm_before_finish"),
                     isOn: Binding(
                         get: { viewModel.preferences.areaCaptureConfirmBeforeFinish },
                         set: { v in viewModel.mutate { $0.areaCaptureConfirmBeforeFinish = v } }
@@ -460,7 +460,7 @@ private struct GeneralPreferencesTab: View {
 
                 row("general.persist_pinned") {
                 Toggle(
-                    "重启后自动恢复上次贴图窗口",
+                    L10n.tr("preferences.general.persist_pinned_windows"),
                     isOn: Binding(
                         get: { viewModel.preferences.persistPinnedWindows },
                         set: { v in viewModel.mutate { $0.persistPinnedWindows = v } }
@@ -489,10 +489,10 @@ private struct GeneralPreferencesTab: View {
 
                 row("recording.fps") {
                 HStack {
-                    Text("录屏默认帧率")
+                    Text(L10n.tr("preferences.recording.default_fps"))
                     Spacer()
                     Picker(
-                        "录屏默认帧率",
+                        L10n.tr("preferences.recording.default_fps"),
                         selection: Binding(
                             get: { viewModel.preferences.recordingConfig.fps },
                             set: { v in viewModel.mutate { $0.recordingConfig.fps = v } }
@@ -505,12 +505,13 @@ private struct GeneralPreferencesTab: View {
                     }
                     .labelsHidden()
                     .frame(width: 140)
+                    .id(localization.revision)
                 }
                 }
 
                 row("recording.system_audio") {
                 Toggle(
-                    "录屏默认采集系统音频 (MP4)",
+                    L10n.tr("preferences.recording.capture_system_audio"),
                     isOn: Binding(
                         get: { viewModel.preferences.recordingConfig.captureSystemAudio },
                         set: { v in viewModel.mutate { $0.recordingConfig.captureSystemAudio = v } }
@@ -520,7 +521,7 @@ private struct GeneralPreferencesTab: View {
 
                 row("recording.max_duration") {
                 HStack {
-                    Text("录屏最长时长")
+                    Text(L10n.tr("preferences.recording.max_duration"))
                     Spacer()
                     Stepper(
                         value: Binding(
@@ -575,7 +576,7 @@ private struct GeneralPreferencesTab: View {
 
                 row("capture.after_auto_redact") {
                 Toggle(
-                    "截图后自动打码敏感信息",
+                    L10n.tr("preferences.general.auto_redact_on_capture"),
                     isOn: Binding(
                         get: { viewModel.preferences.autoRedactionConfig.autoRedactOnCapture },
                         set: { enabled in viewModel.mutate { $0.autoRedactionConfig.autoRedactOnCapture = enabled } }
@@ -869,6 +870,7 @@ private struct GeneralPreferencesTab: View {
                     Text(mode.displayName).tag(mode)
                 }
             }
+            .id(localization.revision)
             Stepper(
                 L10n.tr("preferences.editor.preview_dismiss", Int(viewModel.preferences.quickPreviewAutoDismissSeconds)),
                 value: Binding(
@@ -1160,7 +1162,7 @@ private struct SaveAndExportPreferencesTab: View {
                             .foregroundStyle(.tertiary)
                     }
                     if stats.pendingCount > 0 || stats.failedCount > 0 || stats.skippedPrivacyCount > 0 {
-                        Text("排队: \(stats.pendingCount) · 隐私跳过: \(stats.skippedPrivacyCount) · 失败: \(stats.failedCount)")
+                        Text(L10n.tr("preferences.index.queue_stats", stats.pendingCount, stats.skippedPrivacyCount, stats.failedCount))
                             .font(.system(size: 10, design: .monospaced))
                             .foregroundStyle(stats.failedCount > 0 ? Color.orange : Color.secondary)
                     }
@@ -1227,13 +1229,13 @@ private struct SaveAndExportPreferencesTab: View {
                 }
             }
 
-            sectionCard(id: "cloud.upload", title: "云上传与图床服务", focusedID: viewModel.focusedPreferenceID) {
+            sectionCard(id: "cloud.upload", title: L10n.tr("preferences.cloud.section.title"), focusedID: viewModel.focusedPreferenceID) {
                 row("cloud.provider") {
                 HStack {
-                    Text("上传服务商")
+                    Text(L10n.tr("preferences.cloud.provider"))
                     Spacer()
                     Picker(
-                        "上传服务商",
+                        L10n.tr("preferences.cloud.provider"),
                         selection: Binding(
                             get: { viewModel.preferences.cloudUploadConfig.activeProvider },
                             set: { provider in
@@ -1247,15 +1249,16 @@ private struct SaveAndExportPreferencesTab: View {
                     }
                     .labelsHidden()
                     .frame(width: 220)
+                    .id(localization.revision)
                 }
                 }
 
                 row("cloud.copy_template") {
                 HStack {
-                    Text("上传后复制格式")
+                    Text(L10n.tr("preferences.cloud.copy_template"))
                     Spacer()
                     Picker(
-                        "上传后复制格式",
+                        L10n.tr("preferences.cloud.copy_template"),
                         selection: Binding(
                             get: { viewModel.preferences.cloudUploadConfig.copyTemplate },
                             set: { tpl in viewModel.mutate { $0.cloudUploadConfig.copyTemplate = tpl } }
@@ -1267,12 +1270,13 @@ private struct SaveAndExportPreferencesTab: View {
                     }
                     .labelsHidden()
                     .frame(width: 220)
+                    .id(localization.revision)
                 }
                 }
 
                 if viewModel.preferences.cloudUploadConfig.copyTemplate == .custom {
                     labeledTextField(
-                        "自定义复制模板",
+                        L10n.tr("preferences.cloud.custom_template"),
                         placeholder: "![{alt}]({url})",
                         text: Binding(
                             get: { viewModel.preferences.cloudUploadConfig.customCopyTemplate },
@@ -1461,7 +1465,7 @@ private struct SaveAndExportPreferencesTab: View {
                         anchorID: "cloud.github.branch"
                     )
                     labeledTextField(
-                        "目录前缀",
+                        L10n.tr("preferences.cloud.github_path_prefix"),
                         placeholder: "screenshots/",
                         text: Binding(
                             get: { viewModel.preferences.cloudUploadConfig.githubConfig.pathPrefix },
@@ -1470,7 +1474,7 @@ private struct SaveAndExportPreferencesTab: View {
                         anchorID: "cloud.github.prefix"
                     )
                     labeledTextField(
-                        "自定义 CDN 前缀",
+                        L10n.tr("preferences.cloud.github_custom_cdn"),
                         placeholder: "https://cdn.jsdelivr.net/gh/...",
                         text: Binding(
                             get: { viewModel.preferences.cloudUploadConfig.githubConfig.customCDNBaseURL },
@@ -1519,7 +1523,7 @@ private struct SaveAndExportPreferencesTab: View {
                         anchorID: "cloud.webhook.method"
                     )
                     labeledTextField(
-                        "文件字段名",
+                        L10n.tr("preferences.cloud.webhook_file_field"),
                         placeholder: "file",
                         text: Binding(
                             get: { viewModel.preferences.cloudUploadConfig.webhookConfig.fileFieldName },
@@ -1537,7 +1541,7 @@ private struct SaveAndExportPreferencesTab: View {
                         anchorID: "cloud.webhook.authorization"
                     )
                     labeledTextField(
-                        "响应 URL JSON 路径",
+                        L10n.tr("preferences.cloud.webhook_response_json_path"),
                         placeholder: "data.url",
                         text: Binding(
                             get: { viewModel.preferences.cloudUploadConfig.webhookConfig.responseURLJSONPath },
@@ -1608,7 +1612,7 @@ private struct HotkeysPreferencesTab: View {
 
                     Spacer()
 
-                    Button("恢复默认快捷键") {
+                    Button(L10n.tr("preferences.hotkeys.restore_defaults")) {
                         viewModel.restoreDefaultHotkeys()
                     }
                     .controlSize(.small)
@@ -2210,13 +2214,13 @@ private struct AdvancedPreferencesTab: View {
                 )
             }
 
-            sectionCard(id: "advanced.automation", title: "截图后自动化规则", focusedID: viewModel.focusedPreferenceID) {
+            sectionCard(id: "advanced.automation", title: L10n.tr("preferences.automation.section.title"), focusedID: viewModel.focusedPreferenceID) {
                 HStack {
-                    Text("按来源应用或窗口标题自动触发脱敏、保存、贴图或上传")
+                    Text(L10n.tr("preferences.automation.description"))
                         .font(.system(size: 11))
                         .foregroundStyle(.secondary)
                     Spacer()
-                    Button("+ 添加示例规则") {
+                    Button(L10n.tr("preferences.automation.add_sample_rule")) {
                         viewModel.addDefaultAutomationRule()
                     }
                     .controlSize(.small)
@@ -2224,7 +2228,7 @@ private struct AdvancedPreferencesTab: View {
                 }
 
                 if viewModel.automationRules.isEmpty {
-                    Text("暂无自动化规则")
+                    Text(L10n.tr("preferences.automation.empty"))
                         .font(.system(size: 11.5))
                         .foregroundStyle(.secondary)
                         .padding(.vertical, 4)
@@ -2246,7 +2250,7 @@ private struct AdvancedPreferencesTab: View {
                                 VStack(alignment: .leading, spacing: 2) {
                                     Text(rule.name)
                                         .font(.system(size: 12, weight: .medium))
-                                    Text("动作数：\(rule.actions.count)")
+                                    Text(L10n.tr("preferences.automation.action_count", rule.actions.count))
                                         .font(.system(size: 10.5))
                                         .foregroundStyle(.secondary)
                                 }

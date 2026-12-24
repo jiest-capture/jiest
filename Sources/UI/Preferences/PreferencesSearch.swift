@@ -123,7 +123,7 @@ enum PreferencesSearchCatalog {
                 tab: .general,
                 sectionID: "general.startup",
                 section: section,
-                title: "重启后自动恢复上次贴图窗口",
+                title: L10n.tr("preferences.general.persist_pinned_windows"),
                 keywords: ["pin", "pinned", "restore", "贴图", "貼圖", "重启", "重啟"]
             )
         ]
@@ -154,7 +154,7 @@ enum PreferencesSearchCatalog {
                 tab: .capture,
                 sectionID: "general.startup",
                 section: section,
-                title: "区域截图智能识别窗口与 UI 元素",
+                title: L10n.tr("preferences.general.smart_element_detection"),
                 keywords: ["element", "window", "ui", "smart", "窗口", "視窗", "元素", "识别", "識別"]
             ),
             item(
@@ -162,7 +162,7 @@ enum PreferencesSearchCatalog {
                 tab: .capture,
                 sectionID: "general.startup",
                 section: section,
-                title: "选区松手后等待回车确认（支持微调）",
+                title: L10n.tr("preferences.general.confirm_before_finish"),
                 keywords: ["enter", "return", "confirm", "回车", "確認", "微调", "微調"]
             ),
             item(
@@ -248,7 +248,7 @@ enum PreferencesSearchCatalog {
                 tab: .recording,
                 sectionID: "general.startup",
                 section: section,
-                title: "录屏默认帧率",
+                title: L10n.tr("preferences.recording.default_fps"),
                 keywords: ["fps", "frame", "recording", "录屏", "錄影", "帧率", "幀率"]
             ),
             item(
@@ -256,7 +256,7 @@ enum PreferencesSearchCatalog {
                 tab: .recording,
                 sectionID: "general.startup",
                 section: section,
-                title: "录屏默认采集系统音频 (MP4)",
+                title: L10n.tr("preferences.recording.capture_system_audio"),
                 keywords: ["audio", "microphone", "mp4", "system audio", "音频", "音訊", "麦克风", "麥克風"]
             ),
             item(
@@ -264,7 +264,7 @@ enum PreferencesSearchCatalog {
                 tab: .recording,
                 sectionID: "general.startup",
                 section: section,
-                title: "录屏最长时长",
+                title: L10n.tr("preferences.recording.max_duration"),
                 keywords: ["duration", "limit", "recording", "时长", "時長", "录屏", "錄影"]
             )
         ]
@@ -488,9 +488,9 @@ enum PreferencesSearchCatalog {
     private static func cloudItems() -> [PreferencesSearchItem] {
         let section = L10n.tr("preferences.cloud.section.title")
         return [
-            item("cloud.provider", tab: .saveAndExport, sectionID: "cloud.upload", section: section, title: "上传服务商", keywords: ["s3", "r2", "github", "webhook", "provider", "图床", "圖床", "云", "雲"]),
-            item("cloud.copy_template", tab: .saveAndExport, sectionID: "cloud.upload", section: section, title: "上传后复制格式", keywords: ["markdown", "html", "bbcode", "url", "复制", "複製", "模板"]),
-            item("cloud.custom_template", tab: .saveAndExport, sectionID: "cloud.upload", section: section, title: "自定义复制模板", keywords: ["custom", "template", "markdown", "自定义", "自訂"]),
+            item("cloud.provider", tab: .saveAndExport, sectionID: "cloud.upload", section: section, title: L10n.tr("preferences.cloud.provider"), keywords: ["s3", "r2", "github", "webhook", "provider", "图床", "圖床", "云", "雲"]),
+            item("cloud.copy_template", tab: .saveAndExport, sectionID: "cloud.upload", section: section, title: L10n.tr("preferences.cloud.copy_template"), keywords: ["markdown", "html", "bbcode", "url", "复制", "複製", "模板"]),
+            item("cloud.custom_template", tab: .saveAndExport, sectionID: "cloud.upload", section: section, title: L10n.tr("preferences.cloud.custom_template"), keywords: ["custom", "template", "markdown", "自定义", "自訂"]),
             item("cloud.s3.enable", tab: .saveAndExport, sectionID: "cloud.upload", section: section, title: L10n.tr("preferences.save.s3_enable"), keywords: ["s3", "r2", "minio", "enable", "启用", "啟用"]),
             item("cloud.s3.endpoint", tab: .saveAndExport, sectionID: "cloud.upload", section: section, title: L10n.tr("preferences.save.s3_endpoint"), keywords: ["s3", "endpoint", "url", "端点", "端點"]),
             item("cloud.s3.region", tab: .saveAndExport, sectionID: "cloud.upload", section: section, title: L10n.tr("preferences.save.s3_region"), keywords: ["s3", "region", "区域"]),
@@ -503,14 +503,14 @@ enum PreferencesSearchCatalog {
             item("cloud.github.owner", tab: .saveAndExport, sectionID: "cloud.upload", section: section, title: "GitHub Owner", keywords: ["github", "owner", "org"]),
             item("cloud.github.repository", tab: .saveAndExport, sectionID: "cloud.upload", section: section, title: "Repository", keywords: ["github", "repository", "repo", "仓库", "倉庫"]),
             item("cloud.github.branch", tab: .saveAndExport, sectionID: "cloud.upload", section: section, title: "Branch", keywords: ["github", "branch", "分支"]),
-            item("cloud.github.prefix", tab: .saveAndExport, sectionID: "cloud.upload", section: section, title: "目录前缀", keywords: ["github", "prefix", "path", "目录", "目錄"]),
-            item("cloud.github.cdn", tab: .saveAndExport, sectionID: "cloud.upload", section: section, title: "自定义 CDN 前缀", keywords: ["github", "cdn", "jsdelivr"]),
+            item("cloud.github.prefix", tab: .saveAndExport, sectionID: "cloud.upload", section: section, title: L10n.tr("preferences.cloud.github_path_prefix"), keywords: ["github", "prefix", "path", "目录", "目錄"]),
+            item("cloud.github.cdn", tab: .saveAndExport, sectionID: "cloud.upload", section: section, title: L10n.tr("preferences.cloud.github_custom_cdn"), keywords: ["github", "cdn", "jsdelivr"]),
             item("cloud.github.token", tab: .saveAndExport, sectionID: "cloud.upload", section: section, title: "Personal Access Token", keywords: ["github", "token", "pat", "ghp"]),
             item("cloud.webhook.endpoint", tab: .saveAndExport, sectionID: "cloud.upload", section: section, title: "Endpoint URL", keywords: ["webhook", "endpoint", "url"]),
             item("cloud.webhook.method", tab: .saveAndExport, sectionID: "cloud.upload", section: section, title: "HTTP Method", keywords: ["webhook", "post", "put", "method"]),
-            item("cloud.webhook.field", tab: .saveAndExport, sectionID: "cloud.upload", section: section, title: "文件字段名", keywords: ["webhook", "field", "file", "字段", "欄位"]),
+            item("cloud.webhook.field", tab: .saveAndExport, sectionID: "cloud.upload", section: section, title: L10n.tr("preferences.cloud.webhook_file_field"), keywords: ["webhook", "field", "file", "字段", "欄位"]),
             item("cloud.webhook.authorization", tab: .saveAndExport, sectionID: "cloud.upload", section: section, title: "Authorization Header", keywords: ["webhook", "authorization", "bearer", "token"]),
-            item("cloud.webhook.json_path", tab: .saveAndExport, sectionID: "cloud.upload", section: section, title: "响应 URL JSON 路径", keywords: ["webhook", "json", "path", "响应", "回應"])
+            item("cloud.webhook.json_path", tab: .saveAndExport, sectionID: "cloud.upload", section: section, title: L10n.tr("preferences.cloud.webhook_response_json_path"), keywords: ["webhook", "json", "path", "响应", "回應"])
         ]
     }
 
@@ -538,7 +538,7 @@ enum PreferencesSearchCatalog {
                 tab: .hotkeys,
                 sectionID: "hotkeys.global",
                 section: global,
-                title: "恢复默认快捷键",
+                title: L10n.tr("preferences.hotkeys.restore_defaults"),
                 keywords: ["default", "restore", "reset", "默认", "預設", "快捷键", "快速鍵"]
             ),
             item(

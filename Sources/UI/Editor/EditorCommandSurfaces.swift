@@ -3,19 +3,20 @@ import SwiftUI
 
 struct EditorCommandPalette: View {
     @ObservedObject var viewModel: EditorViewModel
+    @ObservedObject private var localization = LocalizationManager.shared
     @State private var query = ""
 
     private var commands: [(title: String, symbol: String, keywords: String, run: () -> Void)] {
         [
-            (L10n.tr("tool.callout"), "text.bubble", "callout 气泡", { viewModel.selectTool(.callout) }),
-            (L10n.tr("tool.keycap"), "command.square", "keycap 键帽", { viewModel.selectTool(.keycap) }),
-            (L10n.tr("tool.watermark"), "seal", "watermark 水印", { viewModel.selectTool(.watermark) }),
-            (L10n.tr("tool.polyline"), "point.topleft.down.curvedto.point.bottomright.up", "polyline 折线", { viewModel.selectTool(.polyline) }),
-            (L10n.tr("editor.toolbar.subject_lift_help"), "scissors", "抠图 subject", { viewModel.liftSubjectForPreview() }),
-            (L10n.tr("editor.toolbar.auto_redact_help"), "eye.slash", "脱敏 redact", { viewModel.performAutoRedaction() }),
-            (L10n.tr("editor.toolbar.ocr_help"), "text.viewfinder", "ocr 翻译", { viewModel.runOCR() }),
+            (L10n.tr("tool.callout"), "text.bubble", "callout 气泡 氣泡", { viewModel.selectTool(.callout) }),
+            (L10n.tr("tool.keycap"), "command.square", "keycap 键帽 鍵帽", { viewModel.selectTool(.keycap) }),
+            (L10n.tr("tool.watermark"), "seal", "watermark 水印 浮水印", { viewModel.selectTool(.watermark) }),
+            (L10n.tr("tool.polyline"), "point.topleft.down.curvedto.point.bottomright.up", "polyline 折线 折線", { viewModel.selectTool(.polyline) }),
+            (L10n.tr("editor.toolbar.subject_lift_help"), "scissors", "抠图 摳圖 去背 subject", { viewModel.liftSubjectForPreview() }),
+            (L10n.tr("editor.toolbar.auto_redact_help"), "eye.slash", "脱敏 遮蔽 redact", { viewModel.performAutoRedaction() }),
+            (L10n.tr("editor.toolbar.ocr_help"), "text.viewfinder", "ocr 翻译 翻譯", { viewModel.runOCR() }),
             (L10n.tr("editor.toolbar.backdrop_help"), "rectangle.inset.filled", "背景 backdrop", { viewModel.toggleBackdropInspector() }),
-            (L10n.tr("editor.toolbar.layers"), "square.3.layers.3d", "图层 layer", { viewModel.isLayerPanelVisible.toggle() }),
+            (L10n.tr("editor.toolbar.layers"), "square.3.layers.3d", "图层 圖層 layer", { viewModel.isLayerPanelVisible.toggle() }),
             (L10n.tr("main_menu.file.copy_base64"), "chevron.left.forwardslash.chevron.right", "base64 webp", { viewModel.copyBase64() })
         ]
     }
@@ -65,11 +66,13 @@ struct EditorCommandPalette: View {
                 .strokeBorder(Color.primary.opacity(BSTheme.toolbarGroupBorderOpacity), lineWidth: 1)
         )
         .shadow(color: .black.opacity(0.18), radius: BSTheme.hudShadowRadius, y: 6)
+        .environment(\.locale, localization.resolvedLanguage.locale)
     }
 }
 
 struct EditorShortcutSheet: View {
     @ObservedObject var viewModel: EditorViewModel
+    @ObservedObject private var localization = LocalizationManager.shared
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
@@ -98,6 +101,7 @@ struct EditorShortcutSheet: View {
             RoundedRectangle(cornerRadius: BSTheme.cornerRadiusLarge, style: .continuous)
                 .strokeBorder(Color.primary.opacity(BSTheme.hairlineOpacity), lineWidth: 1)
         )
+        .environment(\.locale, localization.resolvedLanguage.locale)
     }
 
     private func shortcut(_ keys: String, _ title: String) -> some View {
@@ -112,6 +116,7 @@ struct EditorShortcutSheet: View {
 
 struct EditorLayerPanel: View {
     @ObservedObject var viewModel: EditorViewModel
+    @ObservedObject private var localization = LocalizationManager.shared
 
     private var layers: [Annotation] {
         _ = viewModel.layerRevision
@@ -171,6 +176,7 @@ struct EditorLayerPanel: View {
         }
         .frame(width: BSTheme.layerPanelWidth)
         .background(BSVisualEffectView(material: .sidebar, blendingMode: .withinWindow))
+        .environment(\.locale, localization.resolvedLanguage.locale)
     }
 }
 

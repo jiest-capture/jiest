@@ -969,11 +969,11 @@ final class PinnedFloatingWindowController: NSWindowController, NSWindowDelegate
         ghost.state = viewModel.isClickThrough ? .on : .off
         menu.addItem(ghost)
 
-        let lock = makeMenuItem("Lock Position", action: #selector(menuToggleLock))
+        let lock = makeMenuItem(L10n.tr("pinned.menu.lock_position"), action: #selector(menuToggleLock))
         lock.state = viewModel.isLocked ? .on : .off
         menu.addItem(lock)
 
-        let flip = makeMenuItem("Flip Horizontally", action: #selector(menuToggleFlip))
+        let flip = makeMenuItem(L10n.tr("pinned.menu.flip_horizontally"), action: #selector(menuToggleFlip))
         flip.state = viewModel.isFlippedHorizontally ? .on : .off
         menu.addItem(flip)
 
