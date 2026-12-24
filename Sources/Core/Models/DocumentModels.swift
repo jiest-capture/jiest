@@ -641,8 +641,26 @@ public struct UploadRecord: Sendable, Codable, Identifiable, Equatable {
 
 // MARK: - M1-1: Auto-Redaction Sensitive Entity Detection
 
+/// Logical UI groupings for Auto-Redaction entity categories in Preferences → Privacy.
+public enum SensitiveEntityGroup: String, Sendable, Codable, CaseIterable, Hashable {
+    case core = "core"
+    case devAndWeb = "dev_and_web"
+    case financeAndCrypto = "finance_and_crypto"
+    case globalAndLife = "global_and_life"
+    case visualAndLayout = "visual_and_layout"
+
+    public var displayName: String {
+        L10n.tr("redact.group.\(rawValue)")
+    }
+
+    public var kinds: [SensitiveEntityKind] {
+        SensitiveEntityKind.allCases.filter { $0.group == self }
+    }
+}
+
 /// Categories of sensitive data automatically detected for one-click redaction.
 public enum SensitiveEntityKind: String, Sendable, Codable, CaseIterable, Hashable {
+    // Core (12 default-ON kinds)
     case email
     case phone
     case ipv4
@@ -655,6 +673,60 @@ public enum SensitiveEntityKind: String, Sendable, Codable, CaseIterable, Hashab
     case privateKey
     case birthday
     case face
+
+    // Extended Opt-In: Dev & Web (default OFF)
+    case qrAndBarcode
+    case authCodesAndLicenses
+    case signedAndShareLinks
+    case httpSessionHeaders
+    case cloudAndDevSecrets
+    case localPathsAndIntranet
+
+    // Extended Opt-In: Finance & Crypto (default OFF)
+    case cryptoSecretsAndWallets
+    case bankAndCardDetails
+    case moneyFigures
+
+    // Extended Opt-In: Global & Life (default OFF)
+    case globalPhoneAndAddress
+    case passportAndGlobalIDs
+    case travelAndOrders
+    case locationAndVehicles
+    case socialAndAccountIDs
+    case medicalAndHRRecords
+
+    // Extended Opt-In: Visual & Layout (default OFF)
+    case officialSeals
+
+    /// Only the 12 core kinds are enabled by default; all 16 extended kinds are opt-in in Preferences.
+    public var isEnabledByDefault: Bool {
+        switch self {
+        case .email, .phone, .ipv4, .ipv6, .apiKey, .jwt, .creditCard, .idCard, .address, .privateKey, .birthday, .face:
+            return true
+        case .qrAndBarcode, .authCodesAndLicenses, .signedAndShareLinks, .httpSessionHeaders,
+             .cloudAndDevSecrets, .localPathsAndIntranet, .cryptoSecretsAndWallets, .bankAndCardDetails,
+             .moneyFigures, .globalPhoneAndAddress, .passportAndGlobalIDs, .travelAndOrders,
+             .locationAndVehicles, .socialAndAccountIDs, .medicalAndHRRecords, .officialSeals:
+            return false
+        }
+    }
+
+    public var group: SensitiveEntityGroup {
+        switch self {
+        case .email, .phone, .ipv4, .ipv6, .apiKey, .jwt, .creditCard, .idCard, .address, .privateKey, .birthday, .face:
+            return .core
+        case .qrAndBarcode, .authCodesAndLicenses, .signedAndShareLinks, .httpSessionHeaders,
+             .cloudAndDevSecrets, .localPathsAndIntranet:
+            return .devAndWeb
+        case .cryptoSecretsAndWallets, .bankAndCardDetails, .moneyFigures:
+            return .financeAndCrypto
+        case .globalPhoneAndAddress, .passportAndGlobalIDs, .travelAndOrders,
+             .locationAndVehicles, .socialAndAccountIDs, .medicalAndHRRecords:
+            return .globalAndLife
+        case .officialSeals:
+            return .visualAndLayout
+        }
+    }
 
     public var displayName: String {
         switch self {
@@ -670,6 +742,22 @@ public enum SensitiveEntityKind: String, Sendable, Codable, CaseIterable, Hashab
         case .privateKey: return L10n.tr("redact.kind.private_key")
         case .birthday: return L10n.tr("redact.kind.birthday")
         case .face: return L10n.tr("redact.kind.face")
+        case .qrAndBarcode: return L10n.tr("redact.kind.qr_and_barcode")
+        case .authCodesAndLicenses: return L10n.tr("redact.kind.auth_codes_and_licenses")
+        case .signedAndShareLinks: return L10n.tr("redact.kind.signed_and_share_links")
+        case .httpSessionHeaders: return L10n.tr("redact.kind.http_session_headers")
+        case .cloudAndDevSecrets: return L10n.tr("redact.kind.cloud_and_dev_secrets")
+        case .localPathsAndIntranet: return L10n.tr("redact.kind.local_paths_and_intranet")
+        case .cryptoSecretsAndWallets: return L10n.tr("redact.kind.crypto_secrets_and_wallets")
+        case .bankAndCardDetails: return L10n.tr("redact.kind.bank_and_card_details")
+        case .moneyFigures: return L10n.tr("redact.kind.money_figures")
+        case .globalPhoneAndAddress: return L10n.tr("redact.kind.global_phone_and_address")
+        case .passportAndGlobalIDs: return L10n.tr("redact.kind.passport_and_global_ids")
+        case .travelAndOrders: return L10n.tr("redact.kind.travel_and_orders")
+        case .locationAndVehicles: return L10n.tr("redact.kind.location_and_vehicles")
+        case .socialAndAccountIDs: return L10n.tr("redact.kind.social_and_account_ids")
+        case .medicalAndHRRecords: return L10n.tr("redact.kind.medical_and_hr_records")
+        case .officialSeals: return L10n.tr("redact.kind.official_seals")
         }
     }
 }
@@ -708,6 +796,10 @@ public struct AutoRedactionConfig: Sendable, Codable, Equatable {
     private var kindSchema: Int
 
     private static let currentKindSchema = 2
+    /// Default enabled entity kinds (12 core kinds only; extended categories are opt-in).
+    public static let defaultEnabledKinds: Set<SensitiveEntityKind> = Set(
+        SensitiveEntityKind.allCases.filter(\.isEnabledByDefault)
+    )
     /// Kinds that existed before address / private-key were split out into their own toggles.
     private static let legacyDefaultKinds: Set<SensitiveEntityKind> = [
         .email, .phone, .ipv4, .ipv6, .apiKey, .jwt, .creditCard, .idCard, .face
@@ -723,7 +815,7 @@ public struct AutoRedactionConfig: Sendable, Codable, Equatable {
 
     public init(
         autoRedactOnCapture: Bool = false,
-        enabledKinds: Set<SensitiveEntityKind> = Set(SensitiveEntityKind.allCases),
+        enabledKinds: Set<SensitiveEntityKind> = AutoRedactionConfig.defaultEnabledKinds,
         concealMode: ConcealMode = .mosaic,
         concealIntensity: Int = 6
     ) {
@@ -738,7 +830,7 @@ public struct AutoRedactionConfig: Sendable, Codable, Equatable {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         self.autoRedactOnCapture = try container.decodeIfPresent(Bool.self, forKey: .autoRedactOnCapture) ?? false
         let decodedKinds = try container.decodeIfPresent(Set<SensitiveEntityKind>.self, forKey: .enabledKinds)
-            ?? Set(SensitiveEntityKind.allCases)
+            ?? Self.defaultEnabledKinds
         self.concealMode = try container.decodeIfPresent(ConcealMode.self, forKey: .concealMode) ?? .mosaic
         let intensity = try container.decodeIfPresent(Int.self, forKey: .concealIntensity) ?? 6
         self.concealIntensity = min(max(intensity, 1), 9)

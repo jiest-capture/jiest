@@ -67,21 +67,53 @@ struct PrivacyPreferencesTab: View {
                 }
             }
 
-            LazyVGrid(columns: [GridItem(.adaptive(minimum: 150), spacing: 8)], alignment: .leading, spacing: 6) {
-                ForEach(SensitiveEntityKind.allCases, id: \.self) { kind in
-                    row("privacy.redaction.\(kind.rawValue)") {
-                        Toggle(kind.displayName, isOn: Binding(
-                            get: { preferences.autoRedactionConfig.enabledKinds.contains(kind) },
-                            set: { enabled in
-                                viewModel.mutate {
-                                    if enabled {
-                                        $0.autoRedactionConfig.enabledKinds.insert(kind)
-                                    } else {
-                                        $0.autoRedactionConfig.enabledKinds.remove(kind)
-                                    }
+            Divider().opacity(0.5)
+
+            HStack(alignment: .center, spacing: 8) {
+                Text(L10n.tr("preferences.redaction.opt_in_hint"))
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                Spacer()
+                Button(L10n.tr("preferences.redaction.action.defaults")) {
+                    viewModel.mutate { $0.autoRedactionConfig.enabledKinds = AutoRedactionConfig.defaultEnabledKinds }
+                }
+                .controlSize(.small)
+                Button(L10n.tr("preferences.redaction.action.select_all")) {
+                    viewModel.mutate { $0.autoRedactionConfig.enabledKinds = Set(SensitiveEntityKind.allCases) }
+                }
+                .controlSize(.small)
+                Button(L10n.tr("preferences.redaction.action.clear")) {
+                    viewModel.mutate { $0.autoRedactionConfig.enabledKinds = [] }
+                }
+                .controlSize(.small)
+            }
+
+            VStack(alignment: .leading, spacing: 12) {
+                ForEach(SensitiveEntityGroup.allCases, id: \.self) { group in
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text(group.displayName)
+                            .font(.system(size: 11.5, weight: .semibold))
+                            .foregroundStyle(.secondary)
+
+                        LazyVGrid(columns: [GridItem(.adaptive(minimum: 165), spacing: 8)], alignment: .leading, spacing: 6) {
+                            ForEach(group.kinds, id: \.self) { kind in
+                                row("privacy.redaction.\(kind.rawValue)") {
+                                    Toggle(kind.displayName, isOn: Binding(
+                                        get: { preferences.autoRedactionConfig.enabledKinds.contains(kind) },
+                                        set: { enabled in
+                                            viewModel.mutate {
+                                                if enabled {
+                                                    $0.autoRedactionConfig.enabledKinds.insert(kind)
+                                                } else {
+                                                    $0.autoRedactionConfig.enabledKinds.remove(kind)
+                                                }
+                                            }
+                                        }
+                                    ))
                                 }
                             }
-                        ))
+                        }
                     }
                 }
             }

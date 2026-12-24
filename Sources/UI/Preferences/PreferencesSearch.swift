@@ -588,7 +588,7 @@ enum PreferencesSearchCatalog {
             )
         ]
         for kind in SensitiveEntityKind.allCases {
-            var kindKeywords = ["redact", "privacy", "脱敏", "脫敏", "遮蔽", kind.rawValue]
+            var kindKeywords = ["redact", "privacy", "脱敏", "脫敏", "遮蔽", kind.rawValue, kind.group.displayName]
             switch kind {
             case .apiKey:
                 kindKeywords.append(contentsOf: ["sk-", "openai", "anthropic", "token", "secret", "密钥", "金鑰"])
@@ -598,6 +598,38 @@ enum PreferencesSearchCatalog {
                     "SSH", "SM2", "RSA", "EC", "ECDSA", "Ed25519", "PuTTY", "PEM", "PKCS", "X.509",
                     "certificate", "cert", "key", "private key", "encrypted", "protected"
                 ])
+            case .qrAndBarcode:
+                kindKeywords.append(contentsOf: ["qr", "qrcode", "barcode", "二维码", "二維碼", "条形码", "條碼", "付款码", "收款码"])
+            case .authCodesAndLicenses:
+                kindKeywords.append(contentsOf: ["otp", "2fa", "totp", "sms", "license", "serial", "验证码", "驗證碼", "授权码", "授權碼", "激活码"])
+            case .signedAndShareLinks:
+                kindKeywords.append(contentsOf: ["url", "link", "presigned", "s3", "oss", "sas", "invite", "签名链接", "分享链接", "邀請連結"])
+            case .httpSessionHeaders:
+                kindKeywords.append(contentsOf: ["cookie", "session", "authorization", "csrf", "curl", "http", "header", "会话头", "工作階段"])
+            case .cloudAndDevSecrets:
+                kindKeywords.append(contentsOf: ["aws", "aliyun", "tencent", "webhook", "npm", "pypi", "docker", "env", "云密钥", "開發金鑰"])
+            case .localPathsAndIntranet:
+                kindKeywords.append(contentsOf: ["path", "username", "intranet", "lan", "corp", "local", "本地路径", "内网", "內網", "域名"])
+            case .cryptoSecretsAndWallets:
+                kindKeywords.append(contentsOf: ["crypto", "wallet", "btc", "eth", "usdt", "tron", "solana", "bip39", "seed", "助记词", "钱包", "加密貨幣"])
+            case .bankAndCardDetails:
+                kindKeywords.append(contentsOf: ["iban", "swift", "bic", "routing", "cvv", "cvc", "bank", "银行账号", "安全码", "銀行"])
+            case .moneyFigures:
+                kindKeywords.append(contentsOf: ["money", "currency", "salary", "balance", "price", "金额", "余额", "工资", "薪资", "金額"])
+            case .globalPhoneAndAddress:
+                kindKeywords.append(contentsOf: ["international", "phone", "address", "zip", "postcode", "国际电话", "海外地址", "國際電話"])
+            case .passportAndGlobalIDs:
+                kindKeywords.append(contentsOf: ["passport", "mrz", "visa", "nino", "hkid", "sin", "护照", "護照", "通行证", "国际证件"])
+            case .travelAndOrders:
+                kindKeywords.append(contentsOf: ["pnr", "flight", "ticket", "tracking", "order", "快递", "运单", "订单", "航班", "行程"])
+            case .locationAndVehicles:
+                kindKeywords.append(contentsOf: ["gps", "coordinates", "plate", "vin", "车牌", "車牌", "车架号", "经纬度", "位置"])
+            case .socialAndAccountIDs:
+                kindKeywords.append(contentsOf: ["wechat", "qq", "telegram", "discord", "handle", "微信号", "社交", "账号", "帳號"])
+            case .medicalAndHRRecords:
+                kindKeywords.append(contentsOf: ["medical", "patient", "diagnosis", "employee", "hr", "病历", "体检", "工号", "醫療", "紀錄"])
+            case .officialSeals:
+                kindKeywords.append(contentsOf: ["seal", "stamp", "chop", "red", "公章", "印章", "合同章", "财务章"])
             default:
                 break
             }

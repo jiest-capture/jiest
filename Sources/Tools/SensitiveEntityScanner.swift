@@ -117,7 +117,8 @@ public enum SensitiveEntityScanner {
         let imageWidth = CGFloat(image.width)
         let imageHeight = CGFloat(image.height)
         let wantFaces = config.enabledKinds.contains(.face)
-        let textKinds = config.enabledKinds.subtracting([.face])
+        let wantVisual = config.enabledKinds.contains(.qrAndBarcode) || config.enabledKinds.contains(.officialSeals)
+        let textKinds = config.enabledKinds.subtracting([.face, .qrAndBarcode, .officialSeals])
 
         var requests: [VNRequest] = []
         var textRequest: VNRecognizeTextRequest?
@@ -178,6 +179,7 @@ public enum SensitiveEntityScanner {
             let activeRules = compiledRules.filter { textKinds.contains($0.kind) } + customRules
             var ocrLines: [OCRTextLine] = []
             ocrLines.reserveCapacity(observations.count)
+            var extendedResults: [SensitiveRegion] = []
             for observation in observations {
                 guard let candidate = observation.topCandidates(1).first else { continue }
                 let text = candidate.string
@@ -226,6 +228,33 @@ public enum SensitiveEntityScanner {
                     }
                 }
 
+                // Extended opt-in text matchers (only execute when at least one of their kinds is enabled)
+                let extendedHits =
+                    matchDevWebEntities(in: text, enabledKinds: textKinds)
+                    + matchFinanceCryptoEntities(in: text, enabledKinds: textKinds)
+                    + matchGlobalPIIEntities(in: text, enabledKinds: textKinds)
+                    + matchTravelLogisticsEntities(in: text, enabledKinds: textKinds)
+
+                for hit in extendedHits {
+                    let normBox: CGRect
+                    if let subBox = try? candidate.boundingBox(for: hit.range) {
+                        normBox = subBox.boundingBox
+                    } else {
+                        normBox = observation.boundingBox
+                    }
+
+                    let pixelBox = pixelBox(fromNormalized: normBox, imageWidth: imageWidth, imageHeight: imageHeight)
+                    guard pixelBox.width >= 4, pixelBox.height >= 4 else { continue }
+
+                    extendedResults.append(
+                        SensitiveRegion(
+                            kind: hit.kind,
+                            imageBoundingBox: pixelBox.integral,
+                            matchedPreview: maskPreview(hit.match),
+                            confidence: candidate.confidence
+                        )
+                    )
+                }
             }
 
             appendStructuredRegions(
@@ -236,6 +265,8 @@ public enum SensitiveEntityScanner {
                 imageWidth: imageWidth,
                 imageHeight: imageHeight
             )
+
+            results.append(contentsOf: extendedResults)
         }
 
         if let faces = faceRequest?.results {
@@ -261,6 +292,12 @@ public enum SensitiveEntityScanner {
                     )
                 )
             }
+        }
+
+        if wantVisual {
+            results.append(
+                contentsOf: detectVisualSensitiveRegions(in: image, enabledKinds: config.enabledKinds)
+            )
         }
 
         return deduplicate(results)
@@ -304,6 +341,18 @@ public enum SensitiveEntityScanner {
                 guard !line.isEmpty else { continue }
                 hits.append((.privateKey, line))
             }
+        }
+        for hit in matchDevWebEntities(in: text, enabledKinds: enabledKinds) {
+            hits.append((hit.kind, hit.match))
+        }
+        for hit in matchFinanceCryptoEntities(in: text, enabledKinds: enabledKinds) {
+            hits.append((hit.kind, hit.match))
+        }
+        for hit in matchGlobalPIIEntities(in: text, enabledKinds: enabledKinds) {
+            hits.append((hit.kind, hit.match))
+        }
+        for hit in matchTravelLogisticsEntities(in: text, enabledKinds: enabledKinds) {
+            hits.append((hit.kind, hit.match))
         }
         return hits
     }
