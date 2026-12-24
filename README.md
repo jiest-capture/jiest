@@ -148,4 +148,4 @@ open .build/DerivedData/Build/Products/Debug/Jiest.app
 
 ## License
 
-This project is licensed under the [MIT License](LICENSE).
+This project is licensed under the [MIT + NO CLAUDE License (MITNC-1.0)](LICENSE).
