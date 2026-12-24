@@ -75,6 +75,8 @@ public protocol AppCoordinating: AnyObject {
         incremental: Bool,
         progress: (@MainActor (Int, Int) -> Void)?
     ) async
+    @discardableResult
+    func unlockRedactionRulesVault() async -> Bool
 }
 
 public extension AppCoordinating {
@@ -156,6 +158,11 @@ public extension AppCoordinating {
         progress: (@MainActor (Int, Int) -> Void)?
     ) async {
         _ = (incremental, progress)
+    }
+
+    @discardableResult
+    func unlockRedactionRulesVault() async -> Bool {
+        false
     }
 
     func toggleCaptureStackTransaction() {
@@ -647,6 +654,7 @@ public struct SystemModuleServices {
     public let cloudUploadRouter: CloudUploadRouter
     public let automationRuleEngine: AutomationRuleEngine
     public let localIPC: LocalIPCServer
+    public let redactionRulesVault: RedactionRulesVault
 
     public init(
         hotkeys: any GlobalHotkeyManaging,
@@ -658,7 +666,8 @@ public struct SystemModuleServices {
         launchAtLogin: any LaunchAtLoginManaging,
         cloudUploadRouter: CloudUploadRouter? = nil,
         automationRuleEngine: AutomationRuleEngine = AutomationRuleEngine(),
-        localIPC: LocalIPCServer = LocalIPCServer()
+        localIPC: LocalIPCServer = LocalIPCServer(),
+        redactionRulesVault: RedactionRulesVault = RedactionRulesVault()
     ) {
         self.hotkeys = hotkeys
         self.exportClipboard = exportClipboard
@@ -670,5 +679,6 @@ public struct SystemModuleServices {
         self.cloudUploadRouter = cloudUploadRouter ?? CloudUploadRouter(s3Service: s3Upload)
         self.automationRuleEngine = automationRuleEngine
         self.localIPC = localIPC
+        self.redactionRulesVault = redactionRulesVault
     }
 }

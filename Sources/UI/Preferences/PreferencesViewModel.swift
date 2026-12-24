@@ -109,6 +109,9 @@ enum PreferencesSidebarGroup: String, CaseIterable, Identifiable, Hashable {
 final class PreferencesViewModel: ObservableObject {
     @Published var selectedTab: PreferencesTab {
         didSet {
+            if oldValue == .privacy && selectedTab != .privacy {
+                lockPrivacyVault()
+            }
             if !isApplyingSearchFocus {
                 focusedPreferenceID = nil
                 focusedSectionID = nil
@@ -161,6 +164,12 @@ final class PreferencesViewModel: ObservableObject {
     @Published var automationRules: [CaptureAutomationRule] = []
     @Published var editingAutomationRule: CaptureAutomationRule? = nil
     @Published var editingCustomRedactionRule: CustomRedactionRule?
+    @Published var privacyVaultEditorState: RedactionVaultEditorState = .empty
+    @Published var privacyVaultRuntimeState: RedactionVaultRuntimeState = .empty
+    @Published var isPrivacyVaultBusy: Bool = false
+    @Published var privacyVaultErrorMessage: String? = nil
+    @Published var ruleEditorErrorMessage: String? = nil
+    @Published var isConfirmingVaultReset: Bool = false
 
     // Hotkeys — Live conflict diagnostics, one-click unbind & tutorial sheet state
     @Published var registrationStatuses: [HotkeyAction: HotkeyRegistrationStatus] = [:]
@@ -246,11 +255,35 @@ final class PreferencesViewModel: ObservableObject {
         self.preferences = preferencesStore.preferences
         self.appearanceMode = BSAppearanceMode.loadCurrent()
         self.automationRules = system.automationRuleEngine.rules
+        self.privacyVaultEditorState = system.redactionRulesVault.editorState
+        self.privacyVaultRuntimeState = system.redactionRulesVault.runtimeState
+        self.isPrivacyVaultBusy = system.redactionRulesVault.isBusy
 
         let rawCodes = tools.ocr.supportedLanguages()
         self.supportedOCRLanguageCodes = rawCodes.isEmpty
             ? ["en-US", "zh-Hans", "zh-Hant", "ja-JP", "ko-KR", "fr-FR", "de-DE", "es-ES"]
             : rawCodes
+
+        system.redactionRulesVault.$editorState
+            .receive(on: RunLoop.main)
+            .sink { [weak self] state in
+                self?.privacyVaultEditorState = state
+            }
+            .store(in: &cancellables)
+
+        system.redactionRulesVault.$runtimeState
+            .receive(on: RunLoop.main)
+            .sink { [weak self] state in
+                self?.privacyVaultRuntimeState = state
+            }
+            .store(in: &cancellables)
+
+        system.redactionRulesVault.$isBusy
+            .receive(on: RunLoop.main)
+            .sink { [weak self] busy in
+                self?.isPrivacyVaultBusy = busy
+            }
+            .store(in: &cancellables)
 
         preferencesStore.$preferences
             .receive(on: RunLoop.main)
@@ -454,54 +487,149 @@ final class PreferencesViewModel: ObservableObject {
         editingAutomationRule = nil
     }
 
-    // MARK: - Privacy and redaction
+    // MARK: - Privacy and redaction (Encrypted Vault + Keychain + Touch ID)
 
     static let maxCustomRedactionRules = 50
     static let maxCustomSensitiveKeywords = 200
     static let maxCustomKeywordLength = 64
 
+    var canEditPrivacyVault: Bool {
+        switch privacyVaultEditorState {
+        case .unlocked, .empty:
+            return true
+        case .locked, .authenticating, .error:
+            return false
+        }
+    }
+
+    var unlockedCustomRedactionRules: [CustomRedactionRule] {
+        if case .unlocked(let payload, _) = privacyVaultEditorState {
+            return payload.customRedactionRules
+        }
+        return []
+    }
+
+    var unlockedCustomSensitiveKeywords: [String] {
+        if case .unlocked(let payload, _) = privacyVaultEditorState {
+            return payload.customSensitiveKeywords
+        }
+        return []
+    }
+
+    var activeVaultBackend: KeychainKeyBackend? {
+        if case .unlocked(_, let backend) = privacyVaultEditorState {
+            return backend
+        }
+        if case .loaded(let backend) = privacyVaultRuntimeState {
+            return backend
+        }
+        return system.redactionRulesVault.currentBackendOnDisk
+    }
+
+    @discardableResult
+    func unlockPrivacyVaultForViewing() async -> Bool {
+        privacyVaultErrorMessage = nil
+        ruleEditorErrorMessage = nil
+        isConfirmingVaultReset = false
+        let result = await system.redactionRulesVault.unlockForViewing(preferencesStore: preferencesStore)
+        syncPrivacyVaultStateFromStore()
+        switch result {
+        case .success:
+            return true
+        case .failure(let error):
+            privacyVaultErrorMessage = error.localizedDescription
+            return false
+        }
+    }
+
+    func lockPrivacyVault() {
+        editingCustomRedactionRule = nil
+        ruleEditorErrorMessage = nil
+        privacyVaultErrorMessage = nil
+        isConfirmingVaultReset = false
+        system.redactionRulesVault.lockEditor(preferencesStore: preferencesStore)
+        syncPrivacyVaultStateFromStore()
+    }
+
     func startCreatingCustomRedactionRule() {
+        guard canEditPrivacyVault else { return }
+        ruleEditorErrorMessage = nil
         editingCustomRedactionRule = CustomRedactionRule(name: "", pattern: "")
     }
 
     func startEditingCustomRedactionRule(_ rule: CustomRedactionRule) {
+        guard canEditPrivacyVault else { return }
+        ruleEditorErrorMessage = nil
         editingCustomRedactionRule = rule
     }
 
     @discardableResult
-    func saveCustomRedactionRule(_ rule: CustomRedactionRule) -> Bool {
+    func saveCustomRedactionRule(_ rule: CustomRedactionRule) async -> Bool {
+        guard canEditPrivacyVault else { return false }
         guard rule.patternValidationError == nil else { return false }
-        var rules = preferencesStore.preferences.customRedactionRules
+        ruleEditorErrorMessage = nil
+        privacyVaultErrorMessage = nil
+
+        var payload = currentEditableVaultPayload()
         var trimmed = rule
         trimmed.name = rule.name.trimmingCharacters(in: .whitespacesAndNewlines)
         trimmed.pattern = rule.pattern.trimmingCharacters(in: .whitespacesAndNewlines)
-        if let index = rules.firstIndex(where: { $0.id == rule.id }) {
-            rules[index] = trimmed
+        if let index = payload.customRedactionRules.firstIndex(where: { $0.id == rule.id }) {
+            payload.customRedactionRules[index] = trimmed
         } else {
-            guard rules.count < Self.maxCustomRedactionRules else { return false }
-            rules.append(trimmed)
+            guard payload.customRedactionRules.count < Self.maxCustomRedactionRules else { return false }
+            payload.customRedactionRules.append(trimmed)
         }
-        mutate { $0.customRedactionRules = rules }
-        editingCustomRedactionRule = nil
-        return true
+
+        let result = await system.redactionRulesVault.saveEditedPayload(payload, preferencesStore: preferencesStore)
+        syncPrivacyVaultStateFromStore()
+        switch result {
+        case .success:
+            editingCustomRedactionRule = nil
+            return true
+        case .failure(let error):
+            ruleEditorErrorMessage = error.localizedDescription
+            return false
+        }
     }
 
     func cancelEditingCustomRedactionRule() {
         editingCustomRedactionRule = nil
+        ruleEditorErrorMessage = nil
     }
 
-    func toggleCustomRedactionRule(id: UUID) {
-        mutate { preferences in
-            guard let index = preferences.customRedactionRules.firstIndex(where: { $0.id == id }) else { return }
-            preferences.customRedactionRules[index].isEnabled.toggle()
+    @discardableResult
+    func toggleCustomRedactionRule(id: UUID) async -> Bool {
+        guard case .unlocked(var payload, _) = system.redactionRulesVault.editorState else { return false }
+        guard let index = payload.customRedactionRules.firstIndex(where: { $0.id == id }) else { return false }
+        privacyVaultErrorMessage = nil
+        payload.customRedactionRules[index].isEnabled.toggle()
+        let result = await system.redactionRulesVault.saveEditedPayload(payload, preferencesStore: preferencesStore)
+        syncPrivacyVaultStateFromStore()
+        if case .failure(let error) = result {
+            privacyVaultErrorMessage = error.localizedDescription
+            return false
         }
+        return true
     }
 
-    func deleteCustomRedactionRule(id: UUID) {
-        mutate { $0.customRedactionRules.removeAll { $0.id == id } }
+    @discardableResult
+    func deleteCustomRedactionRule(id: UUID) async -> Bool {
+        guard case .unlocked(var payload, _) = system.redactionRulesVault.editorState else { return false }
+        privacyVaultErrorMessage = nil
+        payload.customRedactionRules.removeAll { $0.id == id }
+        let result = await system.redactionRulesVault.saveEditedPayload(payload, preferencesStore: preferencesStore)
+        syncPrivacyVaultStateFromStore()
+        if case .failure(let error) = result {
+            privacyVaultErrorMessage = error.localizedDescription
+            return false
+        }
+        return true
     }
 
-    func applyCustomSensitiveKeywords(_ raw: String) -> (applied: Int, removed: Int) {
+    func applyCustomSensitiveKeywords(_ raw: String) async -> (applied: Int, removed: Int)? {
+        guard canEditPrivacyVault else { return nil }
+        privacyVaultErrorMessage = nil
         var normalized: [String] = []
         var seen = Set<String>()
         var removed = 0
@@ -516,12 +644,59 @@ final class PreferencesViewModel: ObservableObject {
             }
             normalized.append(word)
         }
-        mutate { $0.customSensitiveKeywords = normalized }
-        return (normalized.count, removed)
+
+        var payload = currentEditableVaultPayload()
+        payload.customSensitiveKeywords = normalized
+        let result = await system.redactionRulesVault.saveEditedPayload(payload, preferencesStore: preferencesStore)
+        syncPrivacyVaultStateFromStore()
+        switch result {
+        case .success:
+            return (normalized.count, removed)
+        case .failure(let error):
+            privacyVaultErrorMessage = error.localizedDescription
+            return nil
+        }
     }
 
-    func clearCustomSensitiveKeywords() {
-        mutate { $0.customSensitiveKeywords = [] }
+    @discardableResult
+    func clearCustomSensitiveKeywords() async -> Bool {
+        guard canEditPrivacyVault else { return false }
+        privacyVaultErrorMessage = nil
+        var payload = currentEditableVaultPayload()
+        payload.customSensitiveKeywords = []
+        let result = await system.redactionRulesVault.saveEditedPayload(payload, preferencesStore: preferencesStore)
+        syncPrivacyVaultStateFromStore()
+        if case .failure(let error) = result {
+            privacyVaultErrorMessage = error.localizedDescription
+            return false
+        }
+        return true
+    }
+
+    @discardableResult
+    func resetUnreadablePrivacyVault() async -> Bool {
+        privacyVaultErrorMessage = nil
+        let result = await system.redactionRulesVault.resetUnreadableVault(preferencesStore: preferencesStore)
+        isConfirmingVaultReset = false
+        syncPrivacyVaultStateFromStore()
+        if case .failure(let error) = result {
+            privacyVaultErrorMessage = error.localizedDescription
+            return false
+        }
+        return true
+    }
+
+    private func currentEditableVaultPayload() -> RedactionRulesPayload {
+        if case .unlocked(let payload, _) = system.redactionRulesVault.editorState {
+            return payload
+        }
+        return .empty
+    }
+
+    private func syncPrivacyVaultStateFromStore() {
+        privacyVaultEditorState = system.redactionRulesVault.editorState
+        privacyVaultRuntimeState = system.redactionRulesVault.runtimeState
+        isPrivacyVaultBusy = system.redactionRulesVault.isBusy
     }
 
     // MARK: - Global preference search

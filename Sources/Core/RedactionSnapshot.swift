@@ -31,8 +31,12 @@ struct RedactionSnapshot: Sendable {
         return (doc, image)
     }
 
-    func detect(using ocr: any OCRServicing, preferences: AppPreferences) async throws -> [SensitiveRegion] {
-        let patterns = preferences.customRedactionRules
+    func detect(
+        using ocr: any OCRServicing,
+        preferences: AppPreferences,
+        customPayload: RedactionRulesPayload = .empty
+    ) async throws -> [SensitiveRegion] {
+        let patterns = customPayload.customRedactionRules
             .filter(\.isEnabled)
             .map(\.effectivePattern)
             .filter { !$0.isEmpty }
@@ -41,7 +45,7 @@ struct RedactionSnapshot: Sendable {
         }
         let regions = try await ocr.detectSensitiveRegions(
             in: image, config: preferences.autoRedactionConfig, primaryLanguage: preferences.primaryOCRLanguage,
-            customRegexPatterns: patterns, customKeywords: preferences.customSensitiveKeywords
+            customRegexPatterns: patterns, customKeywords: customPayload.customSensitiveKeywords
         )
         let bounds = CGRect(x: 0, y: 0, width: image.width, height: image.height)
         return try regions.map { region in

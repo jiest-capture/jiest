@@ -80,6 +80,9 @@ public enum SystemModule {
         let cloudUploadRouter = CloudUploadRouter(s3Service: s3Upload)
         let automationRuleEngine = AutomationRuleEngine()
         let localIPC = LocalIPCServer()
+        let redactionRulesVault = RedactionRulesVault(
+            hasPendingLegacyPlaintext: preferencesStore.pendingLegacyRedactionPayload != nil
+        )
 
         let configBridge = IndexingConfigBridge(preferencesStore: preferencesStore)
         let library = CaptureLibraryService(
@@ -107,7 +110,8 @@ public enum SystemModule {
             launchAtLogin: LaunchAtLoginManager(),
             cloudUploadRouter: cloudUploadRouter,
             automationRuleEngine: automationRuleEngine,
-            localIPC: localIPC
+            localIPC: localIPC,
+            redactionRulesVault: redactionRulesVault
         )
     }
 }

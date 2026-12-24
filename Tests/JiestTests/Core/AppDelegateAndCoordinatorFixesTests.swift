@@ -446,7 +446,8 @@ final class AppDelegateAndCoordinatorFixesTests: XCTestCase {
         editor: SpyEditorWindowManager,
         exportClipboard: (any ExportAndClipboardServicing)? = nil,
         renderer: (any CanvasRendering)? = nil,
-        pins: (any PinnedWindowManaging)? = nil
+        pins: (any PinnedWindowManaging)? = nil,
+        redactionRulesVault: RedactionRulesVault? = nil
     ) -> AppCoordinator {
         let baseCapture = CaptureModule.makeServices(preferencesStore: store)
         let captureServices = CaptureModuleServices(
@@ -467,7 +468,8 @@ final class AppDelegateAndCoordinatorFixesTests: XCTestCase {
             library: CaptureLibrarySpy(unsavedDirectory: tempDir),
             urlRouter: baseSystem.urlRouter,
             launchAtLogin: baseSystem.launchAtLogin,
-            automationRuleEngine: AutomationRuleEngine(rulesFileURL: tempDir.appendingPathComponent("rules.json"))
+            automationRuleEngine: AutomationRuleEngine(rulesFileURL: tempDir.appendingPathComponent("rules.json")),
+            redactionRulesVault: redactionRulesVault ?? baseSystem.redactionRulesVault
         )
         let baseUI = UIModule.makeServices(preferencesStore: store, canvas: canvasServices, tools: tools, system: systemServices)
         let uiServices = UIModuleServices(
@@ -833,19 +835,27 @@ extension AppDelegateAndCoordinatorFixesTests {
         let keywords = ["Project, Orion", "内部"]
         store.update {
             $0.autoRedactionConfig.autoRedactOnCapture = true
-            $0.customRedactionRules = [
-                .init(name: "Ticket", pattern: #"  Order-\d+  "#),
-                .init(name: "Disabled", pattern: "(", isEnabled: false),
-                .init(name: "Blank", pattern: "  ")
-            ]
-            $0.customSensitiveKeywords = keywords
         }
+        let vault = RedactionRulesVault(
+            vaultFileURL: tempDir.appendingPathComponent("custom-redaction.vault"),
+            keyStore: InMemoryRedactionKeyStore()
+        )
+        var initialRules: [CustomRedactionRule] = [
+            .init(name: "Ticket", pattern: #"  Order-\d+  "#),
+            .init(name: "Disabled", pattern: "(", isEnabled: false),
+            .init(name: "Blank", pattern: "  ")
+        ]
+        _ = await vault.saveEditedPayload(
+            RedactionRulesPayload(customRedactionRules: initialRules, customSensitiveKeywords: keywords),
+            preferencesStore: store
+        )
         let scanner = PrivacyScannerSpy()
         scanner.regions = [.init(kind: .apiKey, imageBoundingBox: CGRect(x: 5, y: 6, width: 18, height: 12))]
         let tools = toolsWithScanner(scanner, store: store)
         let clipboard = EditorClipboardSpy()
         let coordinator = makeTestCoordinator(
-            store: store, tools: tools, editor: SpyEditorWindowManager(), exportClipboard: clipboard
+            store: store, tools: tools, editor: SpyEditorWindowManager(), exportClipboard: clipboard,
+            redactionRulesVault: vault
         )
         coordinator.start(isUnitTestHost: true)
         let image = makeTestImage()
@@ -875,18 +885,28 @@ extension AppDelegateAndCoordinatorFixesTests {
         XCTAssertEqual(scanner.receivedKeywords, Array(repeating: keywords, count: 3))
         XCTAssertEqual(vm.selectedRedactionRegions.first?.kind, .apiKey)
 
-        store.update { $0.customSensitiveKeywords = ["New"] }
+        _ = await vault.saveEditedPayload(
+            RedactionRulesPayload(customRedactionRules: initialRules, customSensitiveKeywords: ["New"]),
+            preferencesStore: store
+        )
         try await waitForResult { scanner.inspected.count == 4 && !vm.isScanningRedaction }
         XCTAssertEqual(scanner.receivedPatterns.last, patterns)
         XCTAssertEqual(scanner.receivedKeywords.last, ["New"])
 
-        store.update { $0.customRedactionRules[0].isCaseInsensitive = false }
+        initialRules[0].isCaseInsensitive = false
+        _ = await vault.saveEditedPayload(
+            RedactionRulesPayload(customRedactionRules: initialRules, customSensitiveKeywords: ["New"]),
+            preferencesStore: store
+        )
         try await waitForResult { scanner.inspected.count == 5 && !vm.isScanningRedaction }
         XCTAssertEqual(scanner.receivedPatterns.last, [#"Order-\d+"#])
         XCTAssertEqual(scanner.receivedKeywords.last, ["New"])
 
         vm.toggleAutoRedactPopover()
-        store.update { $0.customSensitiveKeywords = [] }
+        _ = await vault.saveEditedPayload(
+            RedactionRulesPayload(customRedactionRules: initialRules, customSensitiveKeywords: []),
+            preferencesStore: store
+        )
         try await waitForResult { vm.selectedRedactionRegions.isEmpty && !vm.isScanningRedaction }
         XCTAssertEqual(scanner.inspected.count, 5)
     }
@@ -921,9 +941,18 @@ extension AppDelegateAndCoordinatorFixesTests {
         store.update {
             $0.primaryOCRLanguage = "en-US"
             $0.autoRedactionConfig = AutoRedactionConfig(autoRedactOnCapture: true, enabledKinds: [])
-            $0.customRedactionRules = [.init(name: "Project", pattern: "proj[a-z]+")]
-            $0.customSensitiveKeywords = ["secret"]
         }
+        let vault = RedactionRulesVault(
+            vaultFileURL: tempDir.appendingPathComponent("burned-masks.vault"),
+            keyStore: InMemoryRedactionKeyStore()
+        )
+        _ = await vault.saveEditedPayload(
+            RedactionRulesPayload(
+                customRedactionRules: [.init(name: "Project", pattern: "proj[a-z]+")],
+                customSensitiveKeywords: ["secret"]
+            ),
+            preferencesStore: store
+        )
         let image = ToolsTestFixtures.makeCoreTextImage(
             width: 640, height: 300, lines: [
                 ("PROJECT", CGPoint(x: 40, y: 35), 40, .black),
@@ -935,7 +964,8 @@ extension AppDelegateAndCoordinatorFixesTests {
         let editor = SpyEditorWindowManager()
         let coordinator = makeTestCoordinator(
             store: store, tools: ToolsModule.makeServices(preferencesStore: store),
-            editor: editor, exportClipboard: clipboard
+            editor: editor, exportClipboard: clipboard,
+            redactionRulesVault: vault
         )
         coordinator.start(isUnitTestHost: true)
         let original = CaptureResult(image: image, initialAnnotations: [
@@ -974,16 +1004,24 @@ extension AppDelegateAndCoordinatorFixesTests {
         let store = PreferencesStore(userDefaults: defaults)
         store.update {
             $0.autoRedactionConfig.autoRedactOnCapture = true
-            $0.customRedactionRules = [.init(name: "Imported", pattern: "(")]
             $0.afterCaptureActions = [.copy, .pin]
         }
+        let vault = RedactionRulesVault(
+            vaultFileURL: tempDir.appendingPathComponent("invalid-pattern.vault"),
+            keyStore: InMemoryRedactionKeyStore()
+        )
+        _ = await vault.saveEditedPayload(
+            RedactionRulesPayload(customRedactionRules: [.init(name: "Imported", pattern: "(")]),
+            preferencesStore: store
+        )
         let scanner = PrivacyScannerSpy()
         let clipboard = EditorClipboardSpy()
         let pins = CapturePinsSpy()
         let editor = SpyEditorWindowManager()
         let coordinator = makeTestCoordinator(
             store: store, tools: toolsWithScanner(scanner, store: store),
-            editor: editor, exportClipboard: clipboard, pins: pins
+            editor: editor, exportClipboard: clipboard, pins: pins,
+            redactionRulesVault: vault
         )
         coordinator.start(isUnitTestHost: true)
         coordinator.handleCaptureCompletion(CaptureResult(image: makeTestImage()))
@@ -994,6 +1032,66 @@ extension AppDelegateAndCoordinatorFixesTests {
         XCTAssertEqual(clipboard.copyAttempts, 0)
         XCTAssertTrue(pins.pinnedWindowIDs.isEmpty)
         XCTAssertNil(coordinator.lastCaptureResult)
+    }
+
+    func testLockedRedactionVaultBlocksCaptureAndUnlocksOnRetryAction() async throws {
+        let store = PreferencesStore(userDefaults: defaults)
+        store.update {
+            $0.autoRedactionConfig.autoRedactOnCapture = true
+            $0.afterCaptureActions = [.copy, .pin]
+        }
+
+        let keyStore = InMemoryRedactionKeyStore()
+        let vaultURL = tempDir.appendingPathComponent("locked-fail-closed.vault")
+        let seededVault = RedactionRulesVault(vaultFileURL: vaultURL, keyStore: keyStore)
+        _ = await seededVault.saveEditedPayload(
+            RedactionRulesPayload(
+                customRedactionRules: [.init(name: "SecretCode", pattern: #"SEC-\d+"#)],
+                customSensitiveKeywords: ["ConfidentialWord"]
+            ),
+            preferencesStore: store
+        )
+
+        // Cold restart with locked vault (simulates cancelled startup Touch ID).
+        let lockedVault = RedactionRulesVault(vaultFileURL: vaultURL, keyStore: keyStore)
+        XCTAssertEqual(lockedVault.runtimeState, .locked(hasLegacyPlaintext: false))
+
+        let scanner = PrivacyScannerSpy()
+        scanner.regions = [.init(kind: .apiKey, imageBoundingBox: CGRect(x: 5, y: 6, width: 18, height: 12))]
+        let clipboard = EditorClipboardSpy()
+        let pins = CapturePinsSpy()
+        let editor = SpyEditorWindowManager()
+        let coordinator = makeTestCoordinator(
+            store: store, tools: toolsWithScanner(scanner, store: store),
+            editor: editor, exportClipboard: clipboard, pins: pins,
+            redactionRulesVault: lockedVault
+        )
+        coordinator.start(isUnitTestHost: true)
+
+        // Menu bar exposes Unlock Redaction Rules while locked.
+        let menuBar = try XCTUnwrap(coordinator.uiServices.menuBar as? MenuBarManager)
+        menuBar.refreshMenu()
+        XCTAssertTrue(menuBar.currentMenu.items.contains { $0.title == L10n.tr("menubar.unlock_redaction_rules") })
+
+        // Capture must fail closed without copying, pinning, or calling OCR scanner.
+        coordinator.handleCaptureCompletion(CaptureResult(image: makeTestImage()))
+        try await waitForResult { editor.hudAction != nil }
+        XCTAssertEqual(editor.hudNotifications.last?.title, L10n.tr("redact.vault_locked_blocked"))
+        XCTAssertEqual(editor.hudNotifications.last?.actionTitle, L10n.tr("hud.redaction_vault.unlock_and_retry"))
+        XCTAssertTrue(scanner.inspected.isEmpty)
+        XCTAssertEqual(clipboard.copyAttempts, 0)
+        XCTAssertTrue(pins.pinnedWindowIDs.isEmpty)
+        XCTAssertNil(coordinator.lastCaptureResult)
+
+        // Clicking HUD "Unlock & Retry" unlocks the vault and automatically completes redacted capture output.
+        let retryAction = try XCTUnwrap(editor.hudAction)
+        retryAction()
+        try await waitForResult(timeout: .seconds(2)) { clipboard.copyAttempts == 1 && pins.pinnedWindowIDs.count == 1 }
+        XCTAssertEqual(scanner.receivedPatterns, [[#"(?i)SEC-\d+"#]])
+        XCTAssertEqual(scanner.receivedKeywords, [["ConfidentialWord"]])
+
+        menuBar.refreshMenu()
+        XCTAssertFalse(menuBar.currentMenu.items.contains { $0.title == L10n.tr("menubar.unlock_redaction_rules") })
     }
 
     func testAutomationBlocksOutputsOnFailureAndSilentlyRedactsBeforeRetryingActions() async throws {

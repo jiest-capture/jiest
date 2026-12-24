@@ -567,8 +567,6 @@ public struct AppPreferences: Sendable, Codable, Equatable {
     public var excludedIndexBundleIDs: [String]
     public var enableCoreSpotlightIndexing: Bool
     public var enableSemanticVisualIndexing: Bool
-    public var customRedactionRules: [CustomRedactionRule]
-    public var customSensitiveKeywords: [String]
     public var libraryAutoCleanupDays: Int
     public var libraryMaxDiskMB: Int
 
@@ -639,8 +637,6 @@ public struct AppPreferences: Sendable, Codable, Equatable {
         case excludedIndexBundleIDs
         case enableCoreSpotlightIndexing
         case enableSemanticVisualIndexing
-        case customRedactionRules
-        case customSensitiveKeywords
         case libraryAutoCleanupDays
         case libraryMaxDiskMB
         case quickPreviewAutoDismissSeconds
@@ -713,8 +709,6 @@ public struct AppPreferences: Sendable, Codable, Equatable {
         excludedIndexBundleIDs: [String] = [],
         enableCoreSpotlightIndexing: Bool = true,
         enableSemanticVisualIndexing: Bool = true,
-        customRedactionRules: [CustomRedactionRule] = [],
-        customSensitiveKeywords: [String] = [],
         libraryAutoCleanupDays: Int = 0,
         libraryMaxDiskMB: Int = 0,
         quickPreviewAutoDismissSeconds: Double = 12.0,
@@ -778,8 +772,6 @@ public struct AppPreferences: Sendable, Codable, Equatable {
         self.excludedIndexBundleIDs = excludedIndexBundleIDs
         self.enableCoreSpotlightIndexing = enableCoreSpotlightIndexing
         self.enableSemanticVisualIndexing = enableSemanticVisualIndexing
-        self.customRedactionRules = customRedactionRules
-        self.customSensitiveKeywords = customSensitiveKeywords
         self.libraryAutoCleanupDays = max(0, libraryAutoCleanupDays)
         self.libraryMaxDiskMB = max(0, libraryMaxDiskMB)
         self.quickPreviewAutoDismissSeconds = max(0.0, quickPreviewAutoDismissSeconds)
@@ -872,8 +864,6 @@ public struct AppPreferences: Sendable, Codable, Equatable {
             excludedIndexBundleIDs: try container.decodeIfPresent([String].self, forKey: .excludedIndexBundleIDs) ?? defaults.excludedIndexBundleIDs,
             enableCoreSpotlightIndexing: try container.decodeIfPresent(Bool.self, forKey: .enableCoreSpotlightIndexing) ?? defaults.enableCoreSpotlightIndexing,
             enableSemanticVisualIndexing: try container.decodeIfPresent(Bool.self, forKey: .enableSemanticVisualIndexing) ?? defaults.enableSemanticVisualIndexing,
-            customRedactionRules: try container.decodeIfPresent([CustomRedactionRule].self, forKey: .customRedactionRules) ?? defaults.customRedactionRules,
-            customSensitiveKeywords: try container.decodeIfPresent([String].self, forKey: .customSensitiveKeywords) ?? defaults.customSensitiveKeywords,
             libraryAutoCleanupDays: try container.decodeIfPresent(Int.self, forKey: .libraryAutoCleanupDays) ?? defaults.libraryAutoCleanupDays,
             libraryMaxDiskMB: try container.decodeIfPresent(Int.self, forKey: .libraryMaxDiskMB) ?? defaults.libraryMaxDiskMB,
             quickPreviewAutoDismissSeconds: try container.decodeIfPresent(Double.self, forKey: .quickPreviewAutoDismissSeconds) ?? defaults.quickPreviewAutoDismissSeconds,

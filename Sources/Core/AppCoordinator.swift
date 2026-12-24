@@ -84,6 +84,7 @@ public final class AppCoordinator: ObservableObject, AppCoordinating {
 
         Task { @MainActor [weak self] in
             guard let self else { return }
+            await self.unlockRedactionRulesAtStartupIfNeeded()
             _ = await self.systemServices.cloudUploadRouter.loadRepoCredential()
             await self.uiServices.pinnedWindows.restorePersistedPinnedWindows()
             self.uiServices.menuBar.refreshMenu()
@@ -91,6 +92,54 @@ public final class AppCoordinator: ObservableObject, AppCoordinating {
         }
 
         BSLog.app.info("AppCoordinator started.")
+    }
+
+    private func unlockRedactionRulesAtStartupIfNeeded() async {
+        let result = await systemServices.redactionRulesVault.prepareAtStartup(preferencesStore: preferencesStore)
+        if !isUnitTestHost {
+            uiServices.menuBar.refreshMenu()
+        }
+        if case .failure(let error) = result {
+            notifyError(
+                title: L10n.tr("hud.redaction_vault.locked_title"),
+                subtitle: error.localizedDescription,
+                actionTitle: L10n.tr("hud.redaction_vault.unlock_action")
+            ) { [weak self] in
+                Task { @MainActor [weak self] in
+                    await self?.unlockRedactionRulesVault()
+                }
+            }
+        }
+    }
+
+    @discardableResult
+    public func unlockRedactionRulesVault() async -> Bool {
+        let result = await systemServices.redactionRulesVault.prepareAtStartup(preferencesStore: preferencesStore)
+        if !isUnitTestHost {
+            uiServices.menuBar.refreshMenu()
+        }
+        switch result {
+        case .success:
+            if case .loaded = systemServices.redactionRulesVault.runtimeState {
+                notifyInfo(
+                    title: L10n.tr("hud.redaction_vault.unlocked_title"),
+                    subtitle: nil,
+                    systemImage: "lock.open.fill"
+                )
+            }
+            return true
+        case .failure(let error):
+            notifyError(
+                title: L10n.tr("hud.redaction_vault.locked_title"),
+                subtitle: error.localizedDescription,
+                actionTitle: L10n.tr("hud.redaction_vault.unlock_action")
+            ) { [weak self] in
+                Task { @MainActor [weak self] in
+                    await self?.unlockRedactionRulesVault()
+                }
+            }
+            return false
+        }
     }
 
     private func observeLanguageChanges() {
@@ -341,6 +390,22 @@ public final class AppCoordinator: ObservableObject, AppCoordinating {
         }
 
         func retry(_ error: Error) {
+            if let vaultError = error as? RedactionVaultError,
+               vaultError == .vaultLocked || vaultError == .authenticationCancelled {
+                notifyError(
+                    title: L10n.tr("redact.vault_locked_blocked"),
+                    subtitle: vaultError.localizedDescription,
+                    actionTitle: L10n.tr("hud.redaction_vault.unlock_and_retry")
+                ) { [weak self] in
+                    Task { @MainActor [weak self] in
+                        guard let self else { return }
+                        if await self.unlockRedactionRulesVault() {
+                            self.processCapture(result, override: override, quickOCR: quickOCR, appendTo: session)
+                        }
+                    }
+                }
+                return
+            }
             notifyError(title: L10n.tr("redact.output_failed"), subtitle: error.localizedDescription,
                         actionTitle: L10n.tr("hud.retry")) { [weak self] in
                 self?.processCapture(result, override: override, quickOCR: quickOCR, appendTo: session)
@@ -388,7 +453,12 @@ public final class AppCoordinator: ObservableObject, AppCoordinating {
 
         Task { @MainActor in
             do {
-                let regions = try await snapshot.detect(using: toolsServices.ocr, preferences: prefs)
+                let customPayload = try systemServices.redactionRulesVault.requireRuntimePayload()
+                let regions = try await snapshot.detect(
+                    using: toolsServices.ocr,
+                    preferences: prefs,
+                    customPayload: customPayload
+                )
                 try Task.checkCancellation()
                 guard !regions.isEmpty else {
                     try publish(original, image: snapshot.image)

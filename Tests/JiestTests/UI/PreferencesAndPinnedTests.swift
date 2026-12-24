@@ -202,7 +202,7 @@ final class PreferencesAndPinnedTests: XCTestCase {
         )
     }
 
-    func testCustomRedactionRuleDraftValidationAndPersistence() throws {
+    func testCustomRedactionRuleDraftValidationEncryptedPersistenceAndAutoRelock() async throws {
         let vm = makePrivacyViewModel()
         vm.startCreatingCustomRedactionRule()
         var rule = try XCTUnwrap(vm.editingCustomRedactionRule)
@@ -212,22 +212,26 @@ final class PreferencesAndPinnedTests: XCTestCase {
         XCTAssertTrue(rule.isCaseInsensitive)
         rule.name = "Order"
         rule.pattern = #"Order-\d+"#
-        XCTAssertTrue(vm.saveCustomRedactionRule(rule))
+        let saved = await vm.saveCustomRedactionRule(rule)
+        XCTAssertTrue(saved)
         XCTAssertNil(vm.editingCustomRedactionRule)
-        XCTAssertEqual(vm.preferences.customRedactionRules, [rule])
+        XCTAssertEqual(vm.unlockedCustomRedactionRules, [rule])
 
         vm.startEditingCustomRedactionRule(rule)
         XCTAssertEqual(vm.editingCustomRedactionRule, rule)
-        let before = preferencesStore.preferences
+        let before = vm.unlockedCustomRedactionRules
         var invalid = rule
         invalid.pattern = "("
-        XCTAssertFalse(vm.saveCustomRedactionRule(invalid))
+        let invalidSyntax = await vm.saveCustomRedactionRule(invalid)
+        XCTAssertFalse(invalidSyntax)
         invalid.pattern = ".*"
-        XCTAssertFalse(vm.saveCustomRedactionRule(invalid))
+        let invalidEmptyMatch = await vm.saveCustomRedactionRule(invalid)
+        XCTAssertFalse(invalidEmptyMatch)
         invalid = rule
         invalid.name = "  "
-        XCTAssertFalse(vm.saveCustomRedactionRule(invalid))
-        XCTAssertEqual(preferencesStore.preferences, before)
+        let invalidName = await vm.saveCustomRedactionRule(invalid)
+        XCTAssertFalse(invalidName)
+        XCTAssertEqual(vm.unlockedCustomRedactionRules, before)
         XCTAssertNotNil(vm.editingCustomRedactionRule)
         vm.cancelEditingCustomRedactionRule()
         XCTAssertNil(vm.editingCustomRedactionRule)
@@ -235,44 +239,136 @@ final class PreferencesAndPinnedTests: XCTestCase {
         vm.startEditingCustomRedactionRule(rule)
         rule.pattern = #"Order-\d{5}"#
         rule.isCaseInsensitive = false
-        XCTAssertTrue(vm.saveCustomRedactionRule(rule))
-        XCTAssertEqual(vm.preferences.customRedactionRules, [rule])
-        vm.toggleCustomRedactionRule(id: rule.id)
+        let updated = await vm.saveCustomRedactionRule(rule)
+        XCTAssertTrue(updated)
+        XCTAssertEqual(vm.unlockedCustomRedactionRules, [rule])
+
+        let toggled = await vm.toggleCustomRedactionRule(id: rule.id)
+        XCTAssertTrue(toggled)
         rule.isEnabled = false
-        XCTAssertEqual(PreferencesStore(userDefaults: defaults).preferences.customRedactionRules, [rule])
-        vm.deleteCustomRedactionRule(id: rule.id)
-        XCTAssertTrue(PreferencesStore(userDefaults: defaults).preferences.customRedactionRules.isEmpty)
+        XCTAssertEqual(vm.unlockedCustomRedactionRules, [rule])
+        XCTAssertEqual(try coordinator.systemServices.redactionRulesVault.requireRuntimePayload().customRedactionRules, [rule])
+
+        // Switching away from Privacy tab immediately re-locks editor view while runtime rules stay active.
+        vm.selectedTab = .general
+        XCTAssertEqual(vm.privacyVaultEditorState, .locked)
+        XCTAssertTrue(vm.unlockedCustomRedactionRules.isEmpty)
+        XCTAssertEqual(try coordinator.systemServices.redactionRulesVault.requireRuntimePayload().customRedactionRules, [rule])
+
+        // Switching back stays locked until user unlocks with Touch ID.
+        vm.selectedTab = .privacy
+        XCTAssertEqual(vm.privacyVaultEditorState, .locked)
+        let unlocked = await vm.unlockPrivacyVaultForViewing()
+        XCTAssertTrue(unlocked)
+        XCTAssertEqual(vm.unlockedCustomRedactionRules, [rule])
+
+        let deleted = await vm.deleteCustomRedactionRule(id: rule.id)
+        XCTAssertTrue(deleted)
+        XCTAssertEqual(vm.privacyVaultEditorState, .empty)
+        XCTAssertTrue(try coordinator.systemServices.redactionRulesVault.requireRuntimePayload().customRedactionRules.isEmpty)
     }
 
-    func testCustomRedactionRuleLimitAllowsReplacingAnExistingRule() throws {
+    func testCustomRedactionRuleLimitAllowsReplacingAnExistingRule() async throws {
         let vm = makePrivacyViewModel()
-        vm.mutate {
-            $0.customRedactionRules = (0..<49).map { CustomRedactionRule(name: "Rule \($0)", pattern: "A") }
+        let seedRules = (0..<49).map { CustomRedactionRule(name: "Rule \($0)", pattern: "A") }
+        let seedResult = await coordinator.systemServices.redactionRulesVault.saveEditedPayload(
+            RedactionRulesPayload(customRedactionRules: seedRules),
+            preferencesStore: preferencesStore
+        )
+        if case .failure(let error) = seedResult {
+            XCTFail("Expected seed save success, got \(error)")
         }
+
         var last = CustomRedactionRule(name: "Last", pattern: "B")
-        XCTAssertTrue(vm.saveCustomRedactionRule(last))
-        XCTAssertFalse(vm.saveCustomRedactionRule(.init(name: "Extra", pattern: "C")))
+        let savedLast = await vm.saveCustomRedactionRule(last)
+        XCTAssertTrue(savedLast)
+        let savedExtra = await vm.saveCustomRedactionRule(.init(name: "Extra", pattern: "C"))
+        XCTAssertFalse(savedExtra)
         last.pattern = "D"
-        XCTAssertTrue(vm.saveCustomRedactionRule(last))
-        XCTAssertEqual(vm.preferences.customRedactionRules.count, 50)
-        XCTAssertEqual(vm.preferences.customRedactionRules.last, last)
+        let replacedLast = await vm.saveCustomRedactionRule(last)
+        XCTAssertTrue(replacedLast)
+        XCTAssertEqual(vm.unlockedCustomRedactionRules.count, 50)
+        XCTAssertEqual(vm.unlockedCustomRedactionRules.last, last)
     }
 
-    func testCustomSensitiveKeywordsNormalizeLimitAndClear() {
+    func testCustomSensitiveKeywordsNormalizeLimitAndClear() async throws {
         let vm = makePrivacyViewModel()
         let boundary = String(repeating: "字", count: 64)
-        let result = vm.applyCustomSensitiveKeywords("  Foo \r\n\n  \nAcme, Inc.\nfoo\n\(boundary)字\n\(boundary)\t\nFOO")
+        let rawResult = await vm.applyCustomSensitiveKeywords("  Foo \r\n\n  \nAcme, Inc.\nfoo\n\(boundary)字\n\(boundary)\t\nFOO")
+        let result = try XCTUnwrap(rawResult)
         XCTAssertEqual(result.applied, 3)
         XCTAssertEqual(result.removed, 3)
-        XCTAssertEqual(vm.preferences.customSensitiveKeywords, ["Foo", "Acme, Inc.", boundary])
+        XCTAssertEqual(vm.unlockedCustomSensitiveKeywords, ["Foo", "Acme, Inc.", boundary])
 
         let words = (0..<202).map { "word-\($0)" }
-        let limited = vm.applyCustomSensitiveKeywords(words.joined(separator: "\n"))
+        let rawLimited = await vm.applyCustomSensitiveKeywords(words.joined(separator: "\n"))
+        let limited = try XCTUnwrap(rawLimited)
         XCTAssertEqual(limited.applied, 200)
         XCTAssertEqual(limited.removed, 2)
-        XCTAssertEqual(PreferencesStore(userDefaults: defaults).preferences.customSensitiveKeywords, Array(words.prefix(200)))
-        vm.clearCustomSensitiveKeywords()
-        XCTAssertTrue(PreferencesStore(userDefaults: defaults).preferences.customSensitiveKeywords.isEmpty)
+        XCTAssertEqual(
+            try coordinator.systemServices.redactionRulesVault.requireRuntimePayload().customSensitiveKeywords,
+            Array(words.prefix(200))
+        )
+        let cleared = await vm.clearCustomSensitiveKeywords()
+        XCTAssertTrue(cleared)
+        XCTAssertTrue(try coordinator.systemServices.redactionRulesVault.requireRuntimePayload().customSensitiveKeywords.isEmpty)
+    }
+
+    func testCancelledAuthInPrivacyPreferencesPreservesDraftAndExposesError() async throws {
+        let keyStore = InMemoryRedactionKeyStore()
+        let vaultURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("jiest-prefs-cancel-\(UUID().uuidString)", isDirectory: true)
+            .appendingPathComponent("redaction-rules.vault")
+        defer { try? FileManager.default.removeItem(at: vaultURL.deletingLastPathComponent()) }
+
+        let vault = RedactionRulesVault(vaultFileURL: vaultURL, keyStore: keyStore)
+        let customSystem = SystemModuleServices(
+            hotkeys: coordinator.systemServices.hotkeys,
+            exportClipboard: coordinator.systemServices.exportClipboard,
+            s3Upload: coordinator.systemServices.s3Upload,
+            sessionHistory: coordinator.systemServices.sessionHistory,
+            library: coordinator.systemServices.library,
+            urlRouter: coordinator.systemServices.urlRouter,
+            launchAtLogin: coordinator.systemServices.launchAtLogin,
+            cloudUploadRouter: coordinator.systemServices.cloudUploadRouter,
+            automationRuleEngine: coordinator.systemServices.automationRuleEngine,
+            localIPC: coordinator.systemServices.localIPC,
+            redactionRulesVault: vault
+        )
+        let vm = PreferencesViewModel(
+            initialTab: .privacy,
+            preferencesStore: preferencesStore,
+            tools: coordinator.toolsServices,
+            system: customSystem,
+            coordinator: coordinator
+        )
+
+        vm.startCreatingCustomRedactionRule()
+        var rule = try XCTUnwrap(vm.editingCustomRedactionRule)
+        rule.name = "Token"
+        rule.pattern = #"TOK-\d+"#
+
+        await keyStore.setNextError(.authenticationCancelled)
+        let savedWhenCancelled = await vm.saveCustomRedactionRule(rule)
+        XCTAssertFalse(savedWhenCancelled)
+        XCTAssertNotNil(vm.editingCustomRedactionRule, "Sheet must stay open when Touch ID is cancelled")
+        XCTAssertEqual(vm.ruleEditorErrorMessage, RedactionVaultError.authenticationCancelled.localizedDescription)
+        XCTAssertTrue(vm.unlockedCustomRedactionRules.isEmpty)
+
+        // Retry saving succeeds.
+        let savedOnRetry = await vm.saveCustomRedactionRule(rule)
+        XCTAssertTrue(savedOnRetry)
+        XCTAssertNil(vm.editingCustomRedactionRule)
+        XCTAssertNil(vm.ruleEditorErrorMessage)
+        XCTAssertEqual(vm.unlockedCustomRedactionRules, [rule])
+
+        // Cancelling keyword apply returns nil and sets error message without clobbering existing rules.
+        await keyStore.setNextError(.authenticationCancelled)
+        let cancelledKeywords = await vm.applyCustomSensitiveKeywords("SecretA\nSecretB")
+        XCTAssertNil(cancelledKeywords)
+        XCTAssertEqual(vm.privacyVaultErrorMessage, RedactionVaultError.authenticationCancelled.localizedDescription)
+        XCTAssertEqual(vm.unlockedCustomRedactionRules, [rule])
+        XCTAssertTrue(vm.unlockedCustomSensitiveKeywords.isEmpty)
     }
 
     // MARK: - Pinned Window Manager Lifecycle

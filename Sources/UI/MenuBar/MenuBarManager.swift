@@ -18,6 +18,7 @@ final class MenuBarManager: NSObject, MenuBarManaging, NSMenuDelegate {
     private var libraryViewModel: LibraryPopoverViewModel?
     private var confirmationFlashTask: Task<Void, Never>?
     private var languageCancellable: AnyCancellable?
+    private var vaultStateCancellable: AnyCancellable?
 
     private(set) var currentMenu: NSMenu = NSMenu(title: L10n.tr("app.name"))
 
@@ -44,6 +45,13 @@ final class MenuBarManager: NSObject, MenuBarManaging, NSMenuDelegate {
                         self?.handleLanguageDidChange()
                     }
                 }
+            }
+
+        vaultStateCancellable = system.redactionRulesVault.$runtimeState
+            .dropFirst()
+            .receive(on: RunLoop.main)
+            .sink { [weak self] _ in
+                self?.refreshMenu()
             }
     }
 
@@ -177,6 +185,16 @@ final class MenuBarManager: NSObject, MenuBarManaging, NSMenuDelegate {
                 symbol: "hand.point.up.left.fill",
                 action: #selector(disableAllClickThrough),
                 hotkey: hotkeys[.disableAllClickThrough]
+            ))
+            menu.addItem(.separator())
+        }
+
+        if system.redactionRulesVault.runtimeState.needsUnlock {
+            menu.addItem(makeItem(
+                title: L10n.tr("menubar.unlock_redaction_rules"),
+                symbol: "lock.fill",
+                action: #selector(unlockRedactionRules),
+                hotkey: nil
             ))
             menu.addItem(.separator())
         }
@@ -504,6 +522,11 @@ final class MenuBarManager: NSObject, MenuBarManaging, NSMenuDelegate {
     @objc private func recordAreaGIF() { coordinator?.startScreenRecording(format: .gif, fullscreen: false) }
     @objc private func stopRecording() { coordinator?.stopScreenRecording() }
     @objc private func disableAllClickThrough() { coordinator?.disableAllClickThrough() }
+    @objc private func unlockRedactionRules() {
+        Task { @MainActor [weak self] in
+            await self?.coordinator?.unlockRedactionRulesVault()
+        }
+    }
 
     @objc private func captureDelayedDefault() {
         let secs = preferencesStore.preferences.defaultDelaySeconds

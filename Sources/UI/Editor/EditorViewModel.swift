@@ -259,12 +259,13 @@ final class EditorViewModel: ObservableObject {
             }
             .store(in: &cancellables)
 
-        let redactionConfigPublisher: AnyPublisher<(AutoRedactionConfig, [CustomRedactionRule], [String]), Never> = preferencesStore.$preferences
-            .map { ($0.autoRedactionConfig, $0.customRedactionRules, $0.customSensitiveKeywords) }
-            .removeDuplicates { lhs, rhs in lhs.0 == rhs.0 && lhs.1 == rhs.1 && lhs.2 == rhs.2 }
-            .dropFirst()
-            .receive(on: RunLoop.main)
-            .eraseToAnyPublisher()
+        let redactionConfigPublisher: AnyPublisher<(AutoRedactionConfig, RedactionRulesPayload), Never> = Publishers.CombineLatest(
+            preferencesStore.$preferences.map(\.autoRedactionConfig).removeDuplicates(),
+            system.redactionRulesVault.$runtimePayload.removeDuplicates()
+        )
+        .dropFirst()
+        .receive(on: RunLoop.main)
+        .eraseToAnyPublisher()
         redactionConfigPublisher
             .sink { [weak self] _ in
                 guard let self else { return }
@@ -1876,8 +1877,13 @@ final class EditorViewModel: ObservableObject {
                 }
             }
             do {
+                let customPayload = try self.system.redactionRulesVault.requireRuntimePayload()
                 let snapshot = try RedactionSnapshot(document: source, renderer: self.canvas.renderer)
-                let regions = try await snapshot.detect(using: self.tools.ocr, preferences: prefs)
+                let regions = try await snapshot.detect(
+                    using: self.tools.ocr,
+                    preferences: prefs,
+                    customPayload: customPayload
+                )
                 guard !Task.isCancelled else { return }
                 guard self.scanSource != nil, self.session.document.hasSameContent(as: source) else {
                     self.invalidateScan()
@@ -1893,8 +1899,26 @@ final class EditorViewModel: ObservableObject {
             } catch {
                 guard !Task.isCancelled else { return }
                 self.invalidateScan()
-                self.showHUD(title: L10n.tr("redact.hud.failed"), subtitle: error.localizedDescription,
-                             symbol: "exclamationmark.triangle")
+                if let vaultError = error as? RedactionVaultError,
+                   vaultError == .vaultLocked || vaultError == .authenticationCancelled {
+                    self.showHUD(
+                        title: L10n.tr("redact.vault_locked_blocked"),
+                        subtitle: vaultError.localizedDescription,
+                        symbol: "lock.fill",
+                        actionTitle: L10n.tr("hud.redaction_vault.unlock_and_retry")
+                    ) { [weak self] in
+                        Task { @MainActor [weak self] in
+                            guard let self else { return }
+                            let unlocked = await self.coordinator?.unlockRedactionRulesVault() ?? false
+                            if unlocked {
+                                self.scanSensitiveRegions()
+                            }
+                        }
+                    }
+                } else {
+                    self.showHUD(title: L10n.tr("redact.hud.failed"), subtitle: error.localizedDescription,
+                                 symbol: "exclamationmark.triangle")
+                }
             }
         }
     }
@@ -2078,14 +2102,20 @@ final class EditorViewModel: ObservableObject {
         liftedSubjectImage = nil
     }
 
-    private func showHUD(title: String, subtitle: String?, symbol: String) {
-        guard preferencesStore.preferences.confirmationStyle != .none else { return }
+    private func showHUD(
+        title: String,
+        subtitle: String?,
+        symbol: String,
+        actionTitle: String? = nil,
+        onAction: (@MainActor () -> Void)? = nil
+    ) {
+        guard preferencesStore.preferences.confirmationStyle != .none || actionTitle != nil else { return }
         coordinator?.uiServices.editorWindows.showHUDNotification(
             title: title,
             subtitle: subtitle,
             systemImage: symbol,
-            actionTitle: nil,
-            onAction: nil
+            actionTitle: actionTitle,
+            onAction: onAction
         )
     }
 }

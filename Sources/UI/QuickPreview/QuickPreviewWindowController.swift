@@ -598,8 +598,13 @@ final class QuickPreviewWindowController: NSWindowController {
             guard let self else { return }
             defer { state.isProcessingMedia = false }
             do {
+                let customPayload = try coordinator.systemServices.redactionRulesVault.requireRuntimePayload()
                 let snapshot = try RedactionSnapshot(document: original, renderer: renderer)
-                let regions = try await snapshot.detect(using: coordinator.toolsServices.ocr, preferences: prefs)
+                let regions = try await snapshot.detect(
+                    using: coordinator.toolsServices.ocr,
+                    preferences: prefs,
+                    customPayload: customPayload
+                )
                 guard !Task.isCancelled, self.captureResult?.id == original.id else { return }
                 guard !regions.isEmpty else { return }
                 var (doc, rendered) = try RedactionSnapshot.renderMasks(
@@ -618,6 +623,18 @@ final class QuickPreviewWindowController: NSWindowController {
                 self.captureResult = nil
                 dismiss()
                 coordinator.uiServices.editorWindows.openEditor(for: pending)
+                if let vaultError = error as? RedactionVaultError {
+                    coordinator.uiServices.editorWindows.showHUDNotification(
+                        title: L10n.tr("redact.vault_locked_blocked"),
+                        subtitle: vaultError.localizedDescription,
+                        systemImage: "lock.fill",
+                        actionTitle: L10n.tr("hud.redaction_vault.unlock_action")
+                    ) { [weak coordinator] in
+                        Task { @MainActor in
+                            await coordinator?.unlockRedactionRulesVault()
+                        }
+                    }
+                }
             }
         }
     }

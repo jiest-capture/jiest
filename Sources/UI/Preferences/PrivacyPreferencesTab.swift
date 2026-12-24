@@ -4,6 +4,7 @@ struct PrivacyPreferencesTab: View {
     @ObservedObject var viewModel: PreferencesViewModel
     @ObservedObject private var localization = LocalizationManager.shared
     @State private var keywordDraft = ""
+    @State private var lastSyncedKeywords: [String] = []
     @State private var keywordResult: (applied: Int, removed: Int)?
 
     private var preferences: AppPreferences { viewModel.preferences }
@@ -15,8 +16,15 @@ struct PrivacyPreferencesTab: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 18) {
             redactionCard
+            vaultStatusCard
             rulesCard
             keywordsCard
+        }
+        .onDisappear {
+            keywordDraft = ""
+            lastSyncedKeywords = []
+            keywordResult = nil
+            viewModel.lockPrivacyVault()
         }
     }
 
@@ -80,8 +88,171 @@ struct PrivacyPreferencesTab: View {
         }
     }
 
+    private var vaultStatusCard: some View {
+        sectionCard(
+            id: "privacy.vault",
+            title: L10n.tr("preferences.privacy.vault.section.title"),
+            focusedID: viewModel.focusedPreferenceID
+        ) {
+            HStack(alignment: .center, spacing: 10) {
+                Image(systemName: vaultStatusIcon)
+                    .font(.system(size: 16, weight: .semibold))
+                    .foregroundStyle(vaultStatusColor)
+                    .frame(width: 22)
+
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(vaultStatusTitle)
+                        .font(.system(size: 12.5, weight: .semibold))
+                    Text(vaultStatusSubtitle)
+                        .font(.system(size: 11))
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+
+                Spacer()
+
+                if viewModel.isPrivacyVaultBusy {
+                    ProgressView()
+                        .controlSize(.small)
+                } else {
+                    switch viewModel.privacyVaultEditorState {
+                    case .unlocked:
+                        Button {
+                            keywordDraft = ""
+                            lastSyncedKeywords = []
+                            keywordResult = nil
+                            viewModel.lockPrivacyVault()
+                        } label: {
+                            Label(L10n.tr("preferences.privacy.vault.lock_now"), systemImage: "lock.fill")
+                        }
+                        .controlSize(.small)
+                    case .locked, .error:
+                        Button {
+                            Task { await viewModel.unlockPrivacyVaultForViewing() }
+                        } label: {
+                            Label(L10n.tr("preferences.privacy.vault.unlock_button"), systemImage: "touchid")
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.small)
+                    case .empty, .authenticating:
+                        EmptyView()
+                    }
+                }
+            }
+
+            if let backend = viewModel.activeVaultBackend {
+                HStack(spacing: 6) {
+                    Image(systemName: "key.fill")
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(.secondary)
+                    Text(backend.displayName)
+                        .font(.system(size: 11))
+                        .foregroundStyle(.secondary)
+                }
+            }
+
+            if let errorMessage = viewModel.privacyVaultErrorMessage {
+                HStack(alignment: .top, spacing: 6) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .font(.system(size: 11))
+                        .foregroundStyle(.red)
+                    Text(errorMessage)
+                        .font(.system(size: 11))
+                        .foregroundStyle(.red)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+
+            if case .error(let vaultError) = viewModel.privacyVaultEditorState,
+               vaultError.isRecoverableByReset {
+                Divider().opacity(0.5)
+                if viewModel.isConfirmingVaultReset {
+                    HStack(spacing: 8) {
+                        Text(L10n.tr("preferences.privacy.vault.reset_confirm_hint"))
+                            .font(.system(size: 11))
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                        Button(L10n.tr("common.cancel")) {
+                            viewModel.isConfirmingVaultReset = false
+                        }
+                        .controlSize(.small)
+                        Button(L10n.tr("preferences.privacy.vault.reset_confirm_action"), role: .destructive) {
+                            Task {
+                                if await viewModel.resetUnreadablePrivacyVault() {
+                                    keywordDraft = ""
+                                    keywordResult = nil
+                                }
+                            }
+                        }
+                        .controlSize(.small)
+                        .disabled(viewModel.isPrivacyVaultBusy)
+                    }
+                } else {
+                    HStack {
+                        Text(L10n.tr("preferences.privacy.vault.reset_hint"))
+                            .font(.system(size: 11))
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                        Button(L10n.tr("preferences.privacy.vault.reset_button"), role: .destructive) {
+                            viewModel.isConfirmingVaultReset = true
+                        }
+                        .controlSize(.small)
+                    }
+                }
+            }
+        }
+    }
+
+    private var vaultStatusIcon: String {
+        switch viewModel.privacyVaultEditorState {
+        case .unlocked: return "lock.open.fill"
+        case .empty: return "lock.shield"
+        case .locked, .authenticating: return "lock.shield.fill"
+        case .error: return "exclamationmark.shield.fill"
+        }
+    }
+
+    private var vaultStatusColor: Color {
+        switch viewModel.privacyVaultEditorState {
+        case .unlocked: return .green
+        case .empty: return .accentColor
+        case .locked, .authenticating: return .orange
+        case .error: return .red
+        }
+    }
+
+    private var vaultStatusTitle: String {
+        switch viewModel.privacyVaultEditorState {
+        case .unlocked:
+            return L10n.tr("preferences.privacy.vault.status.unlocked_title")
+        case .empty:
+            return L10n.tr("preferences.privacy.vault.status.empty_title")
+        case .locked:
+            return L10n.tr("preferences.privacy.vault.status.locked_title")
+        case .authenticating:
+            return L10n.tr("preferences.privacy.vault.status.authenticating_title")
+        case .error:
+            return L10n.tr("preferences.privacy.vault.status.error_title")
+        }
+    }
+
+    private var vaultStatusSubtitle: String {
+        switch viewModel.privacyVaultEditorState {
+        case .unlocked:
+            return L10n.tr("preferences.privacy.vault.status.unlocked_subtitle")
+        case .empty:
+            return L10n.tr("preferences.privacy.vault.status.empty_subtitle")
+        case .locked:
+            return L10n.tr("preferences.privacy.vault.status.locked_subtitle")
+        case .authenticating:
+            return L10n.tr("preferences.privacy.vault.status.authenticating_subtitle")
+        case .error:
+            return L10n.tr("preferences.privacy.vault.status.error_subtitle")
+        }
+    }
+
     private var rulesCard: some View {
-        let rules = preferences.customRedactionRules
+        let rules = viewModel.unlockedCustomRedactionRules
         let limit = PreferencesViewModel.maxCustomRedactionRules
         return sectionCard(
             id: "privacy.rules",
@@ -93,7 +264,12 @@ struct PrivacyPreferencesTab: View {
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
             HStack {
-                Text(L10n.tr("preferences.privacy.rules.count", rules.count))
+                if viewModel.canEditPrivacyVault {
+                    Text(L10n.tr("preferences.privacy.rules.count", rules.count))
+                } else {
+                    Text(L10n.tr("preferences.privacy.vault.locked_badge"))
+                        .foregroundStyle(.secondary)
+                }
                 Text(L10n.tr("preferences.privacy.rules.limit", limit))
                     .foregroundStyle(.secondary)
                 Spacer()
@@ -104,14 +280,16 @@ struct PrivacyPreferencesTab: View {
                         Label(L10n.tr("preferences.privacy.rules.add"), systemImage: "plus")
                     }
                     .controlSize(.small)
-                    .disabled(rules.count >= limit)
+                    .disabled(!viewModel.canEditPrivacyVault || viewModel.isPrivacyVaultBusy || rules.count >= limit)
                 }
             }
             .font(.system(size: 11.5))
 
             row("privacy.rules.list") {
                 VStack(alignment: .leading, spacing: 6) {
-                    if rules.isEmpty {
+                    if !viewModel.canEditPrivacyVault {
+                        lockedPlaceholderView(message: L10n.tr("preferences.privacy.vault.locked_rules_placeholder"))
+                    } else if rules.isEmpty {
                         Text(L10n.tr("preferences.privacy.rules.empty"))
                             .font(.system(size: 11.5))
                             .foregroundStyle(.secondary)
@@ -131,11 +309,14 @@ struct PrivacyPreferencesTab: View {
         HStack(spacing: 8) {
             Toggle(rule.name, isOn: Binding(
                 get: { rule.isEnabled },
-                set: { _ in viewModel.toggleCustomRedactionRule(id: rule.id) }
+                set: { _ in
+                    Task { await viewModel.toggleCustomRedactionRule(id: rule.id) }
+                }
             ))
             .labelsHidden()
             .toggleStyle(.switch)
             .controlSize(.mini)
+            .disabled(viewModel.isPrivacyVaultBusy)
 
             VStack(alignment: .leading, spacing: 2) {
                 Text(rule.name)
@@ -166,14 +347,17 @@ struct PrivacyPreferencesTab: View {
                     .contentShape(Rectangle())
             }
             .help(L10n.tr("common.edit"))
+            .disabled(viewModel.isPrivacyVaultBusy)
+
             Button(role: .destructive) {
-                viewModel.deleteCustomRedactionRule(id: rule.id)
+                Task { await viewModel.deleteCustomRedactionRule(id: rule.id) }
             } label: {
                 Label(L10n.tr("common.delete"), systemImage: "trash")
                     .frame(width: 22, height: 22)
                     .contentShape(Rectangle())
             }
             .help(L10n.tr("common.delete"))
+            .disabled(viewModel.isPrivacyVaultBusy)
         }
         .labelStyle(.iconOnly)
         .buttonStyle(.plain)
@@ -181,7 +365,8 @@ struct PrivacyPreferencesTab: View {
     }
 
     private var keywordsCard: some View {
-        sectionCard(
+        let keywords = viewModel.unlockedCustomSensitiveKeywords
+        return sectionCard(
             id: "privacy.keywords",
             title: L10n.tr("preferences.privacy.keywords.section.title"),
             focusedID: viewModel.focusedPreferenceID
@@ -191,45 +376,59 @@ struct PrivacyPreferencesTab: View {
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
             row("privacy.keywords.editor") {
-                TextEditor(text: Binding(
-                    get: { keywordDraft },
-                    set: {
-                        keywordDraft = $0
-                        keywordResult = nil
+                if viewModel.canEditPrivacyVault {
+                    TextEditor(text: Binding(
+                        get: { keywordDraft },
+                        set: {
+                            keywordDraft = $0
+                            keywordResult = nil
+                        }
+                    ))
+                    .font(.system(size: 12, design: .monospaced))
+                    .autocorrectionDisabled()
+                    .frame(height: 120)
+                    .overlay(alignment: .topLeading) {
+                        if keywordDraft.isEmpty {
+                            Text(L10n.tr("preferences.privacy.keywords.placeholder"))
+                                .font(.system(size: 12))
+                                .foregroundStyle(.tertiary)
+                                .padding(.horizontal, 5)
+                                .allowsHitTesting(false)
+                        }
                     }
-                ))
-                .font(.system(size: 12, design: .monospaced))
-                .autocorrectionDisabled()
-                .frame(height: 120)
-                .overlay(alignment: .topLeading) {
-                    if keywordDraft.isEmpty {
-                        Text(L10n.tr("preferences.privacy.keywords.placeholder"))
-                            .font(.system(size: 12))
-                            .foregroundStyle(.tertiary)
-                            .padding(.horizontal, 5)
-                            .allowsHitTesting(false)
-                    }
+                    .padding(6)
+                    .background(.background, in: RoundedRectangle(cornerRadius: BSTheme.cornerRadiusSmall))
+                    .overlay(RoundedRectangle(cornerRadius: BSTheme.cornerRadiusSmall).stroke(.quaternary))
+                    .accessibilityLabel(L10n.tr("preferences.privacy.keywords.section.title"))
+                    .disabled(viewModel.isPrivacyVaultBusy)
+                } else {
+                    lockedPlaceholderView(message: L10n.tr("preferences.privacy.vault.locked_keywords_placeholder"))
                 }
-                .padding(6)
-                .background(.background, in: RoundedRectangle(cornerRadius: BSTheme.cornerRadiusSmall))
-                .overlay(RoundedRectangle(cornerRadius: BSTheme.cornerRadiusSmall).stroke(.quaternary))
-                .accessibilityLabel(L10n.tr("preferences.privacy.keywords.section.title"))
-                .onSubmit { applyKeywords() }
             }
             HStack {
-                Text(L10n.tr("preferences.privacy.keywords.count", preferences.customSensitiveKeywords.count))
-                    .font(.system(size: 11.5))
+                if viewModel.canEditPrivacyVault {
+                    Text(L10n.tr("preferences.privacy.keywords.count", keywords.count))
+                        .font(.system(size: 11.5))
+                } else {
+                    Text(L10n.tr("preferences.privacy.vault.locked_badge"))
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(.secondary)
+                }
                 Spacer()
                 Button(L10n.tr("common.clear"), role: .destructive) {
-                    viewModel.clearCustomSensitiveKeywords()
-                    keywordDraft = ""
-                    keywordResult = nil
+                    Task {
+                        if await viewModel.clearCustomSensitiveKeywords() {
+                            keywordDraft = ""
+                            keywordResult = nil
+                        }
+                    }
                 }
-                .disabled(keywordDraft.isEmpty && preferences.customSensitiveKeywords.isEmpty)
+                .disabled(!viewModel.canEditPrivacyVault || viewModel.isPrivacyVaultBusy || (keywordDraft.isEmpty && keywords.isEmpty))
                 row("privacy.keywords.apply") {
                     Button(L10n.tr("preferences.privacy.keywords.apply")) { applyKeywords() }
                         .buttonStyle(.borderedProminent)
                         .keyboardShortcut(.return, modifiers: .command)
+                        .disabled(!viewModel.canEditPrivacyVault || viewModel.isPrivacyVaultBusy)
                 }
             }
             .controlSize(.small)
@@ -251,18 +450,71 @@ struct PrivacyPreferencesTab: View {
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
         }
-        .onAppear { keywordDraft = preferences.customSensitiveKeywords.joined(separator: "\n") }
-        .onChange(of: preferences.customSensitiveKeywords) { _, keywords in
-            let text = keywords.joined(separator: "\n")
-            guard keywordDraft != text else { return }
-            keywordDraft = text
+        .onAppear {
+            syncKeywordDraftFromVault(force: true)
+        }
+        .onChange(of: viewModel.privacyVaultEditorState) { previous, _ in
+            let wasUnlocked: Bool = if case .unlocked = previous { true } else { false }
+            syncKeywordDraftFromVault(force: !wasUnlocked)
+        }
+    }
+
+    private func lockedPlaceholderView(message: String) -> some View {
+        HStack(spacing: 10) {
+            Image(systemName: "lock.fill")
+                .font(.system(size: 13))
+                .foregroundStyle(.secondary)
+            Text(message)
+                .font(.system(size: 11.5))
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            Spacer()
+            Button {
+                Task { await viewModel.unlockPrivacyVaultForViewing() }
+            } label: {
+                Label(L10n.tr("preferences.privacy.vault.unlock_button"), systemImage: "touchid")
+            }
+            .controlSize(.small)
+            .disabled(viewModel.isPrivacyVaultBusy)
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 10)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Color.primary.opacity(0.035), in: RoundedRectangle(cornerRadius: BSTheme.cornerRadiusSmall))
+        .overlay(RoundedRectangle(cornerRadius: BSTheme.cornerRadiusSmall).stroke(.quaternary))
+    }
+
+    private func syncKeywordDraftFromVault(force: Bool = false) {
+        switch viewModel.privacyVaultEditorState {
+        case .unlocked(let payload, _):
+            if force || payload.customSensitiveKeywords != lastSyncedKeywords {
+                lastSyncedKeywords = payload.customSensitiveKeywords
+                let text = payload.customSensitiveKeywords.joined(separator: "\n")
+                if keywordDraft != text {
+                    keywordDraft = text
+                    keywordResult = nil
+                }
+            }
+        case .empty:
+            if force || !lastSyncedKeywords.isEmpty {
+                lastSyncedKeywords = []
+                keywordDraft = ""
+                keywordResult = nil
+            }
+        case .locked, .authenticating, .error:
+            lastSyncedKeywords = []
+            keywordDraft = ""
             keywordResult = nil
         }
     }
 
     private func applyKeywords() {
-        keywordResult = viewModel.applyCustomSensitiveKeywords(keywordDraft)
-        keywordDraft = preferences.customSensitiveKeywords.joined(separator: "\n")
+        Task {
+            if let result = await viewModel.applyCustomSensitiveKeywords(keywordDraft) {
+                keywordResult = result
+                keywordDraft = viewModel.unlockedCustomSensitiveKeywords.joined(separator: "\n")
+            }
+        }
     }
 }
 
@@ -280,7 +532,7 @@ struct CustomRedactionRuleEditorSheet: View {
     }
 
     var body: some View {
-        let rules = viewModel.preferences.customRedactionRules
+        let rules = viewModel.unlockedCustomRedactionRules
         let editing = rules.contains { $0.id == draft.id }
         let atLimit = !editing && rules.count >= PreferencesViewModel.maxCustomRedactionRules
         let error = draft.patternValidationError
@@ -338,19 +590,39 @@ struct CustomRedactionRuleEditorSheet: View {
                         hits = count
                     }
             }
+            if let authError = viewModel.ruleEditorErrorMessage {
+                HStack(alignment: .top, spacing: 6) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .font(.system(size: 11))
+                        .foregroundStyle(.red)
+                    Text(authError)
+                        .font(.system(size: 11))
+                        .foregroundStyle(.red)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
             Divider()
             HStack {
+                if viewModel.isPrivacyVaultBusy {
+                    ProgressView()
+                        .controlSize(.small)
+                }
                 Spacer()
                 Button(L10n.tr("common.cancel")) {
                     viewModel.cancelEditingCustomRedactionRule()
                     dismiss()
                 }
                 .keyboardShortcut(.cancelAction)
+                .disabled(viewModel.isPrivacyVaultBusy)
                 Button(L10n.tr("common.save")) {
-                    if viewModel.saveCustomRedactionRule(draft) { dismiss() }
+                    Task {
+                        if await viewModel.saveCustomRedactionRule(draft) {
+                            dismiss()
+                        }
+                    }
                 }
                 .keyboardShortcut(.defaultAction)
-                .disabled(error != nil || atLimit)
+                .disabled(error != nil || atLimit || viewModel.isPrivacyVaultBusy)
             }
         }
         .textFieldStyle(.roundedBorder)

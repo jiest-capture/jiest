@@ -104,45 +104,54 @@ final class PreferencesStoreTests: XCTestCase {
         XCTAssertTrue(store2.preferences.afterCaptureActions.contains(.copy))
     }
 
-    func testCustomRedactionPersistenceExportAndReset() throws {
+    func testPreferencesNeverPersistOrExportCustomRedactionRulesInPlaintext() throws {
         let store = PreferencesStore(userDefaults: defaults)
-        XCTAssertEqual(store.preferences.customRedactionRules, [])
-        XCTAssertEqual(store.preferences.customSensitiveKeywords, [])
+        XCTAssertNil(store.pendingLegacyRedactionPayload)
 
-        let rules = [
-            CustomRedactionRule(name: "Ticket", pattern: #"ABC-\d+"#, isCaseInsensitive: false),
-            CustomRedactionRule(name: "Project", pattern: "Orchid", isEnabled: false)
-        ]
-        let keywords = ["Internal", "项目,代号"]
-        store.update {
-            $0.customRedactionRules = rules
-            $0.customSensitiveKeywords = keywords
-        }
-        let reloaded = PreferencesStore(userDefaults: defaults)
-        XCTAssertEqual(reloaded.preferences.customRedactionRules, rules)
-        XCTAssertEqual(reloaded.preferences.customSensitiveKeywords, keywords)
+        store.update { $0.defaultDelaySeconds = 8 }
+        let persistedData = try XCTUnwrap(defaults.data(forKey: PreferencesStore.defaultStorageKey))
+        let persistedJSON = try XCTUnwrap(try JSONSerialization.jsonObject(with: persistedData) as? [String: Any])
+        XCTAssertNil(persistedJSON["customRedactionRules"])
+        XCTAssertNil(persistedJSON["customSensitiveKeywords"])
 
-        let backup = try PreferencesPortability.exportData(from: reloaded.preferences)
-        reloaded.resetToDefaults()
-        let reset = PreferencesStore(userDefaults: defaults).preferences
-        XCTAssertEqual(reset.customRedactionRules, [])
-        XCTAssertEqual(reset.customSensitiveKeywords, [])
-
-        let restored = try PreferencesPortability.importPreferences(from: backup, mergingInto: reset)
-        XCTAssertEqual(restored.customRedactionRules, rules)
-        XCTAssertEqual(restored.customSensitiveKeywords, keywords)
+        let backup = try PreferencesPortability.exportData(from: store.preferences)
+        let backupText = String(decoding: backup, as: UTF8.self)
+        XCTAssertFalse(backupText.contains("customRedactionRules"))
+        XCTAssertFalse(backupText.contains("customSensitiveKeywords"))
     }
 
-    func testLegacyPreferencesWithoutKeywordsKeepCustomRules() throws {
+    func testLegacyPreferencesWithPlaintextRedactionRulesExposePendingMigrationAndImportIgnoresPlaintext() throws {
         let rule = CustomRedactionRule(name: "Ticket", pattern: #"ABC-\d+"#, isCaseInsensitive: false)
-        let data = try JSONEncoder().encode(AppPreferences(customRedactionRules: [rule]))
-        var json = try XCTUnwrap(try JSONSerialization.jsonObject(with: data) as? [String: Any])
-        XCTAssertNotNil(json.removeValue(forKey: "customSensitiveKeywords"))
+        let baseData = try JSONEncoder().encode(AppPreferences(defaultDelaySeconds: 6))
+        var json = try XCTUnwrap(try JSONSerialization.jsonObject(with: baseData) as? [String: Any])
+        json["customRedactionRules"] = try JSONSerialization.jsonObject(with: JSONEncoder().encode([rule]))
         let legacyData = try JSONSerialization.data(withJSONObject: json)
 
+        // Decoding AppPreferences directly ignores retired plaintext keys without failing.
         let decoded = try JSONDecoder().decode(AppPreferences.self, from: legacyData)
-        XCTAssertEqual(decoded.customSensitiveKeywords, [])
-        XCTAssertEqual(decoded.customRedactionRules, [rule])
+        XCTAssertEqual(decoded.defaultDelaySeconds, 6)
+
+        // PreferencesStore captures legacy rules for encrypted migration until explicitly cleared.
+        defaults.set(legacyData, forKey: PreferencesStore.defaultStorageKey)
+        let store = PreferencesStore(userDefaults: defaults)
+        XCTAssertEqual(store.pendingLegacyRedactionPayload, RedactionRulesPayload(customRedactionRules: [rule]))
+
+        store.clearLegacyPlaintextRedactionPayload()
+        XCTAssertNil(store.pendingLegacyRedactionPayload)
+        let scrubbedData = try XCTUnwrap(defaults.data(forKey: PreferencesStore.defaultStorageKey))
+        let scrubbedJSON = try XCTUnwrap(try JSONSerialization.jsonObject(with: scrubbedData) as? [String: Any])
+        XCTAssertNil(scrubbedJSON["customRedactionRules"])
+        XCTAssertNil(scrubbedJSON["customSensitiveKeywords"])
+
+        // Importing a legacy backup JSON containing plaintext custom rules never re-introduces plaintext keys.
+        let legacyDoc: [String: Any] = [
+            "formatVersion": 1,
+            "exportedAt": "2026-01-01T00:00:00Z",
+            "preferences": json
+        ]
+        let legacyBackupData = try JSONSerialization.data(withJSONObject: legacyDoc)
+        let imported = try PreferencesPortability.importPreferences(from: legacyBackupData, mergingInto: AppPreferences())
+        XCTAssertEqual(imported.defaultDelaySeconds, 6)
     }
 
     func testAutoCopyAfterCaptureLegacyMigrationAndExplicitDisablePersistence() throws {

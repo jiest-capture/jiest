@@ -1,6 +1,7 @@
 import Foundation
 
-/// JSON backup of preferences with secrets stripped. Keychain items are never written.
+/// JSON backup of preferences with secrets stripped.
+/// Keychain items and encrypted custom redaction rules/keywords (`RedactionRulesVault`) are never written.
 enum PreferencesPortability {
     struct Document: Codable, Equatable {
         var formatVersion: Int

@@ -12,6 +12,7 @@ final class PreferencesWindowController: NSWindowController, NSWindowDelegate, N
     let viewModel: PreferencesViewModel
     private weak var coordinator: (any AppCoordinating)?
     private var languageCancellable: AnyCancellable?
+    private var windowCloseCancellable: AnyCancellable?
     private(set) var isWindowOpen: Bool = false
 
     var isOpenForReopen: Bool {
@@ -69,6 +70,19 @@ final class PreferencesWindowController: NSWindowController, NSWindowDelegate, N
                     }
                 }
             }
+
+        windowCloseCancellable = NotificationCenter.default.publisher(for: NSWindow.willCloseNotification, object: window)
+            .sink { [weak self] _ in
+                if Thread.isMainThread {
+                    MainActor.assumeIsolated {
+                        self?.viewModel.lockPrivacyVault()
+                    }
+                } else {
+                    Task { @MainActor [weak self] in
+                        self?.viewModel.lockPrivacyVault()
+                    }
+                }
+            }
     }
 
     @available(*, unavailable)
@@ -84,6 +98,7 @@ final class PreferencesWindowController: NSWindowController, NSWindowDelegate, N
     }
 
     func present(tab: PreferencesTab?) {
+        viewModel.lockPrivacyVault()
         if let tab {
             viewModel.selectedTab = tab
         }
@@ -131,6 +146,7 @@ final class PreferencesWindowController: NSWindowController, NSWindowDelegate, N
 
     func windowWillClose(_ notification: Notification) {
         isWindowOpen = false
+        viewModel.lockPrivacyVault()
         if !UIRuntimeEnvironment.isUnitTestHost,
            let closingWindow = (notification.object as? NSWindow) ?? window {
             StandaloneWindowPolicy.shared.unregisterWindow(closingWindow)
