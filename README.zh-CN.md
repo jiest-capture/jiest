@@ -148,4 +148,4 @@ open .build/DerivedData/Build/Products/Debug/Jiest.app
 
 ## 开源协议
 
-本项目基于 [MIT License](LICENSE) 开源。
+本项目基于 [MIT + NO CLAUDE License (MITNC-1.0)](LICENSE) 开源。
