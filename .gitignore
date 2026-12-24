@@ -40,3 +40,5 @@ Packages/
 *.swo
 *~
 .env
+.workbuddy-ai/
+
