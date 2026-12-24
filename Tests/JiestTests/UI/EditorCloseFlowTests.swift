@@ -299,7 +299,7 @@ final class EditorCloseFlowTests: XCTestCase {
         XCTAssertEqual(clipboard.copiedImages.map(\.width), [220])
     }
 
-    func testUndoReviewedMaskPreventsSingleAndGroupCloseUntilRestored() throws {
+    func testClosingBlockedDocumentClosesWithoutCopyingOrBlocking() throws {
         let first = try open(260)
         let session = first.session
         session.setOutputBlocked(true)
@@ -307,28 +307,131 @@ final class EditorCloseFlowTests: XCTestCase {
         session.addAnnotation(match.concealAnnotation(config: prefs.preferences.autoRedactionConfig, zIndex: 0))
         session.setOutputBlocked(false)
         session.undo()
-        first.menuCloseWindow(nil)
+        XCTAssertTrue(first.session.document.outputBlocked)
+        XCTAssertFalse(first.viewModel.finishAndCopyToClipboard())
         XCTAssertFalse(first.isWindowClosed)
-        let current = try open(270)
-        current.presentTabClosePrompt = { _, _, respond in respond(.all) }
-        current.requestTitlebarClose()
-        XCTAssertEqual(manager.editorControllers.count, 2)
         XCTAssertEqual(clipboard.copyAttempts, 0)
-        session.redo()
+
         first.menuCloseWindow(nil)
         XCTAssertTrue(first.isWindowClosed)
-        XCTAssertEqual(clipboard.copyAttempts, 1)
+        XCTAssertEqual(clipboard.copyAttempts, 0)
     }
 
-    func testGroupReviewBlockKeepsEveryTabAndFocusesBlockedDocument() throws {
+    func testFinishAndCopyAfterUndoAutoRedactionOpensPopoverAndCopiesAfterConfirm() throws {
+        let first = try open(260)
+        let session = first.session
+        session.setOutputBlocked(true)
+        let match = SensitiveRegion(kind: .email, imageBoundingBox: CGRect(x: 6, y: 8, width: 20, height: 10))
+        session.addAnnotation(match.concealAnnotation(config: prefs.preferences.autoRedactionConfig, zIndex: 0))
+        session.setOutputBlocked(false)
+        session.undo()
+
+        XCTAssertTrue(session.document.outputBlocked)
+        XCTAssertFalse(first.viewModel.finishAndCopyToClipboard())
+        XCTAssertTrue(first.viewModel.isUnredactedCopyPopoverPresented)
+        XCTAssertFalse(first.viewModel.hasAcknowledgedUnredactedRisk)
+        XCTAssertFalse(first.isWindowClosed)
+        XCTAssertEqual(clipboard.copyAttempts, 0)
+
+        XCTAssertFalse(first.viewModel.confirmUnredactedFinishAndCopy())
+        XCTAssertTrue(first.viewModel.isUnredactedCopyPopoverPresented)
+        XCTAssertTrue(session.document.outputBlocked)
+        XCTAssertFalse(first.isWindowClosed)
+        XCTAssertEqual(clipboard.copyAttempts, 0)
+
+        first.viewModel.hasAcknowledgedUnredactedRisk = true
+        XCTAssertTrue(first.viewModel.confirmUnredactedFinishAndCopy())
+        XCTAssertFalse(session.document.outputBlocked)
+        XCTAssertFalse(first.viewModel.isUnredactedCopyPopoverPresented)
+        XCTAssertFalse(first.viewModel.hasAcknowledgedUnredactedRisk)
+        XCTAssertEqual(clipboard.copiedImages.map(\.width), [260])
+        XCTAssertTrue(first.isWindowClosed)
+    }
+
+    func testEscapeDismissesUnredactedCopyPopoverWithoutClosingWindow() throws {
+        let first = try open(260)
+        let session = first.session
+        session.setOutputBlocked(true)
+        let match = SensitiveRegion(kind: .email, imageBoundingBox: CGRect(x: 6, y: 8, width: 20, height: 10))
+        session.addAnnotation(match.concealAnnotation(config: prefs.preferences.autoRedactionConfig, zIndex: 0))
+        session.setOutputBlocked(false)
+        session.undo()
+
+        XCTAssertFalse(first.viewModel.finishAndCopyToClipboard())
+        XCTAssertTrue(first.viewModel.isUnredactedCopyPopoverPresented)
+        first.viewModel.hasAcknowledgedUnredactedRisk = true
+
+        first.performEscape()
+
+        XCTAssertFalse(first.viewModel.isUnredactedCopyPopoverPresented)
+        XCTAssertFalse(first.viewModel.hasAcknowledgedUnredactedRisk)
+        XCTAssertFalse(first.isWindowClosed)
+        XCTAssertEqual(clipboard.copyAttempts, 0)
+        XCTAssertTrue(session.document.outputBlocked)
+    }
+
+    func testCancelUnredactedCopyPopoverKeepsDocumentBlockedAndWindowOpen() throws {
+        let first = try open(260)
+        let session = first.session
+        session.setOutputBlocked(true)
+        let match = SensitiveRegion(kind: .email, imageBoundingBox: CGRect(x: 6, y: 8, width: 20, height: 10))
+        session.addAnnotation(match.concealAnnotation(config: prefs.preferences.autoRedactionConfig, zIndex: 0))
+        session.setOutputBlocked(false)
+        session.undo()
+
+        XCTAssertFalse(first.viewModel.finishAndCopyToClipboard())
+        XCTAssertTrue(first.viewModel.isUnredactedCopyPopoverPresented)
+        first.viewModel.hasAcknowledgedUnredactedRisk = true
+
+        first.viewModel.cancelUnredactedCopyPopover()
+
+        XCTAssertFalse(first.viewModel.isUnredactedCopyPopoverPresented)
+        XCTAssertFalse(first.viewModel.hasAcknowledgedUnredactedRisk)
+        XCTAssertTrue(session.document.outputBlocked)
+        XCTAssertFalse(first.isWindowClosed)
+        XCTAssertEqual(clipboard.copyAttempts, 0)
+    }
+
+    func testRedoAutoRedactionDismissesUnredactedCopyPopover() throws {
+        let first = try open(260)
+        let session = first.session
+        session.setOutputBlocked(true)
+        let match = SensitiveRegion(kind: .email, imageBoundingBox: CGRect(x: 6, y: 8, width: 20, height: 10))
+        session.addAnnotation(match.concealAnnotation(config: prefs.preferences.autoRedactionConfig, zIndex: 0))
+        session.setOutputBlocked(false)
+        session.undo()
+
+        XCTAssertFalse(first.viewModel.finishAndCopyToClipboard())
+        XCTAssertTrue(first.viewModel.isUnredactedCopyPopoverPresented)
+        first.viewModel.hasAcknowledgedUnredactedRisk = true
+
+        first.viewModel.redo()
+
+        XCTAssertFalse(first.viewModel.isUnredactedCopyPopoverPresented)
+        XCTAssertFalse(first.viewModel.hasAcknowledgedUnredactedRisk)
+        XCTAssertFalse(session.document.outputBlocked)
+        XCTAssertFalse(first.isWindowClosed)
+        XCTAssertEqual(clipboard.copyAttempts, 0)
+    }
+
+    func testEscapeClosesBlockedDocumentWithoutSavingOrCopying() throws {
+        prefs.update { $0.escHideSaveImage = true }
+        let blocked = try open(260, blocked: true)
+        blocked.performEscape()
+        XCTAssertTrue(blocked.isWindowClosed)
+        XCTAssertEqual(clipboard.saveAttempts, 0)
+        XCTAssertEqual(clipboard.copyAttempts, 0)
+    }
+
+    func testGroupCloseAllAllowsClosingWhenSiblingIsBlocked() throws {
         let blocked = try open(260, blocked: true)
         let current = try open(270)
         current.presentTabClosePrompt = { _, _, respond in respond(.all) }
         current.requestTitlebarClose()
-        XCTAssertEqual(manager.editorControllers.count, 2)
-        XCTAssertTrue(blocked.window?.tabGroup?.selectedWindow === blocked.window)
-        XCTAssertFalse(blocked.viewModel.finishAndCopyToClipboard())
-        XCTAssertEqual(clipboard.copyAttempts, 0)
+        XCTAssertTrue(blocked.isWindowClosed)
+        XCTAssertTrue(current.isWindowClosed)
+        XCTAssertTrue(manager.editorControllers.isEmpty)
+        XCTAssertEqual(clipboard.copiedImages.map(\.width), [270])
     }
 
     func testCurrentTabAndMenuOnlyCloseOneAtATime() throws {

@@ -14,6 +14,7 @@ enum EditorPopoverKind: Equatable, Sendable {
     case autoRedact
     case color
     case zoom
+    case unredactedCopyConfirm
 }
 
 /// Main state & command coordinator for a single Jiest Editor Window (`SPEC §4, §5, §6`).
@@ -66,6 +67,8 @@ final class EditorViewModel: ObservableObject {
     @Published var isExportPopoverPresented: Bool = false
     @Published var isAutoRedactPopoverPresented: Bool = false
     @Published var isStructuredOCRPopoverPresented: Bool = false
+    @Published var isUnredactedCopyPopoverPresented: Bool = false
+    @Published var hasAcknowledgedUnredactedRisk: Bool = false
     @Published var recentColors: [BSColor] = []
 
     // MARK: - Smart Redaction, Structured OCR & Subject Lift State
@@ -291,6 +294,10 @@ final class EditorViewModel: ObservableObject {
         }
         if let scanSource, !doc.hasSameContent(as: scanSource) {
             invalidateScan()
+        }
+        if !doc.outputBlocked && isUnredactedCopyPopoverPresented {
+            isUnredactedCopyPopoverPresented = false
+            hasAcknowledgedUnredactedRisk = false
         }
         activeTool = session.activeTool
         activeSelectionRect = session.activeSelectionRect
@@ -1059,6 +1066,7 @@ final class EditorViewModel: ObservableObject {
             || isExportPopoverPresented
             || isAutoRedactPopoverPresented
             || isStructuredOCRPopoverPresented
+            || isUnredactedCopyPopoverPresented
     }
 
     func dismissAllPopovers(except keeping: EditorPopoverKind? = nil) {
@@ -1079,6 +1087,10 @@ final class EditorViewModel: ObservableObject {
         }
         if keeping != .structuredOCR && isStructuredOCRPopoverPresented {
             isStructuredOCRPopoverPresented = false
+        }
+        if keeping != .unredactedCopyConfirm && isUnredactedCopyPopoverPresented {
+            isUnredactedCopyPopoverPresented = false
+            hasAcknowledgedUnredactedRisk = false
         }
         if keeping != .backdrop && isBackdropInspectorVisible {
             isBackdropInspectorVisible = false
@@ -1243,7 +1255,36 @@ final class EditorViewModel: ObservableObject {
 
     @discardableResult
     func finishAndCopyToClipboard() -> Bool {
-        onRequestCloseWindow?() ?? copyImage()
+        if session.document.outputBlocked {
+            dismissAllPopovers(except: .unredactedCopyConfirm)
+            hasAcknowledgedUnredactedRisk = false
+            isUnredactedCopyPopoverPresented = true
+            return false
+        }
+        return onRequestCloseWindow?() ?? copyImage()
+    }
+
+    func cancelUnredactedCopyPopover() {
+        isUnredactedCopyPopoverPresented = false
+        hasAcknowledgedUnredactedRisk = false
+    }
+
+    @discardableResult
+    func confirmUnredactedFinishAndCopy() -> Bool {
+        guard hasAcknowledgedUnredactedRisk else {
+            return false
+        }
+        isUnredactedCopyPopoverPresented = false
+        hasAcknowledgedUnredactedRisk = false
+        redactionScanTask?.cancel()
+        redactionScanTask = nil
+        isScanningRedaction = false
+        scanSource = nil
+        scanFailed = false
+        lastDetectedSensitiveRegions = []
+        selectedRedactionRegionIDs = []
+        session.setOutputBlocked(false)
+        return onRequestCloseWindow?() ?? copyImage()
     }
 
     func copyBase64() {

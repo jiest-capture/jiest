@@ -918,6 +918,10 @@
 "stack.empty_committed.subtitle" = "點擊下方「繼續暫存」可追加新截圖，或點擊右上角關閉浮動視窗。";
 "editor.toolbar.finish_and_copy" = "完成並複製剪貼簿";
 "editor.toolbar.finish_and_copy_help" = "完成編輯，複製圖片到剪貼簿並關閉編輯視窗";
+"editor.unredacted_copy.title" = "確認不對該圖脫敏？";
+"editor.unredacted_copy.message" = "目前圖片尚未完成脫敏處理，直接複製到剪貼簿可能會暴露敏感資訊。如確認無需脫敏，請勾選下方確認項後繼續。";
+"editor.unredacted_copy.ack_checkbox" = "我已知風險並確認不對該圖進行脫敏處理";
+"editor.unredacted_copy.confirm_button" = "完成並複製到剪貼簿";
 "editor.toolbar.save_to_folder" = "儲存";
 "editor.toolbar.save_to_folder_help" = "選擇指定資料夾並儲存目前截圖";
 "editor.save_folder_panel.title" = "選擇截圖儲存資料夾";
@@ -1282,7 +1286,6 @@
 "editor.close.current_info" = "只會複製目前的圖片（第 %d 頁，%@）。關閉時不會將變更儲存至磁碟。";
 "editor.close.current" = "關閉目前分頁";
 "editor.close.all" = "關閉所有分頁";
-"editor.close.review" = "請先確認這張圖片的遮蔽結果再關閉。";
 "editor.close.retry_info" = "分頁仍開啟。可以重試複製或繼續編輯。";
 "editor.close.edit" = "繼續編輯";
 "editor.close.shortcut" = "複製最終圖片並關閉目前分頁";

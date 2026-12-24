@@ -86,24 +86,6 @@ extension EditorWindowController {
         }
     }
 
-    func showPendingReview() {
-        if let window {
-            window.tabGroup?.selectedWindow = window
-            if !UIRuntimeEnvironment.isUnitTestHost { window.makeKeyAndOrderFront(nil) }
-        }
-        viewModel.coordinator?.uiServices.editorWindows.showHUDNotification(
-            title: L10n.tr("editor.close.review"),
-            subtitle: nil,
-            systemImage: "exclamationmark.shield",
-            actionTitle: L10n.tr("editor.redact.title"),
-            onAction: { [weak self] in
-                guard let self, !self.isWindowClosed, self.session.document.outputBlocked else { return }
-                self.window?.makeKeyAndOrderFront(nil)
-                self.viewModel.presentAutoRedactPopover()
-            }
-        )
-    }
-
     func showCloseRetry(retry: @escaping @MainActor () -> Void) {
         guard let window, !UIRuntimeEnvironment.isUnitTestHost else { return }
         let alert = NSAlert()

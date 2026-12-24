@@ -580,9 +580,12 @@ struct EditorTopToolbarView: View {
                 .frame(height: 20)
             }
             .buttonStyle(BSToolbarIconButtonStyle(isProminent: true, compact: true))
-            .padding(.leading, 4)
             .fixedSize(horizontal: true, vertical: false)
             .help(L10n.tr("editor.toolbar.finish_and_copy_help"))
+            .popover(isPresented: $viewModel.isUnredactedCopyPopoverPresented, arrowEdge: .bottom) {
+                UnredactedCopyConfirmPopoverView(viewModel: viewModel)
+            }
+            .padding(.leading, 4)
         }
         .fixedSize(horizontal: true, vertical: false)
     }

@@ -258,22 +258,19 @@ final class EditorWindowController: NSWindowController, NSWindowDelegate, NSMenu
         isClosing = true
         viewModel.onCommitPendingInlineEdits?()
         if session.document.outputBlocked {
-            isClosing = false
-            showPendingReview()
-            return false
+            return true
         }
         guard viewModel.copyImage() else {
-            isClosing = false
             if session.document.outputBlocked {
-                showPendingReview()
-            } else {
-                let expected = Set(others.map(ObjectIdentifier.init))
-                showCloseRetry { [weak self] in
-                    guard let self else { return }
-                    let peers = self.tabControllers.filter { $0 !== self }
-                    guard expected.isEmpty || Set(peers.map(ObjectIdentifier.init)) == expected else { return }
-                    self.closeEditorWindow(alsoClosing: expected.isEmpty ? [] : peers)
-                }
+                return true
+            }
+            isClosing = false
+            let expected = Set(others.map(ObjectIdentifier.init))
+            showCloseRetry { [weak self] in
+                guard let self else { return }
+                let peers = self.tabControllers.filter { $0 !== self }
+                guard expected.isEmpty || Set(peers.map(ObjectIdentifier.init)) == expected else { return }
+                self.closeEditorWindow(alsoClosing: expected.isEmpty ? [] : peers)
             }
             return false
         }
@@ -285,10 +282,6 @@ final class EditorWindowController: NSWindowController, NSWindowDelegate, NSMenu
         for other in others {
             guard !other.isSavingToClose else { return false }
             other.viewModel.onCommitPendingInlineEdits?()
-            if other.session.document.outputBlocked {
-                other.showPendingReview()
-                return false
-            }
         }
         guard prepareToClose(alsoClosing: others) else { return false }
         for other in others {
@@ -603,7 +596,7 @@ final class EditorWindowController: NSWindowController, NSWindowDelegate, NSMenu
         viewModel.onCommitPendingInlineEdits?()
         let snapshot = session.document
         guard !snapshot.outputBlocked else {
-            showPendingReview()
+            closeEditorWindow()
             return
         }
         isSavingToClose = true

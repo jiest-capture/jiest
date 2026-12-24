@@ -918,6 +918,10 @@
 "stack.empty_committed.subtitle" = "点击下方“继续暂存”可追加新截图，或点击右上角关闭浮窗。";
 "editor.toolbar.finish_and_copy" = "完成并复制剪切板";
 "editor.toolbar.finish_and_copy_help" = "完成编辑，复制图片到剪切板并关闭编辑窗口";
+"editor.unredacted_copy.title" = "确认不对该图脱敏？";
+"editor.unredacted_copy.message" = "当前图片尚未完成脱敏处理，直接复制到剪切板可能会暴露敏感信息。如确认无需脱敏，请勾选下方确认项后继续。";
+"editor.unredacted_copy.ack_checkbox" = "我已知风险并确认不对该图进行脱敏处理";
+"editor.unredacted_copy.confirm_button" = "完成并复制到剪切板";
 "editor.toolbar.save_to_folder" = "保存";
 "editor.toolbar.save_to_folder_help" = "选择指定文件夹并保存当前截图";
 "editor.save_folder_panel.title" = "选择截图保存文件夹";
@@ -1282,7 +1286,6 @@
 "editor.close.current_info" = "只会复制当前图片（第 %d 页，%@）。关闭时不会将改动保存到磁盘。";
 "editor.close.current" = "关闭当前标签页";
 "editor.close.all" = "关闭全部标签页";
-"editor.close.review" = "请先复核这张图片的打码结果再关闭。";
 "editor.close.retry_info" = "标签页已保留。可以重试复制或继续编辑。";
 "editor.close.edit" = "继续编辑";
 "editor.close.shortcut" = "复制最终图片并关闭当前标签页";

@@ -837,3 +837,66 @@ struct ExportPopoverView: View {
             .frame(maxWidth: .infinity)
     }
 }
+
+// MARK: - Unredacted Copy Risk Confirmation Popover
+
+struct UnredactedCopyConfirmPopoverView: View {
+    @ObservedObject var viewModel: EditorViewModel
+    @ObservedObject private var localization = LocalizationManager.shared
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack(spacing: 6) {
+                Image(systemName: "exclamationmark.triangle.fill")
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(.orange)
+                Text(L10n.tr("editor.unredacted_copy.title"))
+                    .font(.system(size: 12.5, weight: .semibold))
+                    .foregroundStyle(.primary)
+            }
+
+            Text(L10n.tr("editor.unredacted_copy.message"))
+                .font(.system(size: 11))
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+
+            Toggle(isOn: $viewModel.hasAcknowledgedUnredactedRisk) {
+                Text(L10n.tr("editor.unredacted_copy.ack_checkbox"))
+                    .font(.system(size: 12))
+                    .foregroundStyle(.primary)
+                    .multilineTextAlignment(.leading)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            .toggleStyle(.checkbox)
+
+            Divider()
+
+            HStack(spacing: 8) {
+                Spacer(minLength: 0)
+
+                Button(L10n.tr("common.cancel")) {
+                    viewModel.cancelUnredactedCopyPopover()
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .keyboardShortcut(.cancelAction)
+
+                Button(L10n.tr("editor.unredacted_copy.confirm_button")) {
+                    viewModel.confirmUnredactedFinishAndCopy()
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.small)
+                .lineLimit(1)
+                .fixedSize(horizontal: true, vertical: false)
+                .keyboardShortcut(.defaultAction)
+                .disabled(!viewModel.hasAcknowledgedUnredactedRisk)
+            }
+        }
+        .padding(14)
+        .frame(width: 320)
+        .environment(\.locale, localization.resolvedLanguage.locale)
+        .onDisappear {
+            viewModel.hasAcknowledgedUnredactedRisk = false
+        }
+    }
+}

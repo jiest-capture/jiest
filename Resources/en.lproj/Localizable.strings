@@ -918,6 +918,10 @@
 "stack.empty_committed.subtitle" = "Click Add More below to capture new screenshots, or close the card manually.";
 "editor.toolbar.finish_and_copy" = "Done & Copy";
 "editor.toolbar.finish_and_copy_help" = "Finish editing, copy image to clipboard, and close editor";
+"editor.unredacted_copy.title" = "Copy Without Redaction?";
+"editor.unredacted_copy.message" = "This image has not been redacted. Copying it to the clipboard may expose sensitive information. Check the box below to confirm before continuing.";
+"editor.unredacted_copy.ack_checkbox" = "I understand the risk and confirm not to redact this image";
+"editor.unredacted_copy.confirm_button" = "Done & Copy to Clipboard";
 "editor.toolbar.save_to_folder" = "Save";
 "editor.toolbar.save_to_folder_help" = "Choose a folder and save the current screenshot";
 "editor.save_folder_panel.title" = "Choose Screenshot Save Folder";
@@ -1282,7 +1286,6 @@
 "editor.close.current_info" = "Only the current image (tab %d, %@) will be copied. Closing tabs does not save their changes to disk.";
 "editor.close.current" = "Close Current Tab";
 "editor.close.all" = "Close All Tabs";
-"editor.close.review" = "Review redactions on this image before closing.";
 "editor.close.retry_info" = "Your tabs are still open. Retry copying the image or keep editing.";
 "editor.close.edit" = "Keep Editing";
 "editor.close.shortcut" = "Copy the final image and close this tab";
