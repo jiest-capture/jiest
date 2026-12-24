@@ -36,7 +36,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
 
         if FileManager.default.fileExists(atPath: path) {
-            NSApp.activate(ignoringOtherApps: true)
             handleOpenURLs([URL(fileURLWithPath: path)])
             return true
         }
@@ -72,10 +71,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
-        if !flag {
-            coordinator?.bringEditorToFront()
+        guard let coordinator else {
+            sender.activate(ignoringOtherApps: true)
+            return true
         }
-        return true
+        coordinator.handleApplicationReopen(hasVisibleWindows: flag)
+        return false
     }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {

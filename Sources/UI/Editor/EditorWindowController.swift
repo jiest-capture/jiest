@@ -53,6 +53,13 @@ final class EditorWindowController: NSWindowController, NSWindowDelegate, NSMenu
     var presentTabClosePrompt: EditorTabClosePrompt.Presenter = EditorTabClosePrompt.present
     private var widthExpandedForBackdrop: CGFloat = 0
 
+    var isOpenForReopen: Bool {
+        if UIRuntimeEnvironment.isUnitTestHost {
+            return !isWindowClosed
+        }
+        return !isWindowClosed && (window?.isVisible == true || window?.isMiniaturized == true)
+    }
+
     var session: any CanvasSessionControlling { viewModel.session }
 
     init(
@@ -92,7 +99,7 @@ final class EditorWindowController: NSWindowController, NSWindowDelegate, NSMenu
             contentRect: contentRect,
             styleMask: styleMask,
             backing: .buffered,
-            defer: false
+            defer: true
         )
         UIRuntimeEnvironment.isolateTestWindow(window)
         window.title = Self.windowTitle(for: session.document)
@@ -174,7 +181,7 @@ final class EditorWindowController: NSWindowController, NSWindowDelegate, NSMenu
 
     func refreshLocalizedChrome() {
         window?.title = Self.windowTitle(for: session.document)
-        if !UIRuntimeEnvironment.isUnitTestHost {
+        if !UIRuntimeEnvironment.isUnitTestHost, window?.isKeyWindow == true {
             EditorMainMenuBuilder.installMainMenu(target: self)
         }
     }
@@ -190,34 +197,42 @@ final class EditorWindowController: NSWindowController, NSWindowDelegate, NSMenu
         }
         window.contentView?.layoutSubtreeIfNeeded()
         if !UIRuntimeEnvironment.isUnitTestHost {
-            EditorMainMenuBuilder.installMainMenu(target: self)
-            NSApp.activate(ignoringOtherApps: true)
-            window.makeKeyAndOrderFront(nil)
-            window.makeFirstResponder(canvasView)
-            if session.document.outputBlocked && !hasOfferedInitialReview {
-                hasOfferedInitialReview = true
-                DispatchQueue.main.async { [weak self] in
-                    guard let self, !self.isWindowClosed, self.session.document.outputBlocked,
-                          !self.viewModel.isAutoRedactPopoverPresented else { return }
-                    self.viewModel.presentAutoRedactPopover()
-                }
-            }
+            StandaloneWindowPolicy.shared.presentStandaloneWindow(
+                window,
+                kind: .editor,
+                installMenu: { [weak self] in
+                    guard let self, !self.isWindowClosed else { return }
+                    EditorMainMenuBuilder.installMainMenu(target: self)
+                },
+                afterOrderFront: { [weak self] in
+                    guard let self, !self.isWindowClosed, let activeWin = self.window else { return }
+                    activeWin.makeFirstResponder(self.canvasView)
+                    if self.session.document.outputBlocked && !self.hasOfferedInitialReview {
+                        self.hasOfferedInitialReview = true
+                        DispatchQueue.main.async { [weak self] in
+                            guard let self, !self.isWindowClosed, self.session.document.outputBlocked,
+                                  !self.viewModel.isAutoRedactPopoverPresented else { return }
+                            self.viewModel.presentAutoRedactPopover()
+                        }
+                    }
 
-            // Re-run initial fit after makeKeyAndOrderFront and on the next RunLoop tick so
-            // SwiftUI's NSHostingController toolbar/inspector layout and NSWindow screen clamping
-            // have settled to the final visible scroll viewport.
-            if let scrollView = canvasView as? CanvasContainerScrollView {
-                window.contentView?.layoutSubtreeIfNeeded()
-                scrollView.scheduleInitialFitIfOversized()
-                window.contentView?.layoutSubtreeIfNeeded()
-            }
-            DispatchQueue.main.async { [weak self] in
-                guard let self, !self.isWindowClosed, let win = self.window,
-                      let scrollView = self.canvasView as? CanvasContainerScrollView else { return }
-                win.contentView?.layoutSubtreeIfNeeded()
-                scrollView.scheduleInitialFitIfOversized()
-                win.contentView?.layoutSubtreeIfNeeded()
-            }
+                    // Re-run initial fit after makeKeyAndOrderFront and on the next RunLoop tick so
+                    // SwiftUI's NSHostingController toolbar/inspector layout and NSWindow screen clamping
+                    // have settled to the final visible scroll viewport.
+                    if let scrollView = self.canvasView as? CanvasContainerScrollView {
+                        activeWin.contentView?.layoutSubtreeIfNeeded()
+                        scrollView.scheduleInitialFitIfOversized()
+                        activeWin.contentView?.layoutSubtreeIfNeeded()
+                    }
+                    DispatchQueue.main.async { [weak self] in
+                        guard let self, !self.isWindowClosed, let win = self.window,
+                              let scrollView = self.canvasView as? CanvasContainerScrollView else { return }
+                        win.contentView?.layoutSubtreeIfNeeded()
+                        scrollView.scheduleInitialFitIfOversized()
+                        win.contentView?.layoutSubtreeIfNeeded()
+                    }
+                }
+            )
         }
     }
 
@@ -286,6 +301,10 @@ final class EditorWindowController: NSWindowController, NSWindowDelegate, NSMenu
     func windowWillClose(_ notification: Notification) {
         guard !isWindowClosed else { return }
         isWindowClosed = true
+        if !UIRuntimeEnvironment.isUnitTestHost,
+           let closingWindow = (notification.object as? NSWindow) ?? window {
+            StandaloneWindowPolicy.shared.unregisterWindow(closingWindow)
+        }
         viewModel.cancelSmartToolTasks()
         onWindowClosed?()
     }
@@ -294,6 +313,9 @@ final class EditorWindowController: NSWindowController, NSWindowDelegate, NSMenu
         installCloseButtonAction()
         onWindowDidBecomeKey?()
         if !UIRuntimeEnvironment.isUnitTestHost {
+            if let keyWindow = (notification.object as? NSWindow) ?? window {
+                StandaloneWindowPolicy.shared.registerWindow(keyWindow, kind: .editor)
+            }
             EditorMainMenuBuilder.installMainMenu(target: self)
         }
     }
@@ -596,6 +618,10 @@ final class EditorWindowController: NSWindowController, NSWindowDelegate, NSMenu
     // MARK: - Main Menu Bar Target Actions (`SPEC §14.1`)
 
     @objc func menuOpenPreferences(_ sender: Any?) { viewModel.coordinator?.showPreferences(tab: nil) }
+    @objc func menuShowEditor(_ sender: Any?) { viewModel.coordinator?.bringEditorToFront() }
+    @objc func menuShowLibrary(_ sender: Any?) { viewModel.coordinator?.showLibraryPopover() }
+    @objc func menuShowUploads(_ sender: Any?) { viewModel.coordinator?.showUploadsWindow() }
+    @objc func menuShowPermissions(_ sender: Any?) { viewModel.coordinator?.showPermissionCheckSheet() }
     @objc func menuCopyImage(_ sender: Any?) { viewModel.copyImage() }
     @objc func menuCopyBase64(_ sender: Any?) { viewModel.copyBase64() }
     @objc func menuSaveImage(_ sender: Any?) { viewModel.saveImage() }
@@ -876,11 +902,35 @@ enum EditorMainMenuBuilder {
         zoomItem.submenu = zoomMenu
         mainMenu.addItem(zoomItem)
 
+        // Window Menu
+        let windowTitle = L10n.tr("main_menu.window")
+        let windowItem = NSMenuItem(title: windowTitle, action: nil, keyEquivalent: "")
+        let windowMenu = NSMenu(title: windowTitle)
+        let minimizeItem = NSMenuItem(title: L10n.tr("main_menu.window.minimize"), action: #selector(NSWindow.performMiniaturize(_:)), keyEquivalent: "m")
+        minimizeItem.keyEquivalentModifierMask = [.command]
+        windowMenu.addItem(minimizeItem)
+        windowMenu.addItem(withTitle: L10n.tr("main_menu.window.zoom"), action: #selector(NSWindow.performZoom(_:)), keyEquivalent: "")
+        windowMenu.addItem(.separator())
+        windowMenu.addItem(makeItem(L10n.tr("main_menu.window.show_editor"), action: #selector(EditorWindowController.menuShowEditor(_:)), key: "", mods: [], target: target))
+        windowMenu.addItem(makeItem(L10n.tr("main_menu.app.preferences"), action: #selector(EditorWindowController.menuOpenPreferences(_:)), key: "", mods: [], target: target))
+        windowMenu.addItem(makeItem(L10n.tr("main_menu.window.library"), action: #selector(EditorWindowController.menuShowLibrary(_:)), key: "", mods: [], target: target))
+        windowMenu.addItem(makeItem(L10n.tr("main_menu.window.uploads"), action: #selector(EditorWindowController.menuShowUploads(_:)), key: "", mods: [], target: target))
+        windowMenu.addItem(makeItem(L10n.tr("main_menu.window.permissions"), action: #selector(EditorWindowController.menuShowPermissions(_:)), key: "", mods: [], target: target))
+        windowMenu.addItem(.separator())
+        windowMenu.addItem(withTitle: L10n.tr("main_menu.window.bring_all_to_front"), action: #selector(NSApplication.arrangeInFront(_:)), keyEquivalent: "")
+        windowItem.submenu = windowMenu
+        mainMenu.addItem(windowItem)
+
         return mainMenu
     }
 
     static func installMainMenu(target: EditorWindowController) {
-        NSApp.mainMenu = buildMainMenu(target: target)
+        let mainMenu = buildMainMenu(target: target)
+        NSApp.mainMenu = mainMenu
+        let windowTitle = L10n.tr("main_menu.window")
+        if let windowMenu = mainMenu.items.first(where: { $0.submenu?.title == windowTitle })?.submenu {
+            NSApp.windowsMenu = windowMenu
+        }
     }
 
     private static func makeItem(

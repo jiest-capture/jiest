@@ -21,6 +21,7 @@ public protocol AppCoordinating: AnyObject {
     func openImageFile(_ url: URL?)
     func openFromClipboard()
     func bringEditorToFront()
+    func handleApplicationReopen(hasVisibleWindows: Bool)
     func restorePreviousPic()
     func goToNextPic()
     func showPreferences(tab: PreferencesTab?)
@@ -78,6 +79,12 @@ public protocol AppCoordinating: AnyObject {
 
 public extension AppCoordinating {
     var isScreenRecording: Bool { false }
+
+    func handleApplicationReopen(hasVisibleWindows: Bool) {
+        if !hasVisibleWindows {
+            bringEditorToFront()
+        }
+    }
 
     func showPermissionCheckSheet() {}
 
@@ -210,6 +217,8 @@ public protocol EditorWindowManaging: AnyObject {
     func openEditor(for result: CaptureResult)
     func openEditor(for document: ScreenshotDocument)
     func bringEditorToFront()
+    @discardableResult
+    func bringAnyOpenStandaloneWindowToFront() -> Bool
     func setEditorHidden(_ hidden: Bool)
     func openPreferences(initialTab: PreferencesTab?)
     func openUploadsWindow()
@@ -226,6 +235,11 @@ public protocol EditorWindowManaging: AnyObject {
 }
 
 public extension EditorWindowManaging {
+    @discardableResult
+    func bringAnyOpenStandaloneWindowToFront() -> Bool {
+        false
+    }
+
     func setEditorHidden(_ hidden: Bool) {
         _ = hidden
     }

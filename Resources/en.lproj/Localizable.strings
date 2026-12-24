@@ -1379,3 +1379,14 @@
 "preferences.automation.add_sample_rule" = "+ Add Sample Rule";
 "preferences.automation.empty" = "No automation rules yet";
 "preferences.automation.action_count" = "Actions: %d";
+
+/* Standalone Window Menus */
+"main_menu.view" = "View";
+"main_menu.window" = "Window";
+"main_menu.window.minimize" = "Minimize";
+"main_menu.window.zoom" = "Zoom";
+"main_menu.window.bring_all_to_front" = "Bring All to Front";
+"main_menu.window.show_editor" = "Show Editor";
+"main_menu.window.library" = "Library";
+"main_menu.window.uploads" = "Uploads";
+"main_menu.window.permissions" = "Permissions";

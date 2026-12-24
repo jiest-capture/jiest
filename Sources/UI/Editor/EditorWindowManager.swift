@@ -97,6 +97,9 @@ final class EditorWindowManager: EditorWindowManaging {
             initialFrameOverride = nil
         }
 
+        if !UIRuntimeEnvironment.isUnitTestHost {
+            StandaloneWindowPolicy.shared.prepareForRegularPresentation()
+        }
         let controller = makeEditorController(for: document, initialFrameOverride: initialFrameOverride)
         editorControllers.append(controller)
         activeEditorController = controller
@@ -123,6 +126,9 @@ final class EditorWindowManager: EditorWindowManaging {
 
         let referenceFrame = activeEditorController?.window?.frame ?? editorControllers.last?.window?.frame
         let cascadedFrame = computeCascadedFrame(from: referenceFrame, for: document)
+        if !UIRuntimeEnvironment.isUnitTestHost {
+            StandaloneWindowPolicy.shared.prepareForRegularPresentation()
+        }
         let controller = makeEditorController(for: document, initialFrameOverride: cascadedFrame)
         editorControllers.append(controller)
         activeEditorController = controller
@@ -258,6 +264,72 @@ final class EditorWindowManager: EditorWindowManaging {
         }
     }
 
+    @discardableResult
+    func bringAnyOpenStandaloneWindowToFront() -> Bool {
+        var candidates: [(window: NSWindow, isVisible: Bool, bringToFront: @MainActor () -> Void)] = []
+
+        if let active = activeEditorController, active.isOpenForReopen, let window = active.window {
+            candidates.append((window, !window.isMiniaturized, { [weak active] in
+                active?.presentWindow()
+            }))
+        }
+        for controller in editorControllers where controller !== activeEditorController && controller.isOpenForReopen {
+            if let window = controller.window {
+                candidates.append((window, !window.isMiniaturized, { [weak controller] in
+                    controller?.presentWindow()
+                }))
+            }
+        }
+        if let prefs = preferencesController, prefs.isOpenForReopen, let window = prefs.window {
+            candidates.append((window, !window.isMiniaturized, { [weak prefs] in
+                prefs?.bringToFront()
+            }))
+        }
+        if let uploads = uploadsController, uploads.isOpenForReopen, let window = uploads.window {
+            candidates.append((window, !window.isMiniaturized, { [weak uploads] in
+                uploads?.bringToFront()
+            }))
+        }
+        if let perms = permissionController, perms.isOpenForReopen, let window = perms.window {
+            candidates.append((window, !window.isMiniaturized, { [weak perms] in
+                perms?.bringToFront()
+            }))
+        }
+
+        guard !candidates.isEmpty else { return false }
+
+        let focused = StandaloneWindowPolicy.shared.mostRecentlyFocusedWindow
+        if let focused,
+           let matchedVisible = candidates.first(where: { $0.window === focused && $0.isVisible }) {
+            matchedVisible.bringToFront()
+            return true
+        }
+
+        if !UIRuntimeEnvironment.isUnitTestHost {
+            let ordered = NSApp.orderedWindows
+            for orderedWindow in ordered {
+                if let match = candidates.first(where: { $0.window === orderedWindow && $0.isVisible }) {
+                    match.bringToFront()
+                    return true
+                }
+            }
+        }
+
+        if let firstVisible = candidates.first(where: { $0.isVisible }) {
+            firstVisible.bringToFront()
+            return true
+        }
+
+        if let focused,
+           let matchedMiniaturized = candidates.first(where: { $0.window === focused }) {
+            matchedMiniaturized.bringToFront()
+            return true
+        }
+
+        candidates.first?.bringToFront()
+        return true
+    }
+
     func setEditorHidden(_ hidden: Bool) {
         isEditorTemporarilyHidden = hidden
         guard !UIRuntimeEnvironment.isUnitTestHost else { return }
@@ -274,6 +346,9 @@ final class EditorWindowManager: EditorWindowManaging {
     }
 
     func openPreferences(initialTab: PreferencesTab?) {
+        if !UIRuntimeEnvironment.isUnitTestHost {
+            StandaloneWindowPolicy.shared.prepareForRegularPresentation()
+        }
         let controller: PreferencesWindowController
         if let existing = preferencesController {
             controller = existing
@@ -291,6 +366,9 @@ final class EditorWindowManager: EditorWindowManaging {
     }
 
     func openUploadsWindow() {
+        if !UIRuntimeEnvironment.isUnitTestHost {
+            StandaloneWindowPolicy.shared.prepareForRegularPresentation()
+        }
         let controller: UploadsWindowController
         if let existing = uploadsController {
             controller = existing
@@ -431,7 +509,10 @@ final class EditorWindowManager: EditorWindowManaging {
     }
 
     func showPermissionSheet(missingScreenRecording: Bool, missingAccessibility: Bool) {
-        if let existing = permissionController, existing.window?.isVisible == true {
+        if !UIRuntimeEnvironment.isUnitTestHost {
+            StandaloneWindowPolicy.shared.prepareForRegularPresentation()
+        }
+        if let existing = permissionController, existing.isOpenForReopen {
             existing.viewModel.updateMissingFlags(
                 missingScreenRecording: missingScreenRecording,
                 missingAccessibility: missingAccessibility

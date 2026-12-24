@@ -1379,3 +1379,14 @@
 "preferences.automation.add_sample_rule" = "+ 添加示例规则";
 "preferences.automation.empty" = "暂无自动化规则";
 "preferences.automation.action_count" = "动作数：%d";
+
+/* 独立窗口菜单 */
+"main_menu.view" = "显示";
+"main_menu.window" = "窗口";
+"main_menu.window.minimize" = "最小化";
+"main_menu.window.zoom" = "缩放";
+"main_menu.window.bring_all_to_front" = "前置全部窗口";
+"main_menu.window.show_editor" = "显示编辑器";
+"main_menu.window.library" = "图库";
+"main_menu.window.uploads" = "上传";
+"main_menu.window.permissions" = "权限";

@@ -75,6 +75,7 @@ public final class AppCoordinator: ObservableObject, AppCoordinating {
         JiestIntentBridge.shared.coordinator = self
         systemServices.localIPC.start(coordinator: self)
 
+        AppMainMenuBuilder.installDefaultMainMenu(coordinator: self)
         uiServices.menuBar.install(coordinator: self)
         uiServices.menuBar.updateVisibility(isHidden: preferencesStore.preferences.hideMenuBarIcon)
 
@@ -109,6 +110,9 @@ public final class AppCoordinator: ObservableObject, AppCoordinating {
                     LocalizationManager.shared.refreshSystemLanguage()
                     if !self.isUnitTestHost {
                         self.uiServices.menuBar.refreshMenu()
+                        if AppMainMenuBuilder.isDefaultMenuInstalled {
+                            AppMainMenuBuilder.installDefaultMainMenu(coordinator: self)
+                        }
                     }
                 }
             }
@@ -975,6 +979,14 @@ public final class AppCoordinator: ObservableObject, AppCoordinating {
         let doc = ScreenshotDocument(captureResult: result, defaultBackdrop: preferencesStore.preferences.defaultBackdrop)
         systemServices.sessionHistory.record(doc)
         uiServices.editorWindows.openEditor(for: doc)
+    }
+
+    public func handleApplicationReopen(hasVisibleWindows: Bool) {
+        _ = hasVisibleWindows
+        if uiServices.editorWindows.bringAnyOpenStandaloneWindowToFront() {
+            return
+        }
+        bringEditorToFront()
     }
 
     public func bringEditorToFront() {

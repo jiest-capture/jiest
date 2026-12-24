@@ -6,11 +6,20 @@ import SwiftUI
 // MARK: - Preferences Window Controller (`SPEC §13`)
 
 @MainActor
-final class PreferencesWindowController: NSWindowController {
+final class PreferencesWindowController: NSWindowController, NSWindowDelegate, NSMenuItemValidation {
     static let defaultContentSize = NSSize(width: 700, height: 590)
 
     let viewModel: PreferencesViewModel
+    private weak var coordinator: (any AppCoordinating)?
     private var languageCancellable: AnyCancellable?
+    private(set) var isWindowOpen: Bool = false
+
+    var isOpenForReopen: Bool {
+        if UIRuntimeEnvironment.isUnitTestHost {
+            return isWindowOpen
+        }
+        return window?.isVisible == true || window?.isMiniaturized == true
+    }
 
     init(
         initialTab: PreferencesTab = .general,
@@ -27,19 +36,21 @@ final class PreferencesWindowController: NSWindowController {
             coordinator: coordinator
         )
         self.viewModel = vm
+        self.coordinator = coordinator
 
         let contentRect = NSRect(origin: .zero, size: Self.defaultContentSize)
         let window = PreferencesWindow(
             contentRect: contentRect,
             styleMask: [.titled, .closable, .miniaturizable, .resizable],
             backing: .buffered,
-            defer: false
+            defer: true
         )
         window.title = L10n.tr("preferences.window_title")
         window.isReleasedWhenClosed = false
         window.contentMinSize = NSSize(width: 680, height: 540)
 
         super.init(window: window)
+        window.delegate = self
         let hosting = NSHostingController(rootView: PreferencesRootView(viewModel: vm))
         hosting.sizingOptions = []
         window.contentViewController = hosting
@@ -67,21 +78,106 @@ final class PreferencesWindowController: NSWindowController {
 
     func updateLocalizedWindowTitle() {
         window?.title = L10n.tr("preferences.window_title")
+        if window?.isKeyWindow == true && !UIRuntimeEnvironment.isUnitTestHost {
+            PreferencesMainMenuBuilder.installMainMenu(target: self)
+        }
     }
 
     func present(tab: PreferencesTab?) {
         if let tab {
             viewModel.selectedTab = tab
         }
+        isWindowOpen = true
         updateLocalizedWindowTitle()
         if !UIRuntimeEnvironment.isUnitTestHost {
             viewModel.loadS3SecretFromKeychain()
             viewModel.loadGitHubTokenFromKeychain()
         }
         viewModel.refreshHotkeyDiagnostics()
+        guard !UIRuntimeEnvironment.isUnitTestHost, let window else { return }
+        StandaloneWindowPolicy.shared.presentStandaloneWindow(
+            window,
+            kind: .preferences,
+            installMenu: { [weak self] in
+                guard let self else { return }
+                PreferencesMainMenuBuilder.installMainMenu(target: self)
+            }
+        )
+    }
+
+    func bringToFront() {
+        isWindowOpen = true
+        updateLocalizedWindowTitle()
+        guard !UIRuntimeEnvironment.isUnitTestHost, let window else { return }
+        StandaloneWindowPolicy.shared.presentStandaloneWindow(
+            window,
+            kind: .preferences,
+            installMenu: { [weak self] in
+                guard let self else { return }
+                PreferencesMainMenuBuilder.installMainMenu(target: self)
+            }
+        )
+    }
+
+    // MARK: - NSWindowDelegate
+
+    func windowDidBecomeKey(_ notification: Notification) {
         guard !UIRuntimeEnvironment.isUnitTestHost else { return }
-        NSApp.activate(ignoringOtherApps: true)
-        window?.makeKeyAndOrderFront(nil)
+        if let keyWindow = (notification.object as? NSWindow) ?? window {
+            StandaloneWindowPolicy.shared.registerWindow(keyWindow, kind: .preferences)
+        }
+        PreferencesMainMenuBuilder.installMainMenu(target: self)
+    }
+
+    func windowWillClose(_ notification: Notification) {
+        isWindowOpen = false
+        if !UIRuntimeEnvironment.isUnitTestHost,
+           let closingWindow = (notification.object as? NSWindow) ?? window {
+            StandaloneWindowPolicy.shared.unregisterWindow(closingWindow)
+        }
+    }
+
+    // MARK: - Menu Actions
+
+    @objc func menuSelectTab(_ sender: NSMenuItem) {
+        guard let raw = sender.representedObject as? String,
+              let tab = PreferencesTab(rawValue: raw) else { return }
+        viewModel.selectedTab = tab
+    }
+
+    @objc func menuShowEditor(_ sender: Any?) {
+        coordinator?.bringEditorToFront()
+    }
+
+    @objc func menuOpenPreferences(_ sender: Any?) {
+        present(tab: nil)
+    }
+
+    @objc func menuShowLibrary(_ sender: Any?) {
+        coordinator?.showLibraryPopover()
+    }
+
+    @objc func menuShowUploads(_ sender: Any?) {
+        coordinator?.showUploadsWindow()
+    }
+
+    @objc func menuShowPermissions(_ sender: Any?) {
+        coordinator?.showPermissionCheckSheet()
+    }
+
+    // MARK: - NSMenuItemValidation
+
+    func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
+        if menuItem.action == #selector(menuSelectTab(_:)) {
+            if let raw = menuItem.representedObject as? String,
+               let tab = PreferencesTab(rawValue: raw) {
+                menuItem.state = (viewModel.selectedTab == tab) ? .on : .off
+            } else {
+                menuItem.state = .off
+            }
+            return true
+        }
+        return true
     }
 }
 

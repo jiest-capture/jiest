@@ -128,28 +128,39 @@ final class UploadsViewModel: ObservableObject {
 // MARK: - Uploads Window Controller (`jiest://uploads`, SPEC §11.5)
 
 @MainActor
-final class UploadsWindowController: NSWindowController {
+final class UploadsWindowController: NSWindowController, NSWindowDelegate {
     static let defaultContentSize = NSSize(width: 640, height: 420)
 
     let viewModel: UploadsViewModel
+    private weak var coordinator: (any AppCoordinating)?
     private var languageCancellable: AnyCancellable?
+    private(set) var isWindowOpen: Bool = false
+
+    var isOpenForReopen: Bool {
+        if UIRuntimeEnvironment.isUnitTestHost {
+            return isWindowOpen
+        }
+        return window?.isVisible == true || window?.isMiniaturized == true
+    }
 
     init(system: SystemModuleServices, coordinator: (any AppCoordinating)?) {
         let vm = UploadsViewModel(system: system, coordinator: coordinator)
         self.viewModel = vm
+        self.coordinator = coordinator
 
         let contentRect = NSRect(origin: .zero, size: Self.defaultContentSize)
         let window = NSWindow(
             contentRect: contentRect,
             styleMask: [.titled, .closable, .miniaturizable, .resizable],
             backing: .buffered,
-            defer: false
+            defer: true
         )
         window.title = L10n.tr("uploads.window_title")
         window.isReleasedWhenClosed = false
         window.contentMinSize = NSSize(width: 520, height: 320)
 
         super.init(window: window)
+        window.delegate = self
         let hosting = NSHostingController(rootView: UploadsWindowView(viewModel: vm))
         hosting.sizingOptions = []
         window.contentViewController = hosting
@@ -177,14 +188,52 @@ final class UploadsWindowController: NSWindowController {
 
     func updateLocalizedWindowTitle() {
         window?.title = L10n.tr("uploads.window_title")
+        if !UIRuntimeEnvironment.isUnitTestHost, window?.isKeyWindow == true {
+            AppMainMenuBuilder.installDefaultMainMenu(coordinator: coordinator)
+        }
     }
 
     func present() {
+        isWindowOpen = true
         updateLocalizedWindowTitle()
         viewModel.reload()
+        guard !UIRuntimeEnvironment.isUnitTestHost, let window else { return }
+        StandaloneWindowPolicy.shared.presentStandaloneWindow(
+            window,
+            kind: .uploads,
+            installMenu: { [weak self] in
+                AppMainMenuBuilder.installDefaultMainMenu(coordinator: self?.coordinator)
+            }
+        )
+    }
+
+    func bringToFront() {
+        isWindowOpen = true
+        updateLocalizedWindowTitle()
+        guard !UIRuntimeEnvironment.isUnitTestHost, let window else { return }
+        StandaloneWindowPolicy.shared.presentStandaloneWindow(
+            window,
+            kind: .uploads,
+            installMenu: { [weak self] in
+                AppMainMenuBuilder.installDefaultMainMenu(coordinator: self?.coordinator)
+            }
+        )
+    }
+
+    func windowDidBecomeKey(_ notification: Notification) {
         guard !UIRuntimeEnvironment.isUnitTestHost else { return }
-        NSApp.activate(ignoringOtherApps: true)
-        window?.makeKeyAndOrderFront(nil)
+        if let keyWindow = (notification.object as? NSWindow) ?? window {
+            StandaloneWindowPolicy.shared.registerWindow(keyWindow, kind: .uploads)
+        }
+        AppMainMenuBuilder.installDefaultMainMenu(coordinator: coordinator)
+    }
+
+    func windowWillClose(_ notification: Notification) {
+        isWindowOpen = false
+        if !UIRuntimeEnvironment.isUnitTestHost,
+           let closingWindow = (notification.object as? NSWindow) ?? window {
+            StandaloneWindowPolicy.shared.unregisterWindow(closingWindow)
+        }
     }
 }
 

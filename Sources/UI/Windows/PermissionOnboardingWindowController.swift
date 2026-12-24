@@ -218,7 +218,16 @@ final class PermissionOnboardingWindowController: NSWindowController, NSWindowDe
     static let defaultContentSize = NSSize(width: 492, height: 424)
 
     let viewModel: PermissionOnboardingViewModel
+    private weak var coordinator: (any AppCoordinating)?
     private var languageCancellable: AnyCancellable?
+    private(set) var isWindowOpen: Bool = false
+
+    var isOpenForReopen: Bool {
+        if UIRuntimeEnvironment.isUnitTestHost {
+            return isWindowOpen
+        }
+        return window?.isVisible == true || window?.isMiniaturized == true
+    }
 
     init(
         missingScreenRecording: Bool,
@@ -233,13 +242,14 @@ final class PermissionOnboardingWindowController: NSWindowController, NSWindowDe
             coordinator: coordinator
         )
         self.viewModel = vm
+        self.coordinator = coordinator
 
         let contentRect = NSRect(origin: .zero, size: Self.defaultContentSize)
         let window = NSWindow(
             contentRect: contentRect,
             styleMask: [.titled, .closable],
             backing: .buffered,
-            defer: false
+            defer: true
         )
         window.title = L10n.tr("permissions.window_title")
         window.isReleasedWhenClosed = false
@@ -278,18 +288,53 @@ final class PermissionOnboardingWindowController: NSWindowController, NSWindowDe
 
     func updateLocalizedWindowTitle() {
         window?.title = L10n.tr("permissions.window_title")
+        if !UIRuntimeEnvironment.isUnitTestHost, window?.isKeyWindow == true {
+            AppMainMenuBuilder.installDefaultMainMenu(coordinator: coordinator)
+        }
     }
 
     func present() {
+        isWindowOpen = true
         updateLocalizedWindowTitle()
         viewModel.refreshStatus()
         viewModel.startPolling()
+        guard !UIRuntimeEnvironment.isUnitTestHost, let window else { return }
+        StandaloneWindowPolicy.shared.presentStandaloneWindow(
+            window,
+            kind: .permissions,
+            installMenu: { [weak self] in
+                AppMainMenuBuilder.installDefaultMainMenu(coordinator: self?.coordinator)
+            }
+        )
+    }
+
+    func bringToFront() {
+        isWindowOpen = true
+        updateLocalizedWindowTitle()
+        guard !UIRuntimeEnvironment.isUnitTestHost, let window else { return }
+        StandaloneWindowPolicy.shared.presentStandaloneWindow(
+            window,
+            kind: .permissions,
+            installMenu: { [weak self] in
+                AppMainMenuBuilder.installDefaultMainMenu(coordinator: self?.coordinator)
+            }
+        )
+    }
+
+    func windowDidBecomeKey(_ notification: Notification) {
         guard !UIRuntimeEnvironment.isUnitTestHost else { return }
-        NSApp.activate(ignoringOtherApps: true)
-        window?.makeKeyAndOrderFront(nil)
+        if let keyWindow = (notification.object as? NSWindow) ?? window {
+            StandaloneWindowPolicy.shared.registerWindow(keyWindow, kind: .permissions)
+        }
+        AppMainMenuBuilder.installDefaultMainMenu(coordinator: coordinator)
     }
 
     func windowWillClose(_ notification: Notification) {
+        isWindowOpen = false
+        if !UIRuntimeEnvironment.isUnitTestHost,
+           let closingWindow = (notification.object as? NSWindow) ?? window {
+            StandaloneWindowPolicy.shared.unregisterWindow(closingWindow)
+        }
         viewModel.stopPolling()
         viewModel.dismissDragDock()
     }

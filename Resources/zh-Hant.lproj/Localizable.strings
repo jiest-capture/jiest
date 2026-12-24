@@ -1379,3 +1379,14 @@
 "preferences.automation.add_sample_rule" = "+ 新增範例規則";
 "preferences.automation.empty" = "尚無自動化規則";
 "preferences.automation.action_count" = "動作數：%d";
+
+/* 獨立視窗選單 */
+"main_menu.view" = "顯示方式";
+"main_menu.window" = "視窗";
+"main_menu.window.minimize" = "縮到最小";
+"main_menu.window.zoom" = "縮放";
+"main_menu.window.bring_all_to_front" = "將此程式所有視窗移至最前";
+"main_menu.window.show_editor" = "顯示編輯器";
+"main_menu.window.library" = "圖庫";
+"main_menu.window.uploads" = "上傳";
+"main_menu.window.permissions" = "權限";
