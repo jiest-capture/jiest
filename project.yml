@@ -85,6 +85,13 @@ targets:
     dependencies:
       - target: JiestHelper
         embed: false
+    preBuildScripts:
+      - name: Build Rust Presidio kernel
+        basedOnDependencyAnalysis: false
+        outputFiles:
+          - "$(DERIVED_FILE_DIR)/libpresidio_kernel.a"
+        script: |
+          "${SRCROOT}/scripts/build-rust-kernel.sh"
     postBuildScripts:
       - name: Embed JiestHelper.app
         basedOnDependencyAnalysis: false
@@ -98,9 +105,16 @@ targets:
             rm -rf "${HELPER_DST}"
             ditto "${HELPER_SRC}" "${HELPER_DST}"
           fi
+      - name: Embed offline Chinese NER resources
+        basedOnDependencyAnalysis: false
+        outputFiles:
+          - "$(TARGET_BUILD_DIR)/$(UNLOCALIZED_RESOURCES_FOLDER_PATH)/JiestNER.variant"
+        script: |
+          "${SRCROOT}/scripts/hanlp/package-model.sh"
     settings:
       base:
         PRODUCT_NAME: Jiest
+        JIEST_HANLP_VARIANT: auto
         PRODUCT_BUNDLE_IDENTIFIER: com.jiest.app
         INFOPLIST_FILE: Config/Info.plist
         CODE_SIGN_ENTITLEMENTS: Config/Jiest.entitlements
@@ -110,10 +124,21 @@ targets:
         LD_RUNPATH_SEARCH_PATHS:
           - "$(inherited)"
           - "@executable_path/../Frameworks"
+        SWIFT_INCLUDE_PATHS:
+          - "$(inherited)"
+          - "$(SRCROOT)/Rust/presidio-kernel/include"
+        LIBRARY_SEARCH_PATHS:
+          - "$(inherited)"
+          - "$(DERIVED_FILE_DIR)"
+        OTHER_LDFLAGS:
+          - "$(inherited)"
+          - "-lpresidio_kernel"
         SWIFT_ACTIVE_COMPILATION_CONDITIONS: "$(inherited)"
       configs:
         Debug:
           SWIFT_ACTIVE_COMPILATION_CONDITIONS: "$(inherited) DEBUG"
+        Release:
+          JIEST_HANLP_VARIANT: none
 
   JiestTests:
     type: bundle.unit-test
@@ -130,6 +155,9 @@ targets:
         GENERATE_INFOPLIST_FILE: YES
         BUNDLE_LOADER: "$(TEST_HOST)"
         TEST_HOST: "$(BUILT_PRODUCTS_DIR)/Jiest.app/Contents/MacOS/Jiest"
+        SWIFT_INCLUDE_PATHS:
+          - "$(inherited)"
+          - "$(SRCROOT)/Rust/presidio-kernel/include"
 
 schemes:
   Jiest:

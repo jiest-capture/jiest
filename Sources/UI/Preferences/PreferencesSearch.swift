@@ -575,11 +575,23 @@ enum PreferencesSearchCatalog {
         let keywords = L10n.tr("preferences.privacy.keywords.section.title")
         let ruleTerms = ["regex", "regexp", "regular expression", "正则", "正則", "正規表示式"]
         let keywordTerms = ["keyword", "sensitive words", "敏感词", "敏感詞", "词库", "詞庫", "關鍵字"]
+        let chineseAI = SensitiveEntityGroup.chineseAI.displayName
+        let chineseTerms = ["Chinese AI", "中文 AI", "中文AI", "中文识别", "中文辨識", "中文識別"]
         var results = [
             item(
                 "privacy.redaction.auto_on_capture", tab: .privacy, sectionID: "privacy.redaction",
                 section: redaction, title: L10n.tr("preferences.redaction.auto_on_capture"),
                 keywords: ["redact", "auto", "打码", "自动打码", "自动脱敏", "隱私", "隐私", "自動遮蔽"]
+            ),
+            item(
+                "privacy.redaction.use_rust_presidio", tab: .privacy, sectionID: "privacy.redaction",
+                section: redaction, title: L10n.tr("preferences.redaction.use_rust_presidio"),
+                keywords: ["rust", "presidio", "engine", "kernel", "pii", "脱敏", "脫敏", "识别", "識別", "引擎", "打码", "打碼", "遮蔽", "全角", "全形", "零宽", "零寬"]
+            ),
+            item(
+                "privacy.redaction.chinese_ai", tab: .privacy, sectionID: "privacy.redaction",
+                section: redaction, title: chineseAI,
+                keywords: chineseTerms + ["hanlp", "electra", "ner", "on-device", "本地", "本機"]
             ),
             item(
                 "privacy.redaction.mode", tab: .privacy, sectionID: "privacy.redaction",
@@ -590,6 +602,12 @@ enum PreferencesSearchCatalog {
         for kind in SensitiveEntityKind.allCases {
             var kindKeywords = ["redact", "privacy", "脱敏", "脫敏", "遮蔽", kind.rawValue, kind.group.displayName]
             switch kind {
+            case .chinesePerson:
+                kindKeywords += chineseTerms + ["name", "person", "姓名", "人名", "联系人", "聯絡人"]
+            case .chineseOrganization:
+                kindKeywords += chineseTerms + ["company", "organization", "公司", "机构", "機構", "企业", "企業"]
+            case .chineseAddress:
+                kindKeywords += chineseTerms + ["address", "地址", "住址", "收货", "收貨"]
             case .apiKey:
                 kindKeywords.append(contentsOf: ["sk-", "openai", "anthropic", "token", "secret", "密钥", "金鑰"])
             case .cardSecurityCode:
@@ -639,7 +657,8 @@ enum PreferencesSearchCatalog {
                 kindKeywords.append(contentsOf: [
                     "chat", "wechat", "weixin", "im", "message", "nickname", "nick", "display name", "sender", "username", "group", "group title", "group name", "chat title",
                     "聊天", "微信", "群聊", "消息", "昵称", "群昵称", "用户名", "发送者", "备注", "群名", "群标题", "会话标题",
-                    "暱稱", "群暱稱", "使用者名稱", "發送者", "備註", "群標題", "會話標題"
+                    "暱稱", "群暱稱", "使用者名稱", "發送者", "備註", "群標題", "會話標題",
+                    "quote", "quoted", "reply", "cited sender", "引用", "引用发送者", "引用發送者", "被引用"
                 ])
             case .chatAvatars:
                 kindKeywords.append(contentsOf: [
@@ -659,7 +678,7 @@ enum PreferencesSearchCatalog {
             results.append(
                 item(
                     "privacy.redaction.\(kind.rawValue)", tab: .privacy, sectionID: "privacy.redaction",
-                    section: redaction, title: kind.displayName,
+                    section: kind.group == .chineseAI ? chineseAI : redaction, title: kind.displayName,
                     keywords: kindKeywords
                 )
             )

@@ -47,7 +47,7 @@ extension SensitiveEntityScanner {
     // MARK: - Public Entry Point
 
     /// Detects chat group/window headers and incoming sender nicknames
-    /// using 2D spatial layout anchored on detected left-column avatars.
+    /// using left-column avatars, message bubbles and neighboring OCR rows.
     ///
     /// Coordinate convention: top-left origin (`minY` is top edge, `maxY` is bottom edge)
     /// in original image pixel space.
@@ -55,13 +55,13 @@ extension SensitiveEntityScanner {
         lines: [ChatOCRLine],
         avatarBoxes: [CGRect],
         imageWidth: CGFloat,
-        imageHeight: CGFloat
+        imageHeight: CGFloat,
+        incomingBubbleBoxes: [CGRect] = []
     ) -> [ChatLayoutMatch] {
         guard imageWidth > 0, imageHeight > 0, !lines.isEmpty else {
             return []
         }
 
-        var matches: [ChatLayoutMatch] = []
         var usedLineIndices: Set<Int> = []
 
         // 1. Detect macOS menu bar band so full-screen screenshots do not treat
@@ -74,17 +74,15 @@ extension SensitiveEntityScanner {
 
         // 2. Top-bar chat/group header detection: e.g. "春雪 AI 社区 (467)"
         var headerBottomY: CGFloat = menuBarBottomY ?? 0
-        if let headerMatch = detectTopBarChatHeader(
+        let headerMatch = detectTopBarChatHeader(
             lines: lines,
             imageWidth: imageWidth,
             imageHeight: imageHeight,
             menuBarBottomY: menuBarBottomY
-        ) {
-            matches.append(headerMatch)
-            if let idx = headerMatch.sourceLineIndex {
-                usedLineIndices.insert(idx)
-                headerBottomY = max(headerBottomY, lines[idx].pixelBox.maxY)
-            }
+        )
+        if let idx = headerMatch?.sourceLineIndex {
+            usedLineIndices.insert(idx)
+            headerBottomY = max(headerBottomY, lines[idx].pixelBox.maxY)
         }
 
         // 3. Filter and normalize left-column incoming avatars.
@@ -119,21 +117,30 @@ extension SensitiveEntityScanner {
                 rangeInLine: candidate.trimmedRange
             )
             anchoredMatches.append(match)
-            matches.append(match)
         }
 
-        // 5. Conservative fallback pass when an avatar detector misses one row
-        //    in a confirmed chat screenshot (>= 2 avatar-anchored nicknames found).
-        if anchoredMatches.count >= 2 {
-            let fallbackMatches = detectColumnAlignedKnownNicknames(
-                lines: lines,
-                anchoredMatches: anchoredMatches,
-                usedLineIndices: &usedLineIndices,
-                imageWidth: imageWidth,
-                imageHeight: imageHeight,
-                headerBottomY: headerBottomY
-            )
-            matches.append(contentsOf: fallbackMatches)
+        let additional = detectUnanchoredNicknames(
+            lines: lines, anchoredMatches: anchoredMatches,
+            incomingBubbleBoxes: incomingBubbleBoxes, hasHeader: headerMatch != nil,
+            usedLineIndices: &usedLineIndices, imageWidth: imageWidth,
+            imageHeight: imageHeight, headerBottomY: headerBottomY
+        )
+        let senders = anchoredMatches + additional
+        var matches = senders.map {
+            withOrganizationSuffix($0, lines: lines, usedLineIndices: &usedLineIndices)
+        }
+
+        let quoteSenders = detectChatQuoteSenders(
+            lines: lines,
+            knownNicknames: Set(senders.map(\.preview) + matches.map(\.preview))
+        )
+        for sender in quoteSenders {
+            if let index = sender.sourceLineIndex, usedLineIndices.contains(index) { continue }
+            matches.append(sender)
+        }
+        // A window title with an item count alone is not chat evidence.
+        if let headerMatch, !avatarBoxes.isEmpty || !senders.isEmpty {
+            matches.append(headerMatch)
         }
 
         // Deterministic reading-order sort (top-to-bottom, left-to-right).
@@ -314,7 +321,8 @@ extension SensitiveEntityScanner {
         let minAllowedX = avatar.maxX - avatar.width * 0.15
         let maxAllowedX = avatar.maxX + avatar.width * 1.4
         let minAllowedMidY = avatar.minY - avatar.height * 0.25
-        let maxAllowedMidY = avatar.minY + avatar.height * 0.55
+        // A message without a sender label is centered lower in the bubble.
+        let maxAllowedMidY = avatar.minY + avatar.height * 0.40
         let maxLineHeight = avatar.height * 0.72
         let maxLineWidth = imageWidth * 0.75
 
@@ -349,9 +357,9 @@ extension SensitiveEntityScanner {
             )
 
             if let current = best {
-                if candidate.minY < current.minY - 0.5 ||
-                    (abs(candidate.minY - current.minY) <= 0.5 && candidate.minX < current.minX)
-                {
+                // A separately recognized @organization may start slightly higher.
+                let sameRow = abs(candidate.subBox.midY - current.subBox.midY) <= current.subBox.height * 0.4
+                if sameRow ? candidate.minX < current.minX : candidate.minY < current.minY {
                     best = candidate
                 }
             } else {
@@ -362,27 +370,40 @@ extension SensitiveEntityScanner {
         return best
     }
 
-    // MARK: - Conservative Fallback (Missed Avatar in Confirmed Chat)
+    // MARK: - Sender labels without a detected avatar
 
-    private static func detectColumnAlignedKnownNicknames(
+    private static func detectUnanchoredNicknames(
         lines: [ChatOCRLine],
         anchoredMatches: [ChatLayoutMatch],
+        incomingBubbleBoxes: [CGRect],
+        hasHeader: Bool,
         usedLineIndices: inout Set<Int>,
         imageWidth: CGFloat,
         imageHeight: CGFloat,
         headerBottomY: CGFloat
     ) -> [ChatLayoutMatch] {
-        let knownNicknames = Set(anchoredMatches.map(\.preview))
-        guard !knownNicknames.isEmpty else { return [] }
+        let timestamps = lines.compactMap { line -> CGRect? in
+            guard abs(line.pixelBox.midX - imageWidth / 2) <= imageWidth * 0.10 else { return nil }
+            let text = line.text.replacingOccurrences(of: "：", with: ":")
+            guard text.contains(":"), isTimestamp(text) else { return nil }
+            return line.pixelBox
+        }
+        guard !anchoredMatches.isEmpty || !incomingBubbleBoxes.isEmpty ||
+            !timestamps.isEmpty || hasHeader else { return [] }
 
-        let sortedMinX = anchoredMatches.map(\.pixelBox.minX).sorted()
-        let sortedHeights = anchoredMatches.map(\.pixelBox.height).sorted()
-        let medianMinX = sortedMinX[sortedMinX.count / 2]
-        let medianHeight = sortedHeights[sortedHeights.count / 2]
-
-        let columnTolerance = max(12, medianHeight * 1.2)
-        let maxHeightAllowed = max(medianHeight * 1.6, 1)
-        let bottomCutoffY = imageHeight * 0.90
+        let bubbleRows = Set(lines.indices.filter { index in
+            let box = lines[index].pixelBox
+            let h = box.height
+            return incomingBubbleBoxes.contains {
+                abs($0.minX - box.minX) <= h * 0.5 && (-0.12 * h...h * 1.1).contains($0.minY - box.maxY)
+            }
+        })
+        let confirmed = bubbleRows.union(anchoredMatches.compactMap(\.sourceLineIndex))
+        let knownNicknames = Set(confirmed.map { quoteNameKey(lines[$0].text[...]) }.filter { !$0.isEmpty })
+        let sortedMinX = confirmed.map { lines[$0].pixelBox.minX }.sorted()
+        let sortedHeights = confirmed.map { lines[$0].pixelBox.height }.sorted()
+        let medianMinX = sortedMinX.isEmpty ? 0 : sortedMinX[sortedMinX.count / 2]
+        let medianHeight = sortedHeights.isEmpty ? 0 : sortedHeights[sortedHeights.count / 2]
 
         var results: [ChatLayoutMatch] = []
 
@@ -390,17 +411,36 @@ extension SensitiveEntityScanner {
             if usedLineIndices.contains(index) { continue }
 
             let box = line.pixelBox
-            guard box.width > 0, box.height > 0 else { continue }
-            guard box.minY >= headerBottomY, box.minY < bottomCutoffY else { continue }
-            guard abs(box.minX - medianMinX) <= columnTolerance else { continue }
-            guard box.height <= maxHeightAllowed, box.width <= imageWidth * 0.65 else { continue }
-
+            let h = box.height
+            guard box.width > 0, h >= 4, box.minX <= imageWidth * 0.32 else { continue }
+            guard box.minY >= headerBottomY, box.minY < imageHeight else { continue }
+            let aboveBubble = bubbleRows.contains(index)
+            let aligned = medianHeight > 0 && abs(box.minX - medianMinX) <= max(5, medianHeight * 0.5)
+                && h <= medianHeight * 1.6
+            guard aboveBubble || (box.width <= imageWidth * 0.65 &&
+                (aligned || hasHeader || !timestamps.isEmpty)) else { continue }
             guard let textRange = trimmedRange(line.text.startIndex..<line.text.endIndex, in: line.text) else {
                 continue
             }
             let trimmed = String(line.text[textRange])
-            guard knownNicknames.contains(trimmed) else { continue }
-            guard isValidNicknameCandidate(trimmed) else { continue }
+            guard !trimmed.hasPrefix("@"), !trimmed.hasPrefix("＠"),
+                  isValidNicknameCandidate(trimmed) else { continue }
+
+            let repeated = aligned && confirmed.count >= 2 &&
+                knownNicknames.contains(quoteNameKey(line.text[textRange]))
+            if !aboveBubble && !repeated {
+                let afterTime = timestamps.contains { (0...h * 3).contains(box.minY - $0.maxY) }
+                // A masked mention can push the first visible body word far to the right.
+                let hasBody = lines.contains { body in
+                    let b = body.pixelBox
+                    guard (0.25 * h...2.25 * h).contains(b.minY - box.maxY),
+                          (h * 1.05...h * 2.1).contains(b.height),
+                          b.minX >= box.minX + h * 0.1 else { return false }
+                    return b.minX <= box.minX + h * 1.55 ||
+                        (afterTime && b.minX <= min(imageWidth * 0.35, box.maxX + h * 3))
+                }
+                guard hasBody else { continue }
+            }
 
             usedLineIndices.insert(index)
             results.append(
@@ -418,10 +458,31 @@ extension SensitiveEntityScanner {
         return results
     }
 
+    private static func withOrganizationSuffix(
+        _ sender: ChatLayoutMatch, lines: [ChatOCRLine], usedLineIndices: inout Set<Int>
+    ) -> ChatLayoutMatch {
+        let box = sender.pixelBox
+        for (index, line) in lines.enumerated() {
+            guard !usedLineIndices.contains(index),
+                  abs(line.pixelBox.midY - box.midY) <= box.height * 0.4,
+                  (-box.height * 0.35...box.height * 0.8).contains(line.pixelBox.minX - box.maxX)
+            else { continue }
+            let suffix = line.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard suffix.hasPrefix("@") || suffix.hasPrefix("＠") ||
+                sender.preview.hasSuffix("@") || sender.preview.hasSuffix("＠") else { continue }
+            usedLineIndices.insert(index)
+            return ChatLayoutMatch(
+                pixelBox: box.union(line.pixelBox), preview: sender.preview + suffix,
+                confidence: sender.confidence, sourceLineIndex: sender.sourceLineIndex
+            )
+        }
+        return sender
+    }
+
     // MARK: - Content Filters
 
     private static func isValidNicknameCandidate(_ text: String) -> Bool {
-        guard !text.isEmpty else { return false }
+        guard !text.isEmpty, !text.contains(":"), !text.contains("：") else { return false }
 
         // Keep 1-character nicknames such as "途" — do NOT impose a min-length >= 2 rule.
         if isTimestamp(text) { return false }
@@ -435,7 +496,7 @@ extension SensitiveEntityScanner {
     private static func isTimestamp(_ text: String) -> Bool {
         let patterns: [String] = [
             #"^\d{1,2}:\d{2}(\s*[AaPp][Mm])?$"#,
-            #"^(\d{4}年)?\d{1,2}月\d{1,2}日(\s+\d{1,2}:\d{2})?$"#,
+            #"^(\d{4}\s*年\s*)?\d{1,2}\s*月\s*\d{1,2}\s*日(\s*\d{1,2}:\d{2})?$"#,
             #"^(今天|昨天|前天)(\s+\d{1,2}:\d{2})?$"#,
             #"^(星期[一二三四五六日天]|周[一二三四五六日天])(\s+\d{1,2}:\d{2})?$"#,
             #"^(?i)(yesterday|today)(\s+\d{1,2}:\d{2}(\s*[ap]m)?)?$"#,
@@ -514,7 +575,7 @@ extension SensitiveEntityScanner {
         return lower < upper ? lower..<upper : nil
     }
 
-    private static func proportionalSubBox(
+    static func proportionalSubBox(
         for subRange: Range<String.Index>,
         in fullText: String,
         pixelBox: CGRect

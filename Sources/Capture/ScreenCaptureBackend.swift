@@ -10,7 +10,7 @@ import ImageIO
 /// and `CoreGraphics` in production.
 @MainActor
 internal protocol ScreenCaptureBackend: AnyObject {
-    func checkPermissions() -> PermissionStatus
+    func checkPermissions() async -> PermissionStatus
     func requestScreenRecordingPermission() -> Bool
     func requestAccessibilityPermission(prompt: Bool) -> Bool
 
@@ -64,13 +64,10 @@ internal protocol ScreenCaptureBackend: AnyObject {
     @discardableResult
     func postScrollWheelEvent(at quartzPoint: CGPoint, deltaPixelsX: Int32, deltaPixelsY: Int32) -> Bool
 
-    func scrollingPermissions() async -> PermissionStatus
     func postScrollingEvent(at point: CGPoint, deltaPixelsX: Int32, deltaPixelsY: Int32) async -> Bool
 }
 
 extension ScreenCaptureBackend {
-    func scrollingPermissions() async -> PermissionStatus { checkPermissions() }
-
     func postScrollingEvent(at point: CGPoint, deltaPixelsX: Int32, deltaPixelsY: Int32) async -> Bool {
         guard !Task.isCancelled else { return false }
         if deltaPixelsX == 0 { return postScrollWheelEvent(at: point, deltaPixelsY: deltaPixelsY) }

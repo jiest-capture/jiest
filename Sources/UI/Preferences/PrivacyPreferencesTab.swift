@@ -48,6 +48,25 @@ struct PrivacyPreferencesTab: View {
 
             Divider().opacity(0.5)
 
+            row("privacy.redaction.use_rust_presidio") {
+                VStack(alignment: .leading, spacing: 3) {
+                    Toggle(L10n.tr("preferences.redaction.use_rust_presidio"), isOn: Binding(
+                        get: { preferences.autoRedactionConfig.useRustPresidioKernel },
+                        set: { enabled in viewModel.mutate { $0.autoRedactionConfig.useRustPresidioKernel = enabled } }
+                    ))
+                    Text(L10n.tr("preferences.redaction.use_rust_presidio_hint"))
+                        .font(.system(size: 11))
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+
+            Divider().opacity(0.5)
+
+            chineseAIOptions
+
+            Divider().opacity(0.5)
+
             row("privacy.redaction.mode") {
                 HStack {
                     Text(L10n.tr("preferences.redaction.conceal_mode"))
@@ -80,7 +99,7 @@ struct PrivacyPreferencesTab: View {
                 }
                 .controlSize(.small)
                 Button(L10n.tr("preferences.redaction.action.select_all")) {
-                    viewModel.mutate { $0.autoRedactionConfig.enabledKinds = Set(SensitiveEntityKind.allCases) }
+                    viewModel.mutate { $0.autoRedactionConfig.enabledKinds = Set(SensitiveEntityKind.ruleKinds) }
                 }
                 .controlSize(.small)
                 Button(L10n.tr("preferences.redaction.action.clear")) {
@@ -90,7 +109,7 @@ struct PrivacyPreferencesTab: View {
             }
 
             VStack(alignment: .leading, spacing: 12) {
-                ForEach(SensitiveEntityGroup.allCases, id: \.self) { group in
+                ForEach(SensitiveEntityGroup.allCases.filter { $0 != .chineseAI }, id: \.self) { group in
                     VStack(alignment: .leading, spacing: 6) {
                         Text(group.displayName)
                             .font(.system(size: 11.5, weight: .semibold))
@@ -116,6 +135,46 @@ struct PrivacyPreferencesTab: View {
                         }
                     }
                 }
+            }
+        }
+    }
+
+    private var chineseAIOptions: some View {
+        let bundled = Bundle.main.url(forResource: "model", withExtension: "onnx", subdirectory: "HanLP") != nil
+        let config = Binding(
+            get: { preferences.autoRedactionConfig },
+            set: { value in viewModel.mutate { $0.autoRedactionConfig = value } }
+        )
+        return VStack(alignment: .leading, spacing: 6) {
+            row("privacy.redaction.chinese_ai") {
+                Toggle(isOn: config.useChineseAI) {
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(SensitiveEntityGroup.chineseAI.displayName)
+                        Text(L10n.tr(bundled ? "preferences.redaction.chinese_ai_hint" : "preferences.redaction.chinese_ai_missing"))
+                            .font(.system(size: 11))
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                }
+            }
+            VStack(alignment: .leading, spacing: 6) {
+                chineseAIOption(.chinesePerson, isOn: config.chineseAIPerson)
+                chineseAIOption(.chineseOrganization, isOn: config.chineseAIOrganization)
+                chineseAIOption(.chineseAddress, isOn: config.chineseAIAddress)
+            }
+            .controlSize(.small)
+            .padding(.leading, 20)
+            .disabled(!preferences.autoRedactionConfig.useChineseAI)
+        }
+        .toggleStyle(.switch)
+        .disabled(!bundled)
+    }
+
+    private func chineseAIOption(_ kind: SensitiveEntityKind, isOn: Binding<Bool>) -> some View {
+        row("privacy.redaction.\(kind.rawValue)") {
+            Toggle(isOn: isOn) {
+                Text(kind.displayName).frame(maxWidth: .infinity, alignment: .leading)
             }
         }
     }

@@ -33,6 +33,8 @@
 
 - **矢量画布与命令面板**：非破坏性裁剪与旋转、命令面板快速检索操作（`EditorCommandSurfaces`）、矢量 PDF 导出与 Compare GIF 对比动图生成。
 - **智能工具与脱敏**：智能内容擦除（`SmartEraseEngine`）、主体抠图（`SubjectLiftEngine`）、选区翻译（`SelectionTranslator`）与多规则敏感实体识别（`SensitiveEntityScanner`：API Key、JWT、私钥块、邮箱、手机号、身份证、银行卡、IP、人脸等）。
+- 在 **设置 → 隐私与打码 → 智能隐私脱敏** 打开 **启用本地 Rust Presidio 引擎**，再按类别选择要遮盖的信息。此开关默认关闭，适用于编辑器、快速预览和自动打码。需要自动执行时，另开 **截图后自动打码**。见[识别范围](Rust/presidio-kernel/README.md)。
+- **中文 AI 识别** 默认关闭，姓名、公司及机构、地址可单独启用。推理在本机执行，空闲 60 秒后释放模型。Release 默认不含受限权重。详见[研究版构建与实测](docs/hanlp-benchmark.md)。
 - **色彩与无障碍**：编辑器内 `Tab` 复制悬停像素色、`Shift+Tab` 提取周围最深文字色、`C` 复制选区平均色，实时显示 **WCAG 2.1 / APCA (`Lc`)** 对比度。
 
 ### 3. 本地库索引、云端上传与系统自动化（`Sources/System/`、`Sources/UI/`）
@@ -50,12 +52,19 @@
 
 - **操作系统**：macOS 14.0（Sonoma）或更高版本
 - **开发工具**：Xcode 16.0+（Swift 6 工具链）
+- 编译需要 [Rust](https://rustup.rs/) 1.88+ 和 Cargo。Xcode 自动构建静态库，应用运行时无需安装 Rust。
 - **工程生成**：[XcodeGen](https://github.com/yonaskolb/XcodeGen)（`brew install xcodegen`）
 - **代码签名**：默认配置为本地 Ad-hoc 签名（`CODE_SIGN_IDENTITY="-"`），无需 Apple Developer 付费账号即可直接编译运行。
 
 ### 编译与测试
 
 ```bash
+# 构建双架构 Release 或 DMG 时安装两个目标
+rustup target add aarch64-apple-darwin x86_64-apple-darwin
+
+# 单独测试本地识别内核
+cargo test --locked --manifest-path Rust/presidio-kernel/Cargo.toml
+
 # 生成 Jiest.xcodeproj 并编译 Debug 版本
 ./scripts/build.sh build
 
@@ -89,8 +98,11 @@ open .build/DerivedData/Build/Products/Debug/Jiest.app
 # 签名并安装至 /Applications/Jiest.app（自动探测钥匙串证书，无则回退 ad-hoc）
 ./scripts/install.sh
 
-# 从头清理编译 Apple Silicon (arm64) 与 Intel (x86_64) Release 版本、剥离调试符号并打包为压缩 DMG（默认输出到 .build/dist/）
+# 输入一次 x.y.z 版本号，生成 arm64 和 x86_64 两个 Release 包，输出到 .build/dist/
 ./scripts/package-dmg.sh
+
+# 通过 --version 或环境变量 DMG_VERSION 跳过交互
+./scripts/package-dmg.sh --version 1.2.3
 
 # 仅打包单个架构（arm64、x86_64/x64 或 universal）
 ./scripts/package-dmg.sh --arch x86_64
@@ -98,6 +110,8 @@ open .build/DerivedData/Build/Products/Debug/Jiest.app
 # 附带 Apple 公证（需预先配置 notarytool 钥匙串凭据）
 ./scripts/package-dmg.sh --notarize-profile <keychain-profile>
 ```
+
+版本号仅对本次打包生效，主程序、Helper 和默认 DMG 文件名保持一致。`project.yml` 和通过 `--app` 指定的原应用保持不变。
 
 ### macOS 系统权限说明
 
@@ -124,6 +138,7 @@ open .build/DerivedData/Build/Products/Debug/Jiest.app
 .
 ├── Config/                  # Info.plist、entitlements 权限配置
 ├── Resources/               # Assets.xcassets 与 en / zh-Hans / zh-Hant 本地化资源
+├── Rust/presidio-kernel/    # 本地敏感信息识别、OCR 区域映射、C 接口与测试
 ├── Sources/
 │   ├── App/                 # 应用入口（main.swift、AppDelegate、AppBootstrap）
 │   ├── Core/                # 领域模型、协议契约、偏好存储、L10n 本地化与日志

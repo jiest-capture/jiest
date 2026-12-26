@@ -3,19 +3,24 @@ import XCTest
 
 final class ExtendedSensitiveEntityScannerTests: XCTestCase {
 
-    // MARK: - Default-OFF & Grouping Guarantees
+    // MARK: - Defaults & Grouping Guarantees
 
-    func testDefaultEnabledKindsContainOnlyOriginalThirteenCoreKinds() {
-        let expectedCore: Set<SensitiveEntityKind> = [
+    func testDefaultEnabledKindsContainCoreAndChatKinds() {
+        let expected: Set<SensitiveEntityKind> = [
             .email, .phone, .ipv4, .ipv6, .apiKey, .jwt,
-            .creditCard, .cardSecurityCode, .idCard, .address, .privateKey, .birthday, .face
+            .creditCard, .cardSecurityCode, .idCard, .address, .privateKey, .birthday, .face,
+            .chatNicknames, .chatAvatars, .chatMentions
         ]
-        XCTAssertEqual(AutoRedactionConfig.defaultEnabledKinds, expectedCore)
-        XCTAssertEqual(AutoRedactionConfig().enabledKinds, expectedCore)
-        XCTAssertEqual(SensitiveEntityKind.allCases.count, 32)
+        XCTAssertEqual(AutoRedactionConfig.defaultEnabledKinds, expected)
+        XCTAssertEqual(AutoRedactionConfig().enabledKinds, expected)
+        XCTAssertEqual(SensitiveEntityKind.ruleKinds.count, 32)
+        let aiKinds: Set<SensitiveEntityKind> = [.chinesePerson, .chineseOrganization, .chineseAddress]
+        XCTAssertEqual(Set(SensitiveEntityGroup.chineseAI.kinds), aiKinds)
+        XCTAssertTrue(aiKinds.isDisjoint(with: SensitiveEntityKind.ruleKinds))
+        XCTAssertEqual(Set(SensitiveEntityKind.ruleKinds).union(aiKinds), Set(SensitiveEntityKind.allCases))
 
-        let optInKinds = Set(SensitiveEntityKind.allCases).subtracting(expectedCore)
-        XCTAssertEqual(optInKinds.count, 19)
+        let optInKinds = Set(SensitiveEntityKind.allCases).subtracting(expected)
+        XCTAssertEqual(optInKinds.subtracting(aiKinds).count, 16)
         for kind in optInKinds {
             XCTAssertFalse(kind.isEnabledByDefault, "\(kind.rawValue) must default OFF")
             XCTAssertNotEqual(kind.group, .core, "\(kind.rawValue) must not be in .core group")
@@ -26,6 +31,43 @@ final class ExtendedSensitiveEntityScannerTests: XCTestCase {
         let grouped = SensitiveEntityGroup.allCases.flatMap(\.kinds)
         XCTAssertEqual(grouped.count, SensitiveEntityKind.allCases.count)
         XCTAssertEqual(Set(grouped), Set(SensitiveEntityKind.allCases))
+    }
+
+    func testVillageNamesEndingInChineseNumeralsAndGroupNumbers() {
+        for address in ["石桥三村九组", "红叶十村第二组", "柳榆二村十一组", "一村二组"] {
+            let text = "住址：\(address)；状态：已保存"
+            XCTAssertEqual(SensitiveEntityScanner.addressRanges(in: text).map { String(text[$0]) }, [address])
+        }
+    }
+
+    func testAddressRuleCompletesIndustrialAndWrappedSuffixesWithoutAI() {
+        let addresses = [
+            "安徽省芜湖市鸠江区澄江路58号明湾工业园Ｃ２号厂房（四层）",
+            "浙江省嘉兴市秀洲区万润路29号云竹产业园厂房编号A-05（3层）",
+            "江苏省南通市崇川区青荷路38号\n春景苑7幢2单\n元1405室",
+            "福建省泉州市丰泽区珊瑚街12号\r\n静澜公寓五栋\r\n一单元612室"
+        ]
+        for address in addresses {
+            let text = "📦 收件地址：\(address)\n联系人：邹夏"
+            let hits = SensitiveEntityScanner.matchTextEntities(in: text, enabledKinds: [.address])
+            XCTAssertEqual(hits.map(\.match), [address])
+            let (masked, count) = SensitiveEntityScanner.maskAddresses(in: text)
+            XCTAssertEqual(count, 1)
+            XCTAssertEqual(masked, "📦 收件地址：[REDACTED_ADDRESS]\n联系人：邹夏")
+        }
+    }
+
+    func testIndependentAddressesAndFormFieldBoundaries() {
+        let first = "上海市长宁区青云街十八号"
+        let second = "天津市南开区清风路5号"
+        let text = "\(first)\n\(second)\n订单号：1637842"
+        XCTAssertEqual(SensitiveEntityScanner.addressRanges(in: text).map { String(text[$0]) }, [first, second])
+        for input in [
+            "", "   \n", "地址：", "请选择省市区后填写街道", "第十六单元测试 第8组操作",
+            "工号 1 组号 2", "街道办事处 综合科项目组", "请确认订单号和批次号"
+        ] {
+            XCTAssertTrue(SensitiveEntityScanner.addressRanges(in: input).isEmpty, input)
+        }
     }
 
     // MARK: - sk-xxxx Key Detection

@@ -8,6 +8,8 @@ DERIVED_DATA="${DERIVED_DATA:-$ROOT_DIR/.build/DerivedDataRelease}"
 OUT_DIR="${OUT_DIR:-$ROOT_DIR/.build/dist}"
 VOLUME_NAME="${VOLUME_NAME:-$APP_NAME}"
 ARCH="${ARCH:-all}"
+DMG_VERSION="${DMG_VERSION:-}"
+JIEST_HANLP_VARIANT="${JIEST_HANLP_VARIANT:-none}"
 
 APP_PATH=""
 OUTPUT_DMG=""
@@ -24,13 +26,19 @@ usage() {
 Usage: $(basename "$0") [options]
 
 Default behavior:
-  1. Clean build from scratch for both Apple Silicon (arm64) and Intel (x86_64) (Release)
+  1. Prompt once for a release version, then clean build for Apple Silicon and Intel (Release)
   2. Strip debug symbols (no debugging info / no dSYM)
   3. Sign and package each architecture into a compressed UDZO .dmg:
        $OUT_DIR/${APP_NAME}-<version>-arm64.dmg
        $OUT_DIR/${APP_NAME}-<version>-x86_64.dmg
 
+Research builds:
+  JIEST_HANLP_VARIANT=none    Exclude HanLP weights and ONNX Runtime (default)
+  JIEST_HANLP_VARIANT=int8    Embed the local INT8 model for research/teaching
+  JIEST_HANLP_VARIANT=fp32    Embed the local FP32 model for research/teaching
+
 Options:
+  --version <x.y.z>           Set the app, helper and DMG version without prompting (env: DMG_VERSION)
   --arch <target>             Target architecture: all (default: arm64 + x86_64),
                               arm64, x86_64 (aliases: x64, intel), or universal
   --app <path>                Use existing .app bundle (implies --skip-build)
@@ -83,6 +91,11 @@ ensure_xcode_developer_dir() {
 
 while [ $# -gt 0 ]; do
   case "$1" in
+    --version)
+      [ -n "${2:-}" ] || { echo "Error: --version requires a version such as 1.2.3." >&2; exit 2; }
+      DMG_VERSION="$2"
+      shift 2
+      ;;
     --arch)
       [ $# -ge 2 ] || { echo "Error: --arch requires a target (all|arm64|x86_64|universal)." >&2; exit 2; }
       ARCH="$2"
@@ -162,6 +175,14 @@ done
 
 ARCH="$(normalize_arch "$ARCH")"
 
+case "$JIEST_HANLP_VARIANT" in
+  none) ;;
+  int8|fp32)
+    echo "HanLP $JIEST_HANLP_VARIANT 权重仅供研究或教学。商业分发前需另行取得授权。" >&2
+    ;;
+  *) echo "Error: JIEST_HANLP_VARIANT must be none, int8 or fp32." >&2; exit 2 ;;
+esac
+
 command -v hdiutil >/dev/null 2>&1 || { echo "Error: hdiutil not found (macOS required)." >&2; exit 1; }
 
 TARGET_ARCHS=()
@@ -183,6 +204,24 @@ if [ "${#TARGET_ARCHS[@]}" -gt 1 ] && [ -n "$OUTPUT_DMG" ]; then
   echo "Use --out-dir <dir> instead, or pass --arch arm64 / --arch x86_64 / --arch universal." >&2
   exit 2
 fi
+
+version_pattern='^[0-9]+\.[0-9]+\.[0-9]+$'
+if [ -n "$DMG_VERSION" ] && ! [[ "$DMG_VERSION" =~ $version_pattern ]]; then
+  echo "Error: Invalid version '$DMG_VERSION'. Expected x.y.z, e.g. 1.2.3." >&2
+  exit 2
+fi
+while [ -z "$DMG_VERSION" ]; do
+  printf '请输入本次打包版本号（例如 1.2.3）：' >&2
+  if ! read -r DMG_VERSION && [ -z "$DMG_VERSION" ]; then
+    echo "No version supplied. Use --version x.y.z or DMG_VERSION for unattended builds." >&2
+    exit 2
+  fi
+  if ! [[ "$DMG_VERSION" =~ $version_pattern ]]; then
+    echo "版本号格式错误，请输入三段数字，例如 1.2.3。" >&2
+    DMG_VERSION=""
+  fi
+done
+echo "==> Packaging $APP_NAME $DMG_VERSION"
 
 CURRENT_WORK_DIR=""
 CURRENT_MOUNT_DEV=""
@@ -240,6 +279,10 @@ verify_bundle_archs() {
   esac
 
   local binaries=("$app_bundle/Contents/MacOS/$APP_NAME")
+  if [ "$JIEST_HANLP_VARIANT" != none ]; then
+    binaries+=("$app_bundle/Contents/Frameworks/libonnxruntime.dylib")
+    binaries+=("$app_bundle/Contents/Helpers/jiest-ner")
+  fi
   local helper_bin="$app_bundle/Contents/Helpers/JiestHelper.app/Contents/MacOS/JiestHelper"
   if [ -f "$helper_bin" ]; then
     binaries+=("$helper_bin")
@@ -281,6 +324,8 @@ build_for_arch() {
     -configuration "$CONFIGURATION"
     -derivedDataPath "$arch_derived_data"
     "ARCHS=$xcode_archs"
+    "MARKETING_VERSION=$DMG_VERSION"
+    "JIEST_HANLP_VARIANT=$JIEST_HANLP_VARIANT"
     ONLY_ACTIVE_ARCH=NO
   )
 
@@ -305,6 +350,23 @@ build_for_arch() {
   xcodebuild "${build_args[@]}"
 }
 
+set_staged_version() {
+  local bundle="$1" plist="$1/Contents/Info.plist"
+  local actual
+  actual="$(plutil -extract CFBundleShortVersionString raw "$plist")"
+  if [ "$actual" != "$DMG_VERSION" ]; then
+    if [ "$SKIP_BUILD" -eq 0 ]; then
+      echo "Error: $bundle was built as $actual, expected $DMG_VERSION." >&2
+      exit 1
+    fi
+    if [ "$SKIP_SIGN" -eq 1 ] && codesign -d "$bundle" 2>/dev/null; then
+      echo "Error: Changing signed bundle $bundle from $actual to $DMG_VERSION requires re-signing. Remove --skip-sign." >&2
+      exit 2
+    fi
+    plutil -replace CFBundleShortVersionString -string "$DMG_VERSION" "$plist"
+  fi
+}
+
 SUMMARY_LINES=()
 
 package_single_target() {
@@ -326,29 +388,19 @@ package_single_target() {
     exit 1
   fi
 
-  if [ "$target_arch" != "custom" ]; then
-    verify_bundle_archs "$current_app_path" "$target_arch"
-  fi
-
-  # Read version from Info.plist
-  local info_plist="$current_app_path/Contents/Info.plist"
-  local version=""
-  if [ -f "$info_plist" ]; then
-    version="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$info_plist" 2>/dev/null || true)"
-  fi
-  version="${version:-0.0.0}"
-
+  "$ROOT_DIR/scripts/hanlp/package-model.sh" --verify-bundle "$current_app_path" "$JIEST_HANLP_VARIANT"
   local arch_suffix="$target_arch"
   if [ "$target_arch" = "custom" ]; then
     arch_suffix="$(detect_bundle_arch_label "$current_app_path")"
   fi
+  verify_bundle_archs "$current_app_path" "$arch_suffix"
 
   if [ -z "$current_output_dmg" ]; then
     mkdir -p "$OUT_DIR"
     if [ -n "$arch_suffix" ]; then
-      current_output_dmg="$OUT_DIR/${APP_NAME}-${version}-${arch_suffix}.dmg"
+      current_output_dmg="$OUT_DIR/${APP_NAME}-${DMG_VERSION}-${arch_suffix}.dmg"
     else
-      current_output_dmg="$OUT_DIR/${APP_NAME}-${version}.dmg"
+      current_output_dmg="$OUT_DIR/${APP_NAME}-${DMG_VERSION}.dmg"
     fi
   else
     mkdir -p "$(dirname "$current_output_dmg")"
@@ -363,6 +415,12 @@ package_single_target() {
   local staged_app="$staging_dir/${APP_NAME}.app"
   echo "==> Staging ${APP_NAME}.app (${arch_suffix:-custom})..."
   ditto "$current_app_path" "$staged_app"
+  # A reused app may already be installed. Only edit the staging copy before signing.
+  set_staged_version "$staged_app"
+  local staged_helper="$staged_app/Contents/Helpers/JiestHelper.app"
+  if [ -d "$staged_helper" ]; then
+    set_staged_version "$staged_helper"
+  fi
   ln -s /Applications "$staging_dir/Applications"
 
   # Sign staged app using scripts/install.sh (keeps signing logic consistent)

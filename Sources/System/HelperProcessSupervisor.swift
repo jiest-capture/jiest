@@ -10,6 +10,7 @@ public final class HelperProcessSupervisor: @unchecked Sendable {
 
     private let lifecycleLock = NSLock()
     private let socketPath: String
+    private var isShuttingDown = false
     private var launchedHelperPID: pid_t?
     private var cachedStatus = PermissionStatus(screenRecordingGranted: false, accessibilityGranted: false)
 
@@ -189,6 +190,12 @@ public final class HelperProcessSupervisor: @unchecked Sendable {
         }.value
     }
 
+    func shutdown() {
+        // A queued warmup or IPC retry must not relaunch the helper during app exit.
+        lifecycleLock.withLock { isShuttingDown = true }
+        terminateHelper()
+    }
+
     public func terminateHelper() {
         guard !Self.isUnitTestHost else { return }
         lifecycleLock.lock()
@@ -232,6 +239,7 @@ public final class HelperProcessSupervisor: @unchecked Sendable {
     private func launchHelperIfNeeded() -> Bool {
         lifecycleLock.lock()
         defer { lifecycleLock.unlock() }
+        guard !isShuttingDown else { return false }
 
         if let status = pingRaw(timeoutSeconds: 0.35) {
             cachedStatus = PermissionStatus(
@@ -430,7 +438,8 @@ public final class HelperProcessSupervisor: @unchecked Sendable {
     // MARK: - High-Level Typed IPC APIs
 
     public func checkPermissionsSync() -> PermissionStatus {
-        guard ensureRunning(),
+        // sendSync already launches on a missing connection. A separate ping repeats both checks.
+        guard isHelperAvailable,
               let resp = sendSync(.checkPermissions, timeoutSeconds: 1.5),
               resp.ok,
               case .permissions(let dto) = resp.payload else {

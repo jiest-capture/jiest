@@ -30,7 +30,7 @@ extension SensitiveEntityScanner {
 
         let minSide = max(12, Int((Double(dw) * 0.015).rounded()))
         let maxSide = max(minSide + 4, Int((Double(dw) * 0.14).rounded()))
-        let minComponentArea = max(1, (minSide * minSide) / 3)
+        let minComponentArea = max(4, (minSide * minSide) / 32)
 
         let components = extractConnectedComponents(
             mask: foreground,
@@ -42,16 +42,25 @@ extension SensitiveEntityScanner {
         var leftCandidates: [AvatarCandidate] = []
         var rightCandidates: [AvatarCandidate] = []
 
-        for comp in components {
-            let bw = comp.maxX - comp.minX + 1
-            let bh = comp.maxY - comp.minY + 1
-
-            guard bw >= minSide, bh >= minSide, bw <= maxSide, bh <= maxSide else {
-                continue
+        let squares = components.filter {
+            (minSide...maxSide).contains($0.height) && abs($0.width - $0.height) <= max(2, $0.height / 10)
+                && $0.area * 100 >= $0.width * $0.height * 58
+        }
+        for var comp in components {
+            let bh = comp.height
+            guard (minSide...maxSide).contains(bh) else { continue }
+            if comp.width > bh * 3 / 2 {
+                guard let avatar = splitJoinedAvatar(comp, references: squares, mask: foreground, width: dw)
+                else { continue }
+                comp = avatar
             }
+            let bw = comp.width
+            guard (minSide...maxSide).contains(bw) else { continue }
 
             let aspect = Double(bw) / Double(bh)
-            guard aspect >= 0.72, aspect <= 1.38 else {
+            // Only an image boundary can truncate the outer side of an avatar.
+            let touchesSide = comp.minX == 0 || comp.maxX == dw - 1
+            guard aspect >= (touchesSide ? 0.45 : 0.72), aspect <= 1.38 else {
                 continue
             }
 
@@ -100,7 +109,8 @@ extension SensitiveEntityScanner {
 
             // Reject flat/short WeChat-style outgoing green bubbles on the right side
             // (e.g. "OK", "1", "好") while preserving pastel-green left avatars
-            if side == .right && stats.outgoingGreenFraction >= 0.55 && stats.colorStd < 38.0 && stats.edgeDensity < 0.25 {
+            if side == .right && stats.outgoingGreenFraction >= 0.55 && stats.edgeDensity < 0.25
+                && (stats.colorStd < 38.0 || stats.edgeDensity < 0.12) {
                 continue
             }
 
@@ -145,7 +155,9 @@ extension SensitiveEntityScanner {
             imageWidth: dw
         )
 
-        let merged = deduplicateAvatarCandidates(acceptedLeft + acceptedRight, iouThreshold: 0.35)
+        let references = acceptedLeft + acceptedRight
+        let logos = fragmentedAvatars(components, references: references, in: buffer)
+        let merged = deduplicateAvatarCandidates(references + logos, iouThreshold: 0.35)
         let sorted = merged.sorted { lhs, rhs in
             if abs(lhs.minY - rhs.minY) > 6 {
                 return lhs.minY < rhs.minY
@@ -155,7 +167,7 @@ extension SensitiveEntityScanner {
 
         let scaleX = Double(origWidth) / Double(dw)
         let scaleY = Double(origHeight) / Double(dh)
-        let padding: Double = 2.0
+        let padding = max(2.0, max(scaleX, scaleY))
 
         return sorted.map { candidate in
             let rawX = Double(candidate.minX) * scaleX - padding
@@ -221,7 +233,8 @@ extension SensitiveEntityScanner {
                     return false
                 }
 
-                context.interpolationQuality = .medium
+                // Blending across narrow gaps joins avatars to labels and turns text into solid boxes.
+                context.interpolationQuality = .none
                 context.setFillColor(red: 0, green: 0, blue: 0, alpha: 1)
                 context.fill(CGRect(x: 0, y: 0, width: dstW, height: dstH))
                 context.draw(image, in: CGRect(x: 0, y: 0, width: dstW, height: dstH))
@@ -245,6 +258,8 @@ extension SensitiveEntityScanner {
         var maxX: Int
         var maxY: Int
         var area: Int
+        var width: Int { maxX - minX + 1 }
+        var height: Int { maxY - minY + 1 }
     }
 
     private struct BoxAppearance {
@@ -512,6 +527,90 @@ extension SensitiveEntityScanner {
 
     // MARK: - Appearance & Scoring
 
+    // Transparent logos can consist entirely of disconnected colored strokes.
+    private static func fragmentedAvatars(
+        _ components: [ComponentBounds], references: [AvatarCandidate], in raster: ChatVisualRaster
+    ) -> [AvatarCandidate] {
+        let w = raster.width
+        let gap = max(4, w / 45)
+        var groups: [(rect: CGRect, area: Int, count: Int, tallest: Int)] = []
+        for piece in components {
+            guard piece.maxX < w / 5 || piece.minX >= w * 4 / 5,
+                  piece.height <= w / 25, piece.width <= w / 7,
+                  piece.area * 2 >= piece.width * piece.height else { continue }
+            let x = (piece.minX + piece.maxX) / 2
+            let y = (piece.minY + piece.maxY) / 2
+            let i = (y * w + x) * 4
+            let r = raster.pixels[i], g = raster.pixels[i + 1], b = raster.pixels[i + 2]
+            guard max(r, g, b) - min(r, g, b) >= 48 else { continue }
+            let rect = CGRect(x: piece.minX, y: piece.minY, width: piece.width, height: piece.height)
+            let nearby = rect.insetBy(dx: -CGFloat(gap), dy: -CGFloat(gap))
+            if let j = groups.lastIndex(where: { $0.rect.intersects(nearby) }) {
+                groups[j].rect = groups[j].rect.union(rect)
+                groups[j].area += piece.area
+                groups[j].count += 1
+                groups[j].tallest = max(groups[j].tallest, piece.height)
+            } else {
+                groups.append((rect, piece.area, 1, piece.height))
+            }
+        }
+        return groups.compactMap { group in
+            let rect = group.rect
+            let extent = Int(max(rect.width, rect.height))
+            let fill = Double(group.area) / (rect.width * rect.height)
+            guard group.count >= 3, extent >= max(12, w / 40), extent <= w / 5,
+                  rect.height >= CGFloat(group.tallest * 3),
+                  (0.6...1.6).contains(rect.width / rect.height), (0.15...0.8).contains(fill) else { return nil }
+            let side: AvatarSide = rect.midX < CGFloat(w) / 2 ? .left : .right
+            let anchor = references.first {
+                $0.side == side && abs($0.rect.midX - rect.midX) <= $0.rect.width / 5
+                    && abs($0.height - extent) <= $0.height / 3
+            }
+            let clipped = rect.minX == 0 || rect.maxX == CGFloat(w)
+            guard anchor != nil || (group.count >= 4 && (clipped || extent <= w / 8)) else { return nil }
+            let size = max(extent, anchor?.height ?? (clipped ? extent * 5 / 4 : extent))
+            let x = anchor?.rect.minX ?? (rect.midX - CGFloat(size) / 2)
+            let y = rect.midY - CGFloat(size) / 2
+            let box = CGRect(x: x, y: y, width: CGFloat(size), height: CGFloat(size)).union(rect).integral
+                .intersection(CGRect(x: 0, y: 0, width: w, height: raster.height))
+            let stats = computeBoxAppearance(in: raster, minX: Int(box.minX), minY: Int(box.minY),
+                                            width: Int(box.width), height: Int(box.height))
+            return AvatarCandidate(
+                minX: Int(box.minX), minY: Int(box.minY), width: Int(box.width), height: Int(box.height),
+                side: side, aspect: box.width / box.height, fillRatio: fill, stats: stats,
+                normMinX: box.minX / CGFloat(w), normMaxX: box.maxX / CGFloat(w),
+                confidence: anchor == nil ? 0.8 : 0.9
+            )
+        }
+    }
+
+    // A downscaled label can touch an avatar. Split only at an established column
+    // boundary where foreground coverage drops, never through a solid media card.
+    private static func splitJoinedAvatar(
+        _ block: ComponentBounds, references: [ComponentBounds], mask: [UInt8], width: Int
+    ) -> ComponentBounds? {
+        let side = block.height
+        let left = block.minX <= width * 18 / 100
+        guard left || block.maxX >= width * 82 / 100 else { return nil }
+        let tolerance = max(2, side / 10)
+        guard references.contains(where: { other in
+            let delta = left ? other.minX - block.minX : other.maxX - block.maxX
+            return abs(delta) <= tolerance && abs(other.height - side) <= tolerance
+        }) else { return nil }
+
+        let x = left ? block.minX : block.maxX - side + 1
+        let edge = left ? x + side : x - 1
+        var area = 0
+        var outside = 0
+        for y in block.minY...block.maxY {
+            let row = y * width
+            for col in x..<(x + side) { area += Int(mask[row + col]) }
+            outside += Int(mask[row + edge])
+        }
+        guard outside * 3 < side * 2 else { return nil }
+        return ComponentBounds(minX: x, minY: block.minY, maxX: x + side - 1, maxY: block.maxY, area: area)
+    }
+
     private static func computeBoxAppearance(
         in raster: ChatVisualRaster,
         minX: Int,
@@ -727,6 +826,17 @@ extension SensitiveEntityScanner {
             }
         }
 
+        // A square message beside an established avatar column can be an emoji bubble.
+        if let outer = accepted.first {
+            let column = accepted.filter { abs($0.minX - outer.minX) < outer.width / 3 }
+            guard column.count >= 2 else { return accepted }
+            accepted.removeAll { candidate in
+                let inward = side == .left ? candidate.minX > outer.maxX : candidate.maxX < outer.minX
+                return inward && (candidate.height * 2 < outer.height || column.contains {
+                    $0.minY < candidate.maxY && candidate.minY < $0.maxY
+                })
+            }
+        }
         return accepted
     }
 
@@ -736,7 +846,8 @@ extension SensitiveEntityScanner {
     }
 
     private static func isStrongSoloAvatar(_ candidate: AvatarCandidate) -> Bool {
-        let squareEnough = candidate.aspect >= 0.85 && candidate.aspect <= 1.18
+        let touchesSide = candidate.normMinX == 0 || candidate.normMaxX == 1
+        let squareEnough = candidate.aspect >= (touchesSide ? 0.60 : 0.85) && candidate.aspect <= 1.18
         let solidFill = candidate.fillRatio >= 0.72
         let richTexture = candidate.stats.lumStd >= 18.0 || candidate.stats.colorStd >= 16.0
         let inOuterGutter = (candidate.side == .left && candidate.normMinX <= 0.14)

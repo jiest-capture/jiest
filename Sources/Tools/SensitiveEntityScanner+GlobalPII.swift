@@ -223,6 +223,7 @@ extension SensitiveEntityScanner {
         }
 
         let labeledAccountPatterns: [String] = [
+            #"(?:微信号|微信號|WeChat(?: ID)?)[：: \t]+([A-Za-z][A-Za-z0-9_-]{5,19})(?![A-Za-z0-9_-])"#,
             #"(?:QQ|QQ号)[：:\s]+([1-9]\d{4,10})\b"#,
             #"(?:UID|B站UID|User ID)[：:\s]+(\d{5,14})\b"#
         ]
@@ -414,7 +415,7 @@ extension SensitiveEntityScanner {
         case "F", "G":
             table = Array("XWUTRQPNMLK")
         case "M":
-            table = Array("KLJNPQRTUWX")
+            table = Array("XWUTRQPNJLK")
         default:
             return false
         }

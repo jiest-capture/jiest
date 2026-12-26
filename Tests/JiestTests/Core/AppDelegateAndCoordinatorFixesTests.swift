@@ -658,6 +658,7 @@ private final class PrivacyScannerSpy: OCRServicing {
     var recognized: [CGImage] = []
     var receivedPatterns: [[String]] = []
     var receivedKeywords: [[String]] = []
+    var receivedPresidioFlags: [Bool] = []
 
     func detectSensitiveRegions(
         in image: CGImage, config: AutoRedactionConfig, primaryLanguage: String
@@ -674,6 +675,7 @@ private final class PrivacyScannerSpy: OCRServicing {
         inspected.append(image)
         receivedPatterns.append(customRegexPatterns)
         receivedKeywords.append(customKeywords)
+        receivedPresidioFlags.append(config.useRustPresidioKernel)
         if let failure { throw failure }
         return regions
     }
@@ -835,6 +837,7 @@ extension AppDelegateAndCoordinatorFixesTests {
         let keywords = ["Project, Orion", "内部"]
         store.update {
             $0.autoRedactionConfig.autoRedactOnCapture = true
+            $0.autoRedactionConfig.useRustPresidioKernel = true
         }
         let vault = RedactionRulesVault(
             vaultFileURL: tempDir.appendingPathComponent("custom-redaction.vault"),
@@ -883,6 +886,7 @@ extension AppDelegateAndCoordinatorFixesTests {
         let patterns = [#"(?i)Order-\d+"#]
         XCTAssertEqual(scanner.receivedPatterns, Array(repeating: patterns, count: 3))
         XCTAssertEqual(scanner.receivedKeywords, Array(repeating: keywords, count: 3))
+        XCTAssertEqual(scanner.receivedPresidioFlags, [true, true, true])
         XCTAssertEqual(vm.selectedRedactionRegions.first?.kind, .apiKey)
 
         _ = await vault.saveEditedPayload(
@@ -902,13 +906,17 @@ extension AppDelegateAndCoordinatorFixesTests {
         XCTAssertEqual(scanner.receivedPatterns.last, [#"Order-\d+"#])
         XCTAssertEqual(scanner.receivedKeywords.last, ["New"])
 
+        store.update { $0.autoRedactionConfig.useRustPresidioKernel = false }
+        try await waitForResult { scanner.inspected.count == 6 && !vm.isScanningRedaction }
+        XCTAssertEqual(scanner.receivedPresidioFlags.last, false)
+
         vm.toggleAutoRedactPopover()
         _ = await vault.saveEditedPayload(
             RedactionRulesPayload(customRedactionRules: initialRules, customSensitiveKeywords: []),
             preferencesStore: store
         )
         try await waitForResult { vm.selectedRedactionRegions.isEmpty && !vm.isScanningRedaction }
-        XCTAssertEqual(scanner.inspected.count, 5)
+        XCTAssertEqual(scanner.inspected.count, 6)
     }
 
     private func assertUndoableMasks(

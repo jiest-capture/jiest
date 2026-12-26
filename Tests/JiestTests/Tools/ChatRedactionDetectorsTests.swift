@@ -165,22 +165,94 @@ final class ChatRedactionDetectorsTests: XCTestCase {
         return (image, leftAvatars, rightAvatars, mediaCardTopLeft)
     }
 
-    // MARK: - 1. Default-OFF Gating
+    // MARK: - 1. Defaults and migration
 
-    func testChatRedactionKindsAreDisabledByDefault() {
+    func testChatRedactionKindsAreEnabledByDefaultAndCanBeDisabled() {
         let defaults = AutoRedactionConfig.defaultEnabledKinds
-        XCTAssertFalse(defaults.contains(.chatNicknames))
-        XCTAssertFalse(defaults.contains(.chatAvatars))
-        XCTAssertFalse(defaults.contains(.chatMentions))
-
-        let results = matches(in: makeChatTextFixture(), enabledKinds: defaults)
         let chatKinds: Set<SensitiveEntityKind> = [.chatNicknames, .chatAvatars, .chatMentions]
-        let chatMatches = results.filter { chatKinds.contains($0.kind) }
+        XCTAssertTrue(defaults.isSuperset(of: chatKinds))
 
-        XCTAssertTrue(
-            chatMatches.isEmpty,
-            "Expected no chat redaction matches under default config, got: \(chatMatches)"
+        let text = makeChatTextFixture()
+        let hits = matches(in: text, enabledKinds: defaults)
+        XCTAssertTrue(hits.contains { $0.kind == .chatNicknames })
+        XCTAssertTrue(hits.contains { $0.kind == .chatMentions })
+        let disabled = matches(in: text, enabledKinds: defaults.subtracting(chatKinds))
+        XCTAssertFalse(disabled.contains { chatKinds.contains($0.kind) })
+    }
+
+    func testLegacyDefaultsGainChatKindsOnceWithoutChangingIndividualSelections() throws {
+        func migrate(_ kinds: Set<SensitiveEntityKind>) throws -> AutoRedactionConfig {
+            let data = try JSONSerialization.data(withJSONObject: [
+                "kindSchema": 3, "enabledKinds": kinds.map(\.rawValue), "autoRedactOnCapture": true
+            ])
+            return try JSONDecoder().decode(AutoRedactionConfig.self, from: data)
+        }
+        let core = Set(SensitiveEntityGroup.core.kinds)
+        for original in [core, core.union([.officialSeals, .qrAndBarcode])] {
+            var upgraded = try migrate(original)
+            XCTAssertTrue(upgraded.autoRedactOnCapture)
+            XCTAssertEqual(upgraded.enabledKinds, original.union([.chatNicknames, .chatAvatars, .chatMentions]))
+            upgraded.enabledKinds = original
+            let saved = try JSONEncoder().encode(upgraded)
+            XCTAssertEqual(try JSONDecoder().decode(AutoRedactionConfig.self, from: saved), upgraded)
+        }
+        for selected in [core.union([.chatAvatars]), [.email], []] {
+            XCTAssertEqual(try migrate(selected).enabledKinds, selected)
+        }
+    }
+
+    func testImageScanRespectsIndependentChatSelectionsAndKeepsEdgeMasksOnCanvas() throws {
+        let left = CGRect(x: 30, y: 75, width: 88, height: 88)
+        let right = CGRect(x: 932, y: 295, width: 68, height: 88)
+        let blue = BSColor(red: 0.15, green: 0.48, blue: 0.85)
+        let gold = BSColor(red: 0.98, green: 0.75, blue: 0.21)
+        let image = ToolsTestFixtures.makeCoreTextImage(
+            width: 1000, height: 500, lines: [
+                ("Nova.Lee", CGPoint(x: 140, y: 79), 27, .black),
+                ("@Taylor", CGPoint(x: 164, y: 154), 32, .black),
+                ("Received", CGPoint(x: 700, y: 315), 32, .black),
+                ("Nova.Lee  Please confirm", CGPoint(x: 476, y: 395), 26, .black)
+            ],
+            coloredRects: [left, right].flatMap { [($0, blue), ($0.insetBy(dx: 16, dy: 16), gold)] }
         )
+        func scan(_ kinds: Set<SensitiveEntityKind>) throws -> [SensitiveRegion] {
+            try SensitiveEntityScanner.scan(
+                in: image, config: AutoRedactionConfig(enabledKinds: kinds), primaryLanguage: "en-US"
+            )
+        }
+        let names = try scan([.chatNicknames])
+        XCTAssertTrue(names.allSatisfy { $0.kind == .chatNicknames })
+        XCTAssertTrue(names.contains { $0.imageBoundingBox.contains(CGPoint(x: 193, y: 95)) })
+        XCTAssertTrue(names.contains { $0.imageBoundingBox.contains(CGPoint(x: 523, y: 410)) })
+        XCTAssertFalse(names.contains { $0.imageBoundingBox.contains(CGPoint(x: 685, y: 410)) })
+        let mentions = try scan([.chatMentions])
+        XCTAssertEqual(mentions.map(\.kind), [.chatMentions])
+        XCTAssertTrue(try XCTUnwrap(mentions.first).imageBoundingBox.contains(CGPoint(x: 209, y: 171)))
+        XCTAssertTrue(try scan([.email]).isEmpty)
+
+        let regions = try scan(AutoRedactionConfig.defaultEnabledKinds)
+        XCTAssertEqual(regions.filter { $0.kind == .chatAvatars }.count, 2)
+        let processing = CoreImageProcessingService()
+        let renderer = CanvasRenderer(
+            imageProcessing: processing, imageEncoding: MultiFormatImageEncodingService(imageProcessing: processing)
+        )
+        let output = try RedactionSnapshot.renderMasks(
+            regions, on: ScreenshotDocument(baseImage: image, scaleFactor: 2), config: .init(), renderer: renderer
+        ).image
+        XCTAssertEqual(output.width, image.width)
+        XCTAssertEqual(output.height, image.height)
+        for box in [left, right] {
+            XCTAssertGreaterThan(ToolsTestFixtures.meanAbsoluteError(between: image, and: output, in: box), 5)
+        }
+    }
+
+    func testFormFieldsAndWindowTitlesAreNotChatSenders() throws {
+        let image = ToolsTestFixtures.makeCoreTextImage(width: 800, height: 380, lines: [
+            ("Inbox (15)", CGPoint(x: 32, y: 24), 31, .black),
+            ("Shipping: Express", CGPoint(x: 70, y: 143), 32, .black)
+        ])
+        let regions = try SensitiveEntityScanner.scan(in: image, config: .init(), primaryLanguage: "en-US")
+        XCTAssertTrue(regions.filter { SensitiveEntityKind.chatKinds.contains($0.kind) }.isEmpty)
     }
 
     // MARK: - 2. Message-Body @ Mentions

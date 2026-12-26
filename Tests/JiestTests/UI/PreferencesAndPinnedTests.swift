@@ -202,6 +202,80 @@ final class PreferencesAndPinnedTests: XCTestCase {
         )
     }
 
+    func testPresidioTogglePersistsIndependentlyOfAutomaticRedactionAndCategories() {
+        let vm = makePrivacyViewModel()
+        var expected = AutoRedactionConfig(enabledKinds: [.email, .httpSessionHeaders], concealMode: .blur)
+        vm.mutate { $0.autoRedactionConfig = expected }
+        XCTAssertFalse(vm.preferences.autoRedactionConfig.useRustPresidioKernel)
+
+        vm.mutate { $0.autoRedactionConfig.useRustPresidioKernel = true }
+        expected.useRustPresidioKernel = true
+        XCTAssertEqual(PreferencesStore(userDefaults: defaults).preferences.autoRedactionConfig, expected)
+
+        vm.mutate {
+            $0.autoRedactionConfig.autoRedactOnCapture = true
+            $0.autoRedactionConfig.enabledKinds.remove(.email)
+        }
+        XCTAssertTrue(vm.preferences.autoRedactionConfig.useRustPresidioKernel)
+        vm.mutate { $0.autoRedactionConfig.useRustPresidioKernel = false }
+        expected = AutoRedactionConfig(autoRedactOnCapture: true, enabledKinds: [.httpSessionHeaders], concealMode: .blur)
+        XCTAssertEqual(PreferencesStore(userDefaults: defaults).preferences.autoRedactionConfig, expected)
+    }
+
+    func testChineseAIMigratesWithoutChangingExistingRuleSelection() throws {
+        let old = Data(#"{"kindSchema":3,"enabledKinds":["phone"],"useRustPresidioKernel":true}"#.utf8)
+        var config = try JSONDecoder().decode(AutoRedactionConfig.self, from: old)
+        XCTAssertEqual(config, AutoRedactionConfig(useRustPresidioKernel: true, enabledKinds: [.phone]))
+        XCTAssertFalse(config.useChineseAI)
+        XCTAssertEqual(config.chineseAIMask, 0)
+        config.useChineseAI = true
+        XCTAssertEqual(config.chineseAIMask, 7)
+    }
+
+    func testChineseAIPersistsAllMasksIndependentlyOfRulesAndMasterSwitch() {
+        let vm = makePrivacyViewModel()
+        for mask in UInt8(0)...7 {
+            var config = AutoRedactionConfig(
+                useRustPresidioKernel: mask.isMultiple(of: 2),
+                useChineseAI: true,
+                chineseAIPerson: mask & 1 != 0,
+                chineseAIOrganization: mask & 2 != 0,
+                chineseAIAddress: mask & 4 != 0,
+                enabledKinds: []
+            )
+            vm.mutate { $0.autoRedactionConfig = config }
+            XCTAssertEqual(vm.preferences.autoRedactionConfig.chineseAIMask, mask)
+            XCTAssertEqual(PreferencesStore(userDefaults: defaults).preferences.autoRedactionConfig, config)
+            vm.mutate { $0.autoRedactionConfig.useChineseAI = false }
+            config.useChineseAI = false
+            let reloaded = PreferencesStore(userDefaults: defaults).preferences.autoRedactionConfig
+            XCTAssertEqual(reloaded.chineseAIMask, 0)
+            XCTAssertEqual(reloaded, config)
+            vm.mutate { $0.autoRedactionConfig.useChineseAI = true }
+            XCTAssertEqual(vm.preferences.autoRedactionConfig.chineseAIMask, mask)
+        }
+    }
+
+    func testChineseAIHasLocalizedControlsAndUniqueSearchTargets() throws {
+        let vm = makePrivacyViewModel()
+        for language in ResolvedAppLanguage.allCases {
+            let bundle = try XCTUnwrap(LocalizationManager.shared.exactBundle(for: language))
+            for key in ["redact.group.chinese_ai", "redact.kind.chinese_person", "redact.kind.chinese_organization",
+                        "redact.kind.address", "preferences.redaction.chinese_ai_hint"] {
+                XCTAssertNotEqual(bundle.localizedString(forKey: key, value: nil, table: nil), key)
+            }
+        }
+        for (query, target) in [
+            ("HanLP", "chinese_ai"), ("中文 姓名", "chinesePerson"),
+            ("中文 機構", "chineseOrganization"), ("Chinese AI address", "chineseAddress")
+        ] {
+            let item = try XCTUnwrap(vm.matchingSearchItems(for: query).first)
+            XCTAssertEqual(item.id, "privacy.redaction.\(target)")
+            XCTAssertEqual(item.tab, .privacy)
+            XCTAssertEqual(item.sectionID, "privacy.redaction")
+        }
+    }
+
     func testCustomRedactionRuleDraftValidationEncryptedPersistenceAndAutoRelock() async throws {
         let vm = makePrivacyViewModel()
         vm.startCreatingCustomRedactionRule()
@@ -919,6 +993,12 @@ final class PreferencesAndPinnedTests: XCTestCase {
         let stopRecording = viewModel.matchingSearchItems(for: "停止录屏")
         XCTAssertTrue(stopRecording.contains { $0.id == "hotkey.stopRecording" })
 
+        let presidio = try XCTUnwrap(viewModel.matchingSearchItems(for: "Rust Presidio").first)
+        viewModel.focusSearchItem(presidio)
+        XCTAssertEqual(viewModel.selectedTab, .privacy)
+        XCTAssertEqual(viewModel.focusedSectionID, "privacy.redaction")
+        XCTAssertEqual(viewModel.focusedPreferenceID, "privacy.redaction.use_rust_presidio")
+
         let keywordMatches = viewModel.matchingSearchItems(for: "敏感词")
         let keywords = try XCTUnwrap(keywordMatches.first { $0.id == "privacy.keywords.editor" })
         XCTAssertEqual(keywords.tab, .privacy)
@@ -936,7 +1016,8 @@ final class PreferencesAndPinnedTests: XCTestCase {
         XCTAssertFalse(ids.contains { $0.hasPrefix("advanced.redaction.") })
         let privacyIDs = viewModel.searchItems.filter { $0.tab == .privacy }.map(\.id)
         let expected = [
-            "privacy.redaction.auto_on_capture", "privacy.redaction.mode", "privacy.rules.add",
+            "privacy.redaction.auto_on_capture", "privacy.redaction.use_rust_presidio",
+            "privacy.redaction.chinese_ai", "privacy.redaction.mode", "privacy.rules.add",
             "privacy.rules.list", "privacy.keywords.editor", "privacy.keywords.apply"
         ] + SensitiveEntityKind.allCases.map { "privacy.redaction.\($0.rawValue)" }
         XCTAssertEqual(Set(privacyIDs), Set(expected))

@@ -1,0 +1,4 @@
+module PresidioKernelFFI {
+    header "presidio_kernel.h"
+    export *
+}

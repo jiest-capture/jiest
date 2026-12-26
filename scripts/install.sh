@@ -250,7 +250,7 @@ sign_nested_code_if_present() {
         else
           codesign --force --sign "$identity" --timestamp=none "$item"
         fi
-      done < <(find "$nested_dir" \( -name "*.dylib" -o -name "*.framework" -o -name "*.xpc" -o -name "*.app" -o -name "*.bundle" \) -print0 | sort -rz)
+      done < <(find "$nested_dir" \( -name "*.dylib" -o -name "*.framework" -o -name "*.xpc" -o -name "*.app" -o -name "*.bundle" -o -name "jiest-ner" \) -print0 | sort -rz)
     fi
   done
 }

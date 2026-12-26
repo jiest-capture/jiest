@@ -187,7 +187,7 @@ extension SensitiveEntityScanner {
             )
         }
 
-        return deduplicateOverlapping(results)
+        return deduplicateOverlapping(results, in: text)
     }
 
     // MARK: - Helpers
@@ -289,7 +289,8 @@ extension SensitiveEntityScanner {
             while j < tokens.count && FinanceCryptoPatterns.bip39Words.contains(tokens[j].word) {
                 // Ensure gap between consecutive tokens is only whitespace, punctuation, or short index numbers
                 let gap = text[tokens[j - 1].range.upperBound..<tokens[j].range.lowerBound]
-                if gap.count > 8 || gap.contains(where: { $0.isLetter }) {
+                // A label such as "Seed:" is itself a dictionary word.
+                if gap.count > 8 || gap.contains(where: { $0.isLetter || ":：=".contains($0) }) {
                     break
                 }
                 j += 1
@@ -307,7 +308,8 @@ extension SensitiveEntityScanner {
     }
 
     private static func deduplicateOverlapping(
-        _ items: [(kind: SensitiveEntityKind, range: Range<String.Index>, match: String)]
+        _ items: [(kind: SensitiveEntityKind, range: Range<String.Index>, match: String)],
+        in text: String
     ) -> [(kind: SensitiveEntityKind, range: Range<String.Index>, match: String)] {
         guard items.count > 1 else { return items }
         let sorted = items.sorted { a, b in
@@ -318,7 +320,11 @@ extension SensitiveEntityScanner {
         }
         var kept: [(kind: SensitiveEntityKind, range: Range<String.Index>, match: String)] = []
         for item in sorted {
-            if let last = kept.last, item.range.lowerBound < last.range.upperBound {
+            if let last = kept.last, last.kind == item.kind, item.range.lowerBound < last.range.upperBound {
+                if item.range.upperBound > last.range.upperBound {
+                    let combined = last.range.lowerBound..<item.range.upperBound
+                    kept[kept.count - 1] = (item.kind, combined, String(text[combined]))
+                }
                 continue
             }
             kept.append(item)
@@ -373,7 +379,7 @@ private enum FinanceCryptoPatterns {
     )
 
     static let currencyPrefixed = try! NSRegularExpression(
-        pattern: #"(?:(?:US|HK|NT|S|A|C)\$|[$€£¥￥₹₩₽]|\b(?:USD|CNY|RMB|EUR|GBP|JPY|HKD|SGD|AUD|CAD)\b)\s?\d{1,3}(?:,\d{3})*(?:\.\d{1,2})?(?:\s?[KMBkmb万亿])?|(?:(?:US|HK|NT|S|A|C)\$|[$€£¥￥₹₩₽]|\b(?:USD|CNY|RMB|EUR|GBP|JPY|HKD|SGD|AUD|CAD)\b)\s?\d+(?:\.\d{1,2})?(?:\s?[KMBkmb万亿])?"#
+        pattern: #"(?:(?:US|HK|NT|S|A|C)\$|[$€£¥￥₹₩₽]|\b(?:USD|CNY|RMB|EUR|GBP|JPY|HKD|SGD|AUD|CAD)\b)\s?\d+(?:,\d{3})*(?:\.\d{1,2})?(?:\s?[KMBkmb万亿])?"#
     )
     static let currencySuffixed = try! NSRegularExpression(
         pattern: #"\b\d{1,3}(?:,\d{3})*(?:\.\d{1,2})?\s?(?:万元|亿元|元|人民币|美元|港币|欧元|英镑|日元)|\b\d+(?:\.\d{1,2})?\s?(?:万元|亿元|元|人民币|美元|港币|欧元|英镑|日元)"#

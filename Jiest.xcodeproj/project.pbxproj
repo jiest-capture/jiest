@@ -112,10 +112,10 @@
 		2166C994F245DAA57A043766 = {
 			isa = PBXGroup;
 			children = (
-				C00A8F5E7D9C8B75D42482C4 /* Resources */,
 				F50CE946D9BA8B504A72EBA5 /* Resources */,
-				627E8746E6AA698953887F0A /* Sources */,
+				C00A8F5E7D9C8B75D42482C4 /* Resources */,
 				CBCE5B1859A37193D0E0F3E5 /* Sources */,
+				627E8746E6AA698953887F0A /* Sources */,
 				0EA8082ED5E6427498240D71 /* Tests */,
 				796091637FD029D4DE75289A /* Products */,
 			);
@@ -199,9 +199,11 @@
 			isa = PBXNativeTarget;
 			buildConfigurationList = 0A0FC000EB29207AAC13B262 /* Build configuration list for PBXNativeTarget "Jiest" */;
 			buildPhases = (
+				00910E718028085F51E188F5 /* Build Rust Presidio kernel */,
 				84E7667F2C807EAA7E054325 /* Sources */,
 				4EE7660FBB6E23EA1F07E3E7 /* Resources */,
 				F28BD2C647BA9B1683336BEC /* Embed JiestHelper.app */,
+				FF85A0B3D0C96172A2FADAED /* Embed offline Chinese NER resources */,
 			);
 			buildRules = (
 			);
@@ -289,6 +291,26 @@
 /* End PBXResourcesBuildPhase section */
 
 /* Begin PBXShellScriptBuildPhase section */
+		00910E718028085F51E188F5 /* Build Rust Presidio kernel */ = {
+			isa = PBXShellScriptBuildPhase;
+			alwaysOutOfDate = 1;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			inputFileListPaths = (
+			);
+			inputPaths = (
+			);
+			name = "Build Rust Presidio kernel";
+			outputFileListPaths = (
+			);
+			outputPaths = (
+				"$(DERIVED_FILE_DIR)/libpresidio_kernel.a",
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+			shellPath = /bin/sh;
+			shellScript = "\"${SRCROOT}/scripts/build-rust-kernel.sh\"\n";
+		};
 		F28BD2C647BA9B1683336BEC /* Embed JiestHelper.app */ = {
 			isa = PBXShellScriptBuildPhase;
 			alwaysOutOfDate = 1;
@@ -307,6 +329,26 @@
 			runOnlyForDeploymentPostprocessing = 0;
 			shellPath = /bin/sh;
 			shellScript = "set -euo pipefail\nHELPER_SRC=\"${BUILT_PRODUCTS_DIR}/JiestHelper.app\"\nHELPER_DIR=\"${TARGET_BUILD_DIR}/${CONTENTS_FOLDER_PATH}/Helpers\"\nHELPER_DST=\"${HELPER_DIR}/JiestHelper.app\"\nif [ -d \"${HELPER_SRC}\" ]; then\n  mkdir -p \"${HELPER_DIR}\"\n  rm -rf \"${HELPER_DST}\"\n  ditto \"${HELPER_SRC}\" \"${HELPER_DST}\"\nfi\n";
+		};
+		FF85A0B3D0C96172A2FADAED /* Embed offline Chinese NER resources */ = {
+			isa = PBXShellScriptBuildPhase;
+			alwaysOutOfDate = 1;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			inputFileListPaths = (
+			);
+			inputPaths = (
+			);
+			name = "Embed offline Chinese NER resources";
+			outputFileListPaths = (
+			);
+			outputPaths = (
+				"$(TARGET_BUILD_DIR)/$(UNLOCALIZED_RESOURCES_FOLDER_PATH)/JiestNER.variant",
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+			shellPath = /bin/sh;
+			shellScript = "\"${SRCROOT}/scripts/hanlp/package-model.sh\"\n";
 		};
 /* End PBXShellScriptBuildPhase section */
 
@@ -381,6 +423,10 @@
 				PRODUCT_BUNDLE_IDENTIFIER = com.jiest.tests;
 				PRODUCT_NAME = JiestTests;
 				SDKROOT = macosx;
+				SWIFT_INCLUDE_PATHS = (
+					"$(inherited)",
+					"$(SRCROOT)/Rust/presidio-kernel/include",
+				);
 				TEST_HOST = "$(BUILT_PRODUCTS_DIR)/Jiest.app/Contents/MacOS/Jiest";
 			};
 			name = Debug;
@@ -399,6 +445,10 @@
 				PRODUCT_BUNDLE_IDENTIFIER = com.jiest.tests;
 				PRODUCT_NAME = JiestTests;
 				SDKROOT = macosx;
+				SWIFT_INCLUDE_PATHS = (
+					"$(inherited)",
+					"$(SRCROOT)/Rust/presidio-kernel/include",
+				);
 				TEST_HOST = "$(BUILT_PRODUCTS_DIR)/Jiest.app/Contents/MacOS/Jiest";
 			};
 			name = TestOptimized;
@@ -417,6 +467,10 @@
 				PRODUCT_BUNDLE_IDENTIFIER = com.jiest.tests;
 				PRODUCT_NAME = JiestTests;
 				SDKROOT = macosx;
+				SWIFT_INCLUDE_PATHS = (
+					"$(inherited)",
+					"$(SRCROOT)/Rust/presidio-kernel/include",
+				);
 				TEST_HOST = "$(BUILT_PRODUCTS_DIR)/Jiest.app/Contents/MacOS/Jiest";
 			};
 			name = Release;
@@ -568,14 +622,27 @@
 				CODE_SIGN_ENTITLEMENTS = Config/Jiest.entitlements;
 				COMBINE_HIDPI_IMAGES = YES;
 				INFOPLIST_FILE = Config/Info.plist;
+				JIEST_HANLP_VARIANT = auto;
 				LD_RUNPATH_SEARCH_PATHS = (
 					"$(inherited)",
 					"@executable_path/../Frameworks",
+				);
+				LIBRARY_SEARCH_PATHS = (
+					"$(inherited)",
+					"$(DERIVED_FILE_DIR)",
+				);
+				OTHER_LDFLAGS = (
+					"$(inherited)",
+					"-lpresidio_kernel",
 				);
 				PRODUCT_BUNDLE_IDENTIFIER = com.jiest.app;
 				PRODUCT_NAME = Jiest;
 				SDKROOT = macosx;
 				SWIFT_ACTIVE_COMPILATION_CONDITIONS = "$(inherited)";
+				SWIFT_INCLUDE_PATHS = (
+					"$(inherited)",
+					"$(SRCROOT)/Rust/presidio-kernel/include",
+				);
 			};
 			name = TestOptimized;
 		};
@@ -661,14 +728,27 @@
 				CODE_SIGN_ENTITLEMENTS = Config/Jiest.entitlements;
 				COMBINE_HIDPI_IMAGES = YES;
 				INFOPLIST_FILE = Config/Info.plist;
+				JIEST_HANLP_VARIANT = none;
 				LD_RUNPATH_SEARCH_PATHS = (
 					"$(inherited)",
 					"@executable_path/../Frameworks",
+				);
+				LIBRARY_SEARCH_PATHS = (
+					"$(inherited)",
+					"$(DERIVED_FILE_DIR)",
+				);
+				OTHER_LDFLAGS = (
+					"$(inherited)",
+					"-lpresidio_kernel",
 				);
 				PRODUCT_BUNDLE_IDENTIFIER = com.jiest.app;
 				PRODUCT_NAME = Jiest;
 				SDKROOT = macosx;
 				SWIFT_ACTIVE_COMPILATION_CONDITIONS = "$(inherited)";
+				SWIFT_INCLUDE_PATHS = (
+					"$(inherited)",
+					"$(SRCROOT)/Rust/presidio-kernel/include",
+				);
 			};
 			name = Release;
 		};
@@ -680,14 +760,27 @@
 				CODE_SIGN_ENTITLEMENTS = Config/Jiest.entitlements;
 				COMBINE_HIDPI_IMAGES = YES;
 				INFOPLIST_FILE = Config/Info.plist;
+				JIEST_HANLP_VARIANT = auto;
 				LD_RUNPATH_SEARCH_PATHS = (
 					"$(inherited)",
 					"@executable_path/../Frameworks",
+				);
+				LIBRARY_SEARCH_PATHS = (
+					"$(inherited)",
+					"$(DERIVED_FILE_DIR)",
+				);
+				OTHER_LDFLAGS = (
+					"$(inherited)",
+					"-lpresidio_kernel",
 				);
 				PRODUCT_BUNDLE_IDENTIFIER = com.jiest.app;
 				PRODUCT_NAME = Jiest;
 				SDKROOT = macosx;
 				SWIFT_ACTIVE_COMPILATION_CONDITIONS = "$(inherited) DEBUG";
+				SWIFT_INCLUDE_PATHS = (
+					"$(inherited)",
+					"$(SRCROOT)/Rust/presidio-kernel/include",
+				);
 			};
 			name = Debug;
 		};

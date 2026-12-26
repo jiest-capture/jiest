@@ -142,6 +142,60 @@ final class CaptureCoordinateAndServiceTests: XCTestCase {
         XCTAssertEqual(backend.recordedDisplayCaptures.last?.includeCursor, false)
     }
 
+    func testAdvancedAreaUsesFreshSnapshotsWithoutAnotherDisplayQuery() async throws {
+        let backend = MockScreenCaptureBackend()
+        let main = DisplayInfo(displayID: 1, frame: CGRect(x: 0, y: 0, width: 200, height: 150), backingScaleFactor: 2, isMain: true)
+        let left = DisplayInfo(displayID: 2, frame: CGRect(x: -200, y: 0, width: 200, height: 150), backingScaleFactor: 1, isMain: false)
+        backend.displays = [main, left]
+        backend.displayImages[1] = CaptureTestFixtures.makeSolidImage(width: 400, height: 300, color: .annotationRed)
+        backend.displayImages[2] = CaptureTestFixtures.makeSolidImage(width: 200, height: 150, color: .annotationBlue)
+        let service = ScreenCaptureService(preferencesStore: PreferencesStore(userDefaults: defaults), backend: backend, userDefaults: defaults)
+
+        let first = try await service.prepareAreaOverlay(options: CaptureOptions())
+        XCTAssertEqual(first.overlay.allDisplays, [main, left])
+        XCTAssertEqual(first.frozenSnapshots.map(\.display), [main, left])
+        XCTAssertEqual(backend.windowQueryCount, 1)
+
+        backend.displays = [main]
+        let nextImage = CaptureTestFixtures.makeSolidImage(width: 400, height: 300, color: .annotationGreen)
+        backend.displayImages[1] = nextImage
+        let next = try await service.prepareAreaOverlay(options: CaptureOptions(inlineWindowCapturePolicy: .disabled))
+        XCTAssertEqual(next.overlay.allDisplays, [main])
+        XCTAssertTrue(next.frozenSnapshots.first?.image === nextImage)
+        XCTAssertEqual(backend.windowQueryCount, 1)
+        XCTAssertEqual(backend.allDisplaysCaptureCount, 2)
+        XCTAssertEqual(backend.displayQueryCount, 0)
+    }
+
+    func testLegacyAreaEnumeratesDisplaysWithoutFreezing() async throws {
+        let backend = MockScreenCaptureBackend()
+        backend.displays = [DisplayInfo(displayID: 1, frame: CGRect(x: 0, y: 0, width: 200, height: 150), backingScaleFactor: 2, isMain: true)]
+        let service = ScreenCaptureService(preferencesStore: PreferencesStore(userDefaults: defaults), backend: backend, userDefaults: defaults)
+
+        let prepared = try await service.prepareAreaOverlay(options: CaptureOptions(areaCaptureMode: .legacy))
+        XCTAssertEqual(prepared.overlay.allDisplays, backend.displays)
+        XCTAssertTrue(prepared.frozenSnapshots.isEmpty)
+        XCTAssertEqual(backend.displayQueryCount, 1)
+        XCTAssertEqual(backend.windowQueryCount, 1)
+        XCTAssertEqual(backend.allDisplaysCaptureCount, 0)
+    }
+
+    func testAreaPermissionDenialSkipsScreenAndWindowAccess() async throws {
+        let backend = MockScreenCaptureBackend()
+        backend.permissions.screenRecordingGranted = false
+        let service = ScreenCaptureService(preferencesStore: PreferencesStore(userDefaults: defaults), backend: backend, userDefaults: defaults)
+
+        do {
+            _ = try await service.captureArea(rect: nil, options: CaptureOptions())
+            XCTFail("Expected screen recording permission denial")
+        } catch let error as JiestError {
+            XCTAssertEqual(error, .screenRecordingPermissionDenied)
+        }
+        XCTAssertEqual(backend.displayQueryCount, 0)
+        XCTAssertEqual(backend.windowQueryCount, 0)
+        XCTAssertEqual(backend.allDisplaysCaptureCount, 0)
+    }
+
     func testLastCapturedRectPersistenceAndRepeatLastArea() async throws {
         let store = PreferencesStore(userDefaults: defaults)
         let backend = MockScreenCaptureBackend()

@@ -106,11 +106,108 @@ public enum SensitiveEntityScanner {
         customRegexPatterns: [String] = [],
         customKeywords: [String] = []
     ) throws -> [SensitiveRegion] {
+        try scan(
+            in: image, config: config, primaryLanguage: primaryLanguage,
+            customRegexPatterns: customRegexPatterns, customKeywords: customKeywords, activation: nil
+        )
+    }
+
+    static func needsAddressRecovery(_ text: String) -> Bool {
+        let site = ["园区", "工业园", "产业园", "基地", "厂房", "仓库", "车间"].contains(where: text.contains)
+        let regional = text.contains(where: { "省市县镇乡村址".contains($0) })
+        let numbered = text.contains(where: { $0.isNumber })
+        if !regional && numbered && (site || text.hasSuffix("号") || text.hasSuffix("室")) {
+            return true
+        }
+        return regional && (text.hasSuffix("村") || text.hasSuffix("组") ||
+            (site && (text.hasSuffix("）") || text.hasSuffix(")") || text.hasSuffix("厂房"))))
+    }
+
+    static func mixedScriptCandidate(_ text: String) -> Bool {
+        text.contains(where: { $0.isNumber }) && !text.contains(where: isHan)
+            && text.contains(where: { !$0.isASCII && $0.isLetter })
+            && text.contains(where: { $0.isPunctuation || $0.isSymbol })
+    }
+
+    // Automatic script detection can lose a CJK row or decode it in another script.
+    // Recheck in full-image coordinates to preserve Vision's substring boxes.
+    static func recoveringAddressRows(
+        _ rows: [VNRecognizedTextObservation], in image: CGImage
+    ) -> [VNRecognizedTextObservation] {
+        var anchors: [CGRect] = []
+        var ambiguous: [Int] = []
+        var hasChinese = false
+        for (index, row) in rows.enumerated() {
+            guard let text = row.topCandidates(1).first?.string else { continue }
+            if needsAddressRecovery(text) { anchors.append(row.boundingBox) }
+            if text.contains(where: isHan) {
+                hasChinese = true
+            } else if mixedScriptCandidate(text) {
+                ambiguous.append(index)
+            }
+        }
+        guard hasChinese, !anchors.isEmpty || !ambiguous.isEmpty, !Task.isCancelled,
+              let chinese = matchSupportedLanguage("zh-Hans", in: supportedRecognitionLanguages) else { return rows }
+        let request = VNRecognizeTextRequest()
+        request.revision = VNRecognizeTextRequestRevision3
+        request.recognitionLevel = .accurate
+        request.usesLanguageCorrection = false
+        request.automaticallyDetectsLanguage = false
+        request.recognitionLanguages = [chinese, "en-US"]
+        do {
+            try VNImageRequestHandler(cgImage: image, orientation: .up, options: [:]).perform([request])
+        } catch {
+            return rows
+        }
+        let aspect = CGFloat(image.width) / CGFloat(image.height)
+        var result = rows
+        for row in request.results ?? [] {
+            let box = row.boundingBox
+            guard let text = row.topCandidates(1).first?.string else { continue }
+            // A replacement needs both a strong address cue and the same physical row.
+            if !ambiguous.isEmpty, text.contains(where: { "乡镇村县街路区园".contains($0) }),
+               text.contains("地址") || !DetailedAddressRules.ranges(in: text).isEmpty,
+               let i = ambiguous.first(where: { index in
+                   let original = rows[index].boundingBox
+                   let overlap = box.intersection(original)
+                   return !overlap.isNull && overlap.height > 0.6 * max(original.height, box.height)
+                       && overlap.width > 0.7 * max(original.width, box.width)
+               }) {
+                result[i] = row
+                ambiguous.removeAll { $0 == i }
+                continue
+            }
+            guard text.contains(where: { "址省市县区镇村街路园厂楼室号仓组".contains($0) }) || needsAddressRecovery(text),
+                  anchors.contains(where: { anchor in
+                      let h = max(anchor.height, box.height)
+                      return h > 0 && (0.55 * h...2.6 * h).contains(abs(box.midY - anchor.midY))
+                          && abs(box.minX - anchor.minX) * aspect <= 5 * h
+                  }),
+                  !result.contains(where: {
+                      let overlap = $0.boundingBox.intersection(box)
+                      return !overlap.isNull && overlap.height > 0.5 * min(box.height, $0.boundingBox.height)
+                          && overlap.width > 0.4 * min(box.width, $0.boundingBox.width)
+                  }) else { continue }
+            result.append(row)
+        }
+        return result
+    }
+
+    static func scan(
+        in image: CGImage,
+        config: AutoRedactionConfig,
+        primaryLanguage: String,
+        customRegexPatterns: [String],
+        customKeywords: [String],
+        activation: ChineseAIActivation?
+    ) throws -> [SensitiveRegion] {
+        let mask = config.chineseAIMask
         let customRules = compileCustomRules(
             customRegexPatterns: customRegexPatterns,
             customKeywords: customKeywords
         )
-        guard (!config.enabledKinds.isEmpty || !customRules.isEmpty), image.width >= 3, image.height >= 3 else {
+        guard (!config.enabledKinds.isEmpty || !customRules.isEmpty || mask != 0),
+              image.width >= 3, image.height >= 3 else {
             return []
         }
 
@@ -127,7 +224,7 @@ public enum SensitiveEntityScanner {
         var textRequest: VNRecognizeTextRequest?
         var faceRequest: VNDetectFaceRectanglesRequest?
 
-        if !textKinds.isEmpty || !customRules.isEmpty {
+        if !textKinds.isEmpty || !customRules.isEmpty || mask != 0 {
             let req = VNRecognizeTextRequest()
             req.revision = VNRecognizeTextRequestRevision3
             req.recognitionLevel = .accurate
@@ -149,7 +246,7 @@ public enum SensitiveEntityScanner {
                let en = matchSupportedLanguage("en-US", in: supported) {
                 langs.append(en)
             }
-            if (textKinds.contains(.address)
+            if (mask != 0 || textKinds.contains(.address)
                 || textKinds.contains(.chatNicknames)
                 || textKinds.contains(.chatMentions)),
                !langs.contains(where: { $0.lowercased().hasPrefix("zh") }),
@@ -179,8 +276,18 @@ public enum SensitiveEntityScanner {
         }
 
         var results: [SensitiveRegion] = []
+        var kernelRegions: [SensitiveRegion] = []
+        var avatars = needChatAvatarBoxes ? detectChatAvatarRegions(in: image) : []
+        if !avatars.isEmpty {
+            avatars += clippedChatAvatars(in: image, detected: avatars)
+        }
+        if wantChatAvatars {
+            results.append(contentsOf: avatars)
+        }
 
-        if let observations = textRequest?.results {
+        if let original = textRequest?.results {
+            let addressEnabled = textKinds.contains(.address) || (mask & 4 != 0)
+            let observations = addressEnabled ? recoveringAddressRows(original, in: image) : original
             let activeRules = compiledRules.filter { textKinds.contains($0.kind) } + customRules
             var ocrLines: [OCRTextLine] = []
             ocrLines.reserveCapacity(observations.count)
@@ -239,7 +346,6 @@ public enum SensitiveEntityScanner {
                     + matchFinanceCryptoEntities(in: text, enabledKinds: textKinds)
                     + matchGlobalPIIEntities(in: text, enabledKinds: textKinds)
                     + matchTravelLogisticsEntities(in: text, enabledKinds: textKinds)
-                    + matchChatTextEntities(in: text, enabledKinds: textKinds).map { (kind: $0.kind, range: $0.range, match: $0.match) }
 
                 for hit in extendedHits {
                     let normBox: CGRect
@@ -274,47 +380,32 @@ public enum SensitiveEntityScanner {
 
             results.append(contentsOf: extendedResults)
 
-            if needChatAvatarBoxes {
-                let avatarRegions = Self.detectChatAvatarRegions(in: image)
-                let chatAvatarBoxes = avatarRegions.map(\.imageBoundingBox)
-                if wantChatAvatars {
-                    results.append(contentsOf: avatarRegions)
-                }
-                if wantChatNicknames {
-                    let chatOCRLines: [ChatOCRLine] = ocrLines.map { line in
-                        ChatOCRLine(
-                            text: line.text,
-                            pixelBox: pixelBox(fromNormalized: line.box, imageWidth: imageWidth, imageHeight: imageHeight)
-                        )
-                    }
-                    let layoutMatches = Self.detectChatNicknamesAndHeaders(
-                        lines: chatOCRLines,
-                        avatarBoxes: chatAvatarBoxes,
-                        imageWidth: imageWidth,
-                        imageHeight: imageHeight
+            if config.useRustPresidioKernel || mask != 0, !ocrLines.isEmpty,
+               let request = PresidioEntityMapper.request(
+                   enabledKinds: config.useRustPresidioKernel ? textKinds : [],
+                   customKeywords: config.useRustPresidioKernel ? customKeywords : [],
+                   chineseAIMask: mask
+               ) {
+                // ICU rules stay in Swift. Lookarounds and backreferences are not Rust regex syntax.
+                try Task.checkCancellation()
+                let kernel = try PresidioKernelEngine.shared
+                try activation?.validate(mask, using: kernel)
+                do {
+                    kernelRegions = try rustRegions(
+                        kernel: kernel, lines: ocrLines, request: request, imageWidth: imageWidth, imageHeight: imageHeight
                     )
-                    for match in layoutMatches {
-                        var rect = match.pixelBox
-                        if let lineIndex = match.sourceLineIndex,
-                           ocrLines.indices.contains(lineIndex),
-                           let rangeInLine = match.rangeInLine {
-                            let line = ocrLines[lineIndex]
-                            if line.canSubBox,
-                               let subBox = try? line.candidate.boundingBox(for: rangeInLine)?.boundingBox {
-                                rect = pixelBox(fromNormalized: subBox, imageWidth: imageWidth, imageHeight: imageHeight)
-                            }
-                        }
-                        guard rect.width >= 4, rect.height >= 4 else { continue }
-                        results.append(
-                            SensitiveRegion(
-                                kind: match.kind,
-                                imageBoundingBox: rect.integral,
-                                matchedPreview: maskPreview(match.preview),
-                                confidence: match.confidence
-                            )
-                        )
-                    }
+                } catch {
+                    // The capture coordinator blocks automatic outputs on a failed scan.
+                    try activation?.validate(mask)
+                    throw JiestError.ocrFailed(L10n.tr("redact.rust_failed"))
                 }
+            }
+
+            if wantChatNicknames || textKinds.contains(.chatMentions) {
+                results.append(contentsOf: chatTextRegions(
+                    lines: ocrLines, avatarBoxes: avatars.map(\.imageBoundingBox),
+                    enabledKinds: textKinds, image: image
+                ))
             }
         }
 
@@ -349,17 +440,19 @@ public enum SensitiveEntityScanner {
             )
         }
 
-        return deduplicate(results)
+        return mergingKernelRegions(kernelRegions, into: deduplicate(results))
     }
 
     // MARK: - Helpers
 
-    /// Pure-Swift regex scanner for unit testing & text-only validation.
+    /// Text-only scanner for unit testing & validation, optionally augmented by the local Rust Presidio kernel.
     public static func matchTextEntities(
         in text: String,
         enabledKinds: Set<SensitiveEntityKind>,
         customRegexPatterns: [String] = [],
-        customKeywords: [String] = []
+        customKeywords: [String] = [],
+        useRustPresidioKernel: Bool = false,
+        chineseAIMask: UInt8 = 0
     ) -> [(kind: SensitiveEntityKind, match: String)] {
         let customRules = compileCustomRules(
             customRegexPatterns: customRegexPatterns,
@@ -411,7 +504,144 @@ public enum SensitiveEntityScanner {
         for hit in matchChatTextEntities(in: text, enabledKinds: enabledKinds) {
             hits.append((hit.kind, hit.match))
         }
+
+        if useRustPresidioKernel || chineseAIMask != 0,
+           let request = PresidioEntityMapper.request(
+               text: text, enabledKinds: useRustPresidioKernel ? enabledKinds : [],
+               customKeywords: useRustPresidioKernel ? customKeywords : [], chineseAIMask: chineseAIMask
+           ),
+           let results = try? PresidioKernelEngine.shared.analyze(request) {
+            let scalars = text.unicodeScalars
+            let count = scalars.count
+            for result in results {
+                guard let kind = request.enabledKind(for: result.entityType),
+                      result.start >= 0, result.end <= count, result.end > result.start else { continue }
+                let lower = scalars.index(scalars.startIndex, offsetBy: result.start)
+                let upper = scalars.index(lower, offsetBy: result.end - result.start)
+                let value = String(scalars[lower..<upper])
+                if !hits.contains(where: { $0.0 == kind && $0.1 == value }) {
+                    hits.append((kind, value))
+                }
+            }
+        }
         return hits
+    }
+
+    private static func rustRegions(
+        kernel: PresidioKernelEngine, lines: [OCRTextLine], request: PresidioAnalyzeRequest,
+        imageWidth: CGFloat, imageHeight: CGFloat
+    ) throws -> [SensitiveRegion] {
+        let inputs = lines.map { line in
+            PresidioOcrLineInput(
+                text: line.text,
+                rect: rawPixelBox(fromNormalized: line.box, imageWidth: imageWidth, imageHeight: imageHeight),
+                confidence: line.candidate.confidence
+            )
+        }
+        func subBox(_ index: Int, _ range: Range<String.Index>) -> CGRect? {
+            guard let box = lines[index].subBox(for: range) else { return nil }
+            return rawPixelBox(fromNormalized: box, imageWidth: imageWidth, imageHeight: imageHeight)
+        }
+        let regions = try kernel.regions(in: inputs, request: request, subBox: subBox, chineseSubBox: { index, range, kind in
+            let input = inputs[index]
+            let line = CGRect(x: input.left, y: input.top, width: input.width, height: input.height)
+            return chineseProjection(in: input.text, range: range, kind: kind, line: line) {
+                subBox(index, $0)
+            }
+        })
+        let bounds = CGRect(x: 0, y: 0, width: imageWidth, height: imageHeight)
+        return try regions.map { region in
+            let box = paddedTextBox(region.imageBoundingBox, kind: region.kind, bounds: bounds)
+            guard !box.isEmpty else { throw PresidioKernelError.invalidRegion }
+            return SensitiveRegion(kind: region.kind, imageBoundingBox: box, confidence: region.confidence)
+        }
+    }
+
+    private static func paddedTextBox(_ rect: CGRect, kind: SensitiveEntityKind, bounds: CGRect) -> CGRect {
+        // Vision substring boxes can clip edge glyphs, especially at Retina scales.
+        let height = kind == .address || kind.group == .chineseAI ? rect.height : 0
+        let dx = max(3, min(12, height * 0.15))
+        let dy = max(2, min(8, height * 0.08))
+        return rect.insetBy(dx: -dx, dy: -dy).integral.intersection(bounds)
+    }
+
+    static func chineseProjection(
+        in text: String, range: Range<String.Index>, kind: SensitiveEntityKind, line: CGRect,
+        subBox: (Range<String.Index>) -> CGRect?
+    ) -> CGRect? {
+        guard !range.isEmpty, !line.isEmpty else { return nil }
+        var lower = range.lowerBound
+        var upper = range.upperBound
+        if kind == .chinesePerson {
+            // Vision may transcribe a name separator as a bullet and NER may split the name there.
+            func linksName(at index: String.Index) -> Bool {
+                guard index > text.startIndex, index < text.endIndex, "·•・‧".contains(text[index]) else { return false }
+                let after = text.index(after: index)
+                return after < text.endIndex
+                    && text[text.index(before: index)].unicodeScalars.first?.properties.isIdeographic == true
+                    && text[after].unicodeScalars.first?.properties.isIdeographic == true
+            }
+            if lower > text.startIndex, linksName(at: text.index(before: lower)) { lower = text.index(before: lower) }
+            if linksName(at: upper) { upper = text.index(after: upper) }
+        }
+
+        // A wrapped span can start or end in a single narrow digit. Use the observation's own edge.
+        let startsLine = text[..<lower].allSatisfy(\.isWhitespace)
+        let endsLine = text[upper...].allSatisfy(\.isWhitespace)
+        if startsLine && endsLine { return line }
+        guard var box = subBox(lower..<upper), !box.isEmpty, !box.intersection(line).isEmpty else { return nil }
+
+        // For short spans double-check both glyphs instead of inferring widths from character counts.
+        let second = text.index(after: lower)
+        if second < upper, text[lower..<upper].count <= 5 {
+            for edge in [lower..<second, text.index(before: upper)..<upper] {
+                if let glyph = subBox(edge), !glyph.intersection(line).isEmpty, glyph.width <= 1.6 * line.height,
+                   glyph.intersects(box.insetBy(dx: -line.height, dy: 0)) {
+                    box = box.union(glyph)
+                }
+            }
+        }
+        let left = startsLine ? min(line.minX, box.minX) : box.minX
+        let right = endsLine ? max(line.maxX, box.maxX) : box.maxX
+        let top = min(line.minY, box.minY)
+        let bottom = max(line.maxY, box.maxY)
+        let rect = CGRect(x: left, y: top, width: right - left, height: bottom - top)
+        if rect.width < 4, second == upper, text[lower].isNumber, line.width >= 4 {
+            let x = max(line.minX, min(rect.midX - 2, line.maxX - 4))
+            return rect.union(CGRect(x: x, y: top, width: 4, height: rect.height))
+        }
+        return rect
+    }
+
+    // A shorter native hit must not suppress the extra characters found after normalization.
+    static func mergingKernelRegions(_ hits: [SensitiveRegion], into native: [SensitiveRegion]) -> [SensitiveRegion] {
+        guard !hits.isEmpty else { return native }
+        var regions = native
+        for hit in hits {
+            let box = hit.imageBoundingBox
+            if regions.contains(where: { $0.imageBoundingBox.contains(box) }) { continue }
+            let matches = regions.indices.filter { index in
+                let region = regions[index]
+                let sameAddress = hit.kind == .chineseAddress && region.kind == .address
+                guard region.kind == hit.kind || sameAddress else { return false }
+                let other = region.imageBoundingBox
+                let overlap = box.intersection(other)
+                return !overlap.isEmpty && overlap.height >= 0.75 * max(box.height, other.height)
+                    && overlap.width >= 0.75 * min(box.width, other.width)
+            }
+            if let index = matches.first {
+                let existing = regions[index]
+                let union = matches.reduce(box) { $0.union(regions[$1].imageBoundingBox) }
+                let confidence = matches.reduce(hit.confidence) { max($0, regions[$1].confidence) }
+                regions[index] = SensitiveRegion(
+                    id: existing.id, kind: hit.kind, imageBoundingBox: union, confidence: confidence
+                )
+                for duplicate in matches.dropFirst().reversed() { regions.remove(at: duplicate) }
+            } else {
+                regions.append(hit)
+            }
+        }
+        return regions
     }
 
     /// Masks address spans. Private keys are masked separately so a line-by-line pass can keep the
@@ -470,6 +700,66 @@ public enum SensitiveEntityScanner {
         }
     }
 
+    private static func chatTextRegions(
+        lines: [OCRTextLine], avatarBoxes: [CGRect], enabledKinds: Set<SensitiveEntityKind>,
+        image: CGImage
+    ) -> [SensitiveRegion] {
+        let imageWidth = CGFloat(image.width)
+        let imageHeight = CGFloat(image.height)
+        let bounds = CGRect(x: 0, y: 0, width: imageWidth, height: imageHeight)
+        let chatLines = lines.map { line in
+            ChatOCRLine(
+                text: line.text,
+                pixelBox: pixelBox(fromNormalized: line.box, imageWidth: imageWidth, imageHeight: imageHeight)
+            )
+        }
+        var matches: [ChatLayoutMatch] = []
+        if enabledKinds.contains(.chatNicknames) {
+            let bubbles = incomingBubbleCorners(below: chatLines, in: image)
+            matches = detectChatNicknamesAndHeaders(
+                lines: chatLines, avatarBoxes: avatarBoxes, imageWidth: imageWidth, imageHeight: imageHeight,
+                incomingBubbleBoxes: bubbles
+            )
+        }
+        let layoutSenders = Set(matches.compactMap(\.sourceLineIndex))
+        for (index, line) in chatLines.enumerated() {
+            let hits = matchChatTextEntities(in: line.text, enabledKinds: enabledKinds)
+            for hit in hits {
+                if hit.kind == .chatNicknames {
+                    // A field label followed by a colon is insufficient evidence of a chat.
+                    guard !layoutSenders.contains(index),
+                          !avatarBoxes.isEmpty || isExplicitChatQuote(line.text) else { continue }
+                }
+                matches.append(ChatLayoutMatch(
+                    kind: hit.kind,
+                    pixelBox: proportionalSubBox(for: hit.range, in: line.text, pixelBox: line.pixelBox),
+                    preview: hit.match, confidence: lines[index].candidate.confidence,
+                    sourceLineIndex: index, rangeInLine: hit.range
+                ))
+            }
+        }
+
+        return matches.compactMap { match in
+            var box = match.pixelBox
+            if let index = match.sourceLineIndex, let range = match.rangeInLine {
+                let line = lines[index]
+                if range != line.text.startIndex..<line.text.endIndex,
+                   let sub = line.subBox(for: range), !sub.isEmpty {
+                    box = pixelBox(fromNormalized: sub, imageWidth: imageWidth, imageHeight: imageHeight)
+                }
+            }
+            // Low-contrast glyphs can extend beyond Vision's box, especially descenders.
+            let margin = max(2, box.height * 0.14)
+            let extraX = match.kind == .chatMentions ? max(0, margin - 3) : margin
+            let rect = box.insetBy(dx: -extraX, dy: -margin).integral.intersection(bounds)
+            guard rect.width >= 4, rect.height >= 4 else { return nil }
+            return SensitiveRegion(
+                kind: match.kind, imageBoundingBox: rect, matchedPreview: maskPreview(match.preview),
+                confidence: match.confidence
+            )
+        }
+    }
+
     private struct SourceLine {
         let text: String
         let range: Range<String.Index>
@@ -482,11 +772,19 @@ public enum SensitiveEntityScanner {
 
     private static let addressBreakers: Set<Character> = [
         "，", "。", "；", ";", ",", ".", "!", "！", "?", "？", "、", "：", ":",
-        "（", "）", "(", ")", "【", "】", "[", "]", "《", "》", "“", "”", "\"", "'", "·", "~", "～"
+        "（", "）", "(", ")", "【", "】", "[", "]", "《", "》", "“", "”", "\"", "'", "·", "~", "～",
+        "|", "｜", "=", "＝", "\t"
     ]
 
     private static let addressPrefixStops: Set<Character> = [
         "在", "的", "是", "为", "和", "与", "及", "到", "往", "从", "把", "被", "给", "对", "了", "将", "或"
+    ]
+
+    private static let addressIntroductions = ["地址", "住址", "寄至", "送至", "发至", "位于", "居住于"]
+
+    private static let addressFields = [
+        "姓名", "联系人", "电话", "手机", "邮箱", "收件人", "收货人", "备注", "订单", "邮编", "编号", "地址", "住址",
+        "填写", "请输入", "选择"
     ]
 
     private static let base64Alphabet: Set<Character> = Set("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/=")
@@ -760,52 +1058,42 @@ public enum SensitiveEntityScanner {
 
         guard wantAddress || wantPrivateKey else { return }
 
-        let sorted = lines.sorted { lhs, rhs in
-            let ly = lhs.box.midY
-            let ry = rhs.box.midY
-            if abs(ly - ry) > 0.012 { return ly > ry }
-            return lhs.box.minX < rhs.box.minX
-        }
-        let joined = sorted.map(\.text).joined(separator: "\n")
-        let spans = lineSpans(in: joined, lineTexts: sorted.map(\.text))
-
-        func append(kind: SensitiveEntityKind, match: Range<String.Index>) {
-            for (lineIndex, span) in spans.enumerated() {
-                let lower = max(span.lowerBound, match.lowerBound)
-                let upper = min(span.upperBound, match.upperBound)
-                guard lower < upper else { continue }
-                let line = sorted[lineIndex]
-                let startOffset = joined.distance(from: span.lowerBound, to: lower)
-                let endOffset = joined.distance(from: span.lowerBound, to: upper)
-                guard startOffset >= 0, endOffset <= line.text.count, startOffset < endOffset else { continue }
-                let localStart = line.text.index(line.text.startIndex, offsetBy: startOffset)
-                let localEnd = line.text.index(line.text.startIndex, offsetBy: endOffset)
-                let localRange = localStart..<localEnd
-                let normBox: CGRect
-                if let subBox = try? line.candidate.boundingBox(for: localRange) {
-                    normBox = subBox.boundingBox
-                } else {
-                    normBox = line.box
-                }
-                let box = pixelBox(fromNormalized: normBox, imageWidth: imageWidth, imageHeight: imageHeight)
-                guard box.width >= 4, box.height >= 4 else { continue }
-                results.append(
-                    SensitiveRegion(
-                        kind: kind,
-                        imageBoundingBox: box.integral,
-                        matchedPreview: maskPreview(String(line.text[localRange])),
-                        confidence: line.candidate.confidence
-                    )
-                )
-            }
-        }
-
         if wantAddress {
-            for range in addressRanges(in: joined) {
-                append(kind: .address, match: range)
+            let bounds = CGRect(x: 0, y: 0, width: imageWidth, height: imageHeight)
+            let rows = lines.map { line in
+                (text: line.text, box: rawPixelBox(fromNormalized: line.box, imageWidth: imageWidth, imageHeight: imageHeight))
+            }
+            func subBox(_ index: Int, _ range: Range<String.Index>) -> CGRect? {
+                guard let box = lines[index].subBox(for: range) else { return nil }
+                return rawPixelBox(fromNormalized: box, imageWidth: imageWidth, imageHeight: imageHeight)
+            }
+            let matches = addressLineRanges(in: rows) { subBox($0, $1)?.minX }
+            for (index, ranges) in matches.enumerated() {
+                let line = lines[index]
+                for range in ranges {
+                    let raw = chineseProjection(in: line.text, range: range, kind: .address, line: rows[index].box) {
+                        subBox(index, $0)
+                    } ?? rows[index].box
+                    let box = paddedTextBox(raw, kind: .address, bounds: bounds)
+                    guard !box.isEmpty, box.width >= 4, box.height >= 4 else { continue }
+                    results.append(
+                        SensitiveRegion(
+                            kind: .address,
+                            imageBoundingBox: box.integral,
+                            matchedPreview: maskPreview(String(line.text[range])),
+                            confidence: line.candidate.confidence
+                        )
+                    )
+                }
             }
         }
         if wantPrivateKey {
+            let sorted = lines.sorted { lhs, rhs in
+                let ly = lhs.box.midY
+                let ry = rhs.box.midY
+                if abs(ly - ry) > 0.012 { return ly > ry }
+                return lhs.box.minX < rhs.box.minX
+            }
             appendColumnAwarePrivateKeyRegions(
                 &results,
                 sortedLines: mergeSplitPEMMarkerRows(splitMergedPaneRows(sorted)),
@@ -813,6 +1101,97 @@ public enum SensitiveEntityScanner {
                 imageWidth: imageWidth,
                 imageHeight: imageHeight
             )
+        }
+    }
+
+    /// Rows use top-left pixel boxes. Returned ranges retain the original Vision order.
+    static func addressLineRanges(
+        in rows: [(text: String, box: CGRect)],
+        valueLeft: (Int, Range<String.Index>) -> CGFloat? = { _, _ in nil }
+    ) -> [[Range<String.Index>]] {
+        var hits = rows.map { addressRanges(in: $0.text) }
+        // Vision reports fragments of the same baseline with slightly different heights.
+        // Cluster against a fixed row anchor before sorting horizontally to avoid drift.
+        var order = rows.indices.sorted { rows[$0].box.midY < rows[$1].box.midY }
+        var first = 0
+        while first < order.count {
+            let anchor = rows[order[first]].box
+            var end = first + 1
+            while end < order.count {
+                let box = rows[order[end]].box
+                guard box.midY - anchor.midY <= 0.35 * min(anchor.height, box.height) else { break }
+                end += 1
+            }
+            order[first..<end].sort { rows[$0].box.minX < rows[$1].box.minX }
+            first = end
+        }
+        for (position, index) in order.enumerated() {
+            let row = rows[index]
+            let h = row.box.height
+            guard h > 0, position + 1 < rows.count,
+                  !hits[index].isEmpty || row.text.contains(where: { "址省市区县镇乡村街路巷道园栋厂".contains($0) }) else { continue }
+
+            // A hanging indent can align with the value after the label.
+            var left = row.box.minX
+            if let colon = row.text.firstIndex(where: { ":：=".contains($0) }),
+               row.text[..<colon].contains("址"),
+               let start = row.text[row.text.index(after: colon)...].firstIndex(where: { !$0.isWhitespace }) {
+                left = valueLeft(index, start..<row.text.endIndex) ?? left
+            }
+            var chain = [index]
+            var last = row.box
+            var pendingName = false
+            for j in order.dropFirst(position + 1) {
+                let box = rows[j].box
+                let dy = box.midY - last.midY
+                if dy > 2.6 * h { break }
+                guard (0.55 * h...1.7 * h).contains(box.height) else { continue }
+                let sameRow = abs(dy) <= 0.35 * h && (-0.2 * h...1.1 * h).contains(box.minX - last.maxX)
+                let aligned = min(abs(box.minX - row.box.minX), abs(box.minX - left)) <= 1.3 * h
+                guard sameRow || (dy >= 0.65 * h && aligned) else { continue }
+                let text = rows[j].text.trimmingCharacters(in: .whitespaces)
+                let site = ["基地", "园区", "工业园", "产业园", "厂房", "车间", "仓库"].contains(where: text.contains)
+                let marker = site || text.contains { $0.isNumber || "省市区县镇乡村街路巷道弄园栋幢元室座楼层".contains($0) }
+                let newField = text.prefix(while: { !$0.isNumber }).contains(where: { ":：=".contains($0) })
+                    || addressFields.contains(where: text.hasPrefix)
+                    || ["运单号", "账号", "编辑", "修改", "复制", "删除", "查看"].contains(where: text.hasPrefix)
+                // Allow one unmarked name fragment only when a site suffix follows it.
+                let possibleName = !sameRow && (2...12).contains(text.count) && text.allSatisfy(isHan)
+                guard !newField, !pendingName || site, marker || possibleName else {
+                    if sameRow { continue }
+                    break
+                }
+                chain.append(j)
+                last = box
+                pendingName = !marker
+                if chain.count == 5 { break }
+            }
+            if pendingName { chain.removeLast() }
+            guard chain.count > 1 else { continue }
+            let texts = chain.map { rows[$0].text }
+            let joined = texts.joined(separator: "\n")
+            let spans = lineSpans(in: joined, lineTexts: texts).map { NSRange($0, in: joined) }
+            for match in addressRanges(in: joined) {
+                let full = NSRange(match, in: joined)
+                guard full.location < spans[0].length, NSMaxRange(full) > spans[0].length + 1 else { continue }
+                for (j, span) in zip(chain, spans) {
+                    let part = NSIntersectionRange(full, span)
+                    guard part.length > 0 else { continue }
+                    let local = NSRange(location: part.location - span.location, length: part.length)
+                    if let range = Range(local, in: rows[j].text) { hits[j].append(range) }
+                }
+            }
+        }
+        return hits.map { ranges in
+            var merged: [Range<String.Index>] = []
+            for range in ranges.sorted(by: { $0.lowerBound < $1.lowerBound }) {
+                if let previous = merged.last, previous.overlaps(range) {
+                    merged[merged.count - 1] = previous.lowerBound..<max(previous.upperBound, range.upperBound)
+                } else {
+                    merged.append(range)
+                }
+            }
+            return merged
         }
     }
 
@@ -3611,10 +3990,24 @@ public enum SensitiveEntityScanner {
         return (working, count)
     }
 
-    /// Address spans built from administrative suffixes. A hit needs two or more markers
-    /// (for example 省+市, or 市+号) so a lone “订单号” or “超市” is left alone.
     static func addressRanges(in text: String) -> [Range<String.Index>] {
-        guard !text.isEmpty else { return [] }
+        guard text.unicodeScalars.contains(where: { $0.properties.isIdeographic }) else { return [] }
+        let native = nativeAddressRanges(in: text)
+        let detailed = DetailedAddressRules.ranges(in: text)
+        guard !detailed.isEmpty else { return native }
+        var merged: [Range<String.Index>] = []
+        for range in (native + detailed).sorted(by: { $0.lowerBound < $1.lowerBound }) where !range.isEmpty {
+            if let last = merged.last, last.overlaps(range) {
+                merged[merged.count - 1] = last.lowerBound..<max(last.upperBound, range.upperBound)
+            } else {
+                merged.append(range)
+            }
+        }
+        return merged
+    }
+
+    /// Keep legacy administrative and rural matches even without a detailed street or building.
+    private static func nativeAddressRanges(in text: String) -> [Range<String.Index>] {
         var hits: [(range: Range<String.Index>, keyword: String)] = []
         var index = text.startIndex
         while index < text.endIndex {
@@ -3633,8 +4026,11 @@ public enum SensitiveEntityScanner {
         var clusters: [[(range: Range<String.Index>, keyword: String)]] = []
         var current = [hits[0]]
         for hit in hits.dropFirst() {
-            let gap = text[current[current.count - 1].range.upperBound..<hit.range.lowerBound]
-            if isAddressGap(gap) {
+            let previous = current[current.count - 1]
+            let gap = text[previous.range.upperBound..<hit.range.lowerBound]
+            let restarts = ["号", "单元", "栋", "组", "村", "大队", "街", "道", "街道"].contains(previous.keyword)
+                && ["省", "自治区", "市", "县", "镇", "乡"].contains(hit.keyword)
+            if !restarts && isAddressGap(gap) {
                 current.append(hit)
             } else {
                 clusters.append(current)
@@ -3655,9 +4051,13 @@ public enum SensitiveEntityScanner {
 
             var start = cluster[0].range.lowerBound
             var steps = 0
-            while start > text.startIndex, steps < 8 {
+            let boundary = results.last?.upperBound ?? text.startIndex
+            while start > boundary, steps < 8 {
                 let prev = text.index(before: start)
                 let ch = text[prev]
+                if "址至于".contains(ch), addressIntroductions.contains(where: { text[..<start].hasSuffix($0) }) {
+                    break
+                }
                 if ch.isWhitespace || addressBreakers.contains(ch) || addressPrefixStops.contains(ch) {
                     break
                 }
@@ -4257,89 +4657,47 @@ public enum SensitiveEntityScanner {
     }
 
     private static func acceptsAddressKeyword(_ keyword: String, in text: String, at start: String.Index) -> Bool {
+        if ["自治区", "组团", "大队", "街道"].contains(keyword) { return true }
+        guard start > text.startIndex else { return false }
+        let prefix = text[..<start]
+        let immediate = text[text.index(before: start)]
+        // 一、两、十 etc. are both Han characters and numbers in Swift.
+        let han = prefix.suffix(2).reversed().prefix(while: isHan).count
         switch keyword {
-        case "自治区", "组团", "大队", "单元", "街道":
-            return true
-        default:
-            break
-        }
-        let runs = prefixRuns(in: text, before: start)
-        switch keyword {
-        case "号", "栋":
-            return runs.digits >= 1 || runs.han >= 1
+        case "号":
+            return immediate.isNumber || "甲乙丙丁".contains(immediate)
+        case "栋", "单元":
+            if keyword == "单元", text[start...].hasPrefix("单元测试") { return false }
+            return immediate.isNumber || (immediate.isASCII && immediate.isLetter) || "甲乙丙丁东西南北".contains(immediate)
         case "组":
-            return runs.digits >= 1 || runs.han >= 2
+            return immediate.isNumber || (han >= 2 && !["项目", "用户", "权限", "工作", "分"].contains { prefix.hasSuffix($0) })
         case "街":
-            return runs.han >= 1
+            return han >= 1
         case "道":
-            if let immediate = runs.immediate, "知说报道取味渠人赤霸河".contains(immediate) {
-                return false
-            }
-            return runs.han >= 1
-        case "市", "省", "县", "镇", "乡", "村":
-            return runs.han >= 2
+            return han >= 1 && !"知说报道取味渠人赤霸河".contains(immediate)
+        case "村":
+            return han >= 2 || immediate.isNumber
+        case "市", "省", "县", "镇", "乡":
+            return han >= 2 && !"省市区县镇乡".contains(immediate)
         default:
-            return runs.han >= 2 || runs.digits >= 1
+            return false
         }
-    }
-
-    private static func prefixRuns(
-        in text: String,
-        before index: String.Index
-    ) -> (han: Int, digits: Int, immediate: Character?) {
-        guard index > text.startIndex else { return (0, 0, nil) }
-        var cursor = index
-        var han = 0
-        var digits = 0
-        var immediate: Character?
-        var mode = 0
-        while cursor > text.startIndex {
-            let prev = text.index(before: cursor)
-            let ch = text[prev]
-            if immediate == nil { immediate = ch }
-            if ch.isNumber, mode == 0 || mode == 2 {
-                mode = 2
-                digits += 1
-                cursor = prev
-                continue
-            }
-            if isHan(ch), mode == 0 || mode == 1 {
-                mode = 1
-                han += 1
-                cursor = prev
-                continue
-            }
-            break
-        }
-        return (han, digits, immediate)
     }
 
     private static func isAddressGap(_ gap: Substring) -> Bool {
         var lineBreaks = 0
         var payload = 0
-        var cursor = gap.startIndex
-        while cursor < gap.endIndex {
-            let ch = gap[cursor]
-            if ch == "\r" {
+        for ch in gap {
+            if ch.isNewline {
                 lineBreaks += 1
-                let next = gap.index(after: cursor)
-                if next < gap.endIndex, gap[next] == "\n" {
-                    cursor = gap.index(after: next)
-                } else {
-                    cursor = next
-                }
-                continue
-            }
-            if ch == "\n" {
-                lineBreaks += 1
-                cursor = gap.index(after: cursor)
+                if lineBreaks > 1 { return false }
                 continue
             }
             if addressBreakers.contains(ch) { return false }
             payload += 1
-            cursor = gap.index(after: cursor)
+            if payload > 18 { return false }
         }
-        return lineBreaks <= 1 && payload <= 18
+        return !addressFields.contains { gap.contains($0) }
     }
 
     private static func isHan(_ character: Character) -> Bool {
@@ -5682,6 +6040,9 @@ public enum SensitiveEntityScanner {
             let overlapsExisting = kept.contains { existing in
                 if shouldKeepBothOverlappingKinds(candidate.kind, existing.kind) {
                     return false
+                }
+                if SensitiveEntityKind.chatKinds.contains(candidate.kind) {
+                    return existing.imageBoundingBox.contains(candidate.imageBoundingBox)
                 }
                 let inter = existing.imageBoundingBox.intersection(candidate.imageBoundingBox)
                 guard !inter.isNull && !inter.isEmpty else { return false }

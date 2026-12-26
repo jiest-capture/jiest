@@ -251,7 +251,7 @@ internal final class ScrollingCaptureService: ScrollingCaptureServicing {
         _ run: Run, direction: ScrollDirection, rect: CGRect?, options: CaptureOptions
     ) async throws -> CaptureResult {
         let permissions = try await run.step(deadline: .now.advanced(by: .seconds(10))) { [backend] in
-            await backend.scrollingPermissions()
+            await backend.checkPermissions()
         }
         guard permissions.screenRecordingGranted else { throw JiestError.screenRecordingPermissionDenied }
         let target = try await selectTarget(run, rect: rect)
@@ -284,7 +284,7 @@ internal final class ScrollingCaptureService: ScrollingCaptureServicing {
                         manual = true
                     } else {
                         let current = try await run.step(deadline: .now.advanced(by: .seconds(10))) { [backend] in
-                            await backend.scrollingPermissions()
+                            await backend.checkPermissions()
                         }
                         if current.accessibilityGranted {
                             manual = false

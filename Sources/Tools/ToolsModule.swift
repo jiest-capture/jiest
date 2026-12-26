@@ -6,8 +6,7 @@ import Foundation
 @MainActor
 public enum ToolsModule {
     public static func makeServices(preferencesStore: PreferencesStore) -> ToolsModuleServices {
-        _ = preferencesStore
-        let ocr = VisionOCRService()
+        let ocr = VisionOCRService(preferencesStore: preferencesStore)
         let imageProcessing = CoreImageProcessingService()
         let imageEncoding = MultiFormatImageEncodingService(imageProcessing: imageProcessing)
         return ToolsModuleServices(

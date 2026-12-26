@@ -269,6 +269,9 @@ internal final class MockScreenCaptureBackend: ScreenCaptureBackend {
     var displayImages: [CGDirectDisplayID: CGImage] = [:]
     var windowImages: [CGWindowID: CGImage] = [:]
     var wallpaperImages: [CGDirectDisplayID: CGImage] = [:]
+    private(set) var displayQueryCount = 0
+    private(set) var windowQueryCount = 0
+    private(set) var allDisplaysCaptureCount = 0
 
     /// Optional scripted sequence of images returned by `captureScreenRect` (used to drive scrolling capture tests).
     var scriptedRectCaptures: [(image: CGImage, scaleFactor: CGFloat, displayID: CGDirectDisplayID?)] = [] {
@@ -313,11 +316,12 @@ internal final class MockScreenCaptureBackend: ScreenCaptureBackend {
     }
 
     func availableDisplays() async throws -> [DisplayInfo] {
-        displays
+        displayQueryCount += 1
+        return displays
     }
 
     func availableWindows(excludingSelf: Bool) async throws -> [WindowInfo] {
-        _ = excludingSelf
+        windowQueryCount += 1
         return windows
     }
 
@@ -344,6 +348,7 @@ internal final class MockScreenCaptureBackend: ScreenCaptureBackend {
         excludeSelfWindows: Bool,
         additionalExcludedWindowIDs: Set<CGWindowID>
     ) async throws -> [(display: DisplayInfo, image: CGImage)] {
+        allDisplaysCaptureCount += 1
         _ = (includeCursor, excludeSelfWindows, additionalExcludedWindowIDs)
         guard permissions.screenRecordingGranted else {
             throw JiestError.screenRecordingPermissionDenied

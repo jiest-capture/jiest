@@ -35,6 +35,10 @@ xcuserdata/
 .swiftpm/
 Packages/
 
+# Rust
+/Rust/*/target/
+/Rust/presidio-kernel/lib/*.a
+
 # Temporary / Local artifacts
 *.swp
 *.swo
@@ -42,3 +46,5 @@ Packages/
 .env
 .workbuddy-ai/
 
+# Local model tooling
+/scripts/hanlp/__pycache__/

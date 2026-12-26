@@ -24,12 +24,7 @@ internal final class HelperProxyCaptureBackend: ScreenCaptureBackend {
         supervisor.isHelperAvailable
     }
 
-    func checkPermissions() -> PermissionStatus {
-        guard useHelper else { return fallbackBackend.checkPermissions() }
-        return supervisor.checkPermissionsSync()
-    }
-
-    func scrollingPermissions() async -> PermissionStatus {
+    func checkPermissions() async -> PermissionStatus {
         guard useHelper else { return fallbackBackend.checkPermissions() }
         return await supervisor.checkPermissions()
     }
@@ -155,22 +150,22 @@ internal final class HelperProxyCaptureBackend: ScreenCaptureBackend {
         guard resp.ok, case .capturedDisplays(let dtos) = resp.payload else {
             throw Self.mapHelperError(resp)
         }
-        var results: [(display: DisplayInfo, image: CGImage)] = []
-        results.reserveCapacity(dtos.count)
-        for dto in dtos {
-            guard let img = HelperFrameStore.consumeFrame(dto.frameFile) else { continue }
+        guard !dtos.isEmpty else { throw JiestError.noDisplayAvailable }
+        let images = await Task.detached(priority: .userInitiated) {
+            dtos.compactMap { HelperFrameStore.consumeFrame($0.frameFile) }
+        }.value
+        guard images.count == dtos.count else {
+            throw JiestError.captureFailed("Failed to read captured display frame from JiestHelper.")
+        }
+        return zip(dtos, images).map { dto, image in
             let info = DisplayInfo(
                 displayID: dto.display.displayID,
                 frame: dto.display.frame.cgRect,
                 backingScaleFactor: CGFloat(dto.display.backingScaleFactor),
                 isMain: dto.display.isMain
             )
-            results.append((info, img))
+            return (info, image)
         }
-        guard !results.isEmpty else {
-            throw JiestError.noDisplayAvailable
-        }
-        return results
     }
 
     func captureScreenRect(

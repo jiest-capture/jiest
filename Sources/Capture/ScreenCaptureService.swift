@@ -45,7 +45,7 @@ internal final class ScreenCaptureService: ScreenCaptureServicing {
     // MARK: - Permissions & Enumeration
 
     func checkPermissions() async -> PermissionStatus {
-        backend.checkPermissions()
+        await backend.checkPermissions()
     }
 
     func requestScreenRecordingPermission() async -> Bool {
@@ -180,6 +180,54 @@ internal final class ScreenCaptureService: ScreenCaptureServicing {
 
     // MARK: - Area Capture (Advanced Frozen & Legacy Live)
 
+    private func areaWindows(excludingSelf: Bool) async -> [WindowInfo] {
+        (try? await backend.availableWindows(excludingSelf: excludingSelf)) ?? []
+    }
+
+    func prepareAreaOverlay(options: CaptureOptions) async throws -> (
+        overlay: AreaCaptureOverlayCoordinator, frozenSnapshots: [(display: DisplayInfo, image: CGImage)]
+    ) {
+        guard await backend.checkPermissions().screenRecordingGranted else {
+            throw JiestError.screenRecordingPermissionDenied
+        }
+        guard presentInteractiveUI else {
+            throw JiestError.captureCancelled
+        }
+
+        let allowWindowPick = options.inlineWindowCapturePolicy != .disabled
+        async let windows = allowWindowPick ? areaWindows(excludingSelf: options.excludeSelfWindows) : []
+        let displays: [DisplayInfo]
+        let frozenSnapshots: [(display: DisplayInfo, image: CGImage)]
+        if options.areaCaptureMode == .advanced {
+            frozenSnapshots = try await backend.captureAllDisplays(
+                includeCursor: options.includeCursor,
+                excludeSelfWindows: options.excludeSelfWindows,
+                additionalExcludedWindowIDs: []
+            )
+            displays = frozenSnapshots.map(\.display)
+        } else {
+            displays = try await backend.availableDisplays()
+            frozenSnapshots = []
+        }
+        guard !displays.isEmpty else { throw JiestError.noDisplayAvailable }
+
+        let prefs = preferencesStore.preferences
+        let overlay = AreaCaptureOverlayCoordinator(
+            mode: options.areaCaptureMode,
+            displays: displays,
+            frozenSnapshots: frozenSnapshots,
+            availableWindows: await windows,
+            primaryDisplayHeight: backend.primaryDisplayHeight(),
+            initialMouseQuartz: backend.currentMouseLocationQuartz(),
+            unit: prefs.measurementUnit,
+            colorFormat: prefs.defaultColorFormat,
+            allowWindowSwitch: allowWindowPick,
+            confirmBeforeFinish: options.inlineWindowCapturePolicy == .standard && prefs.areaCaptureConfirmBeforeFinish,
+            enableSmartElementDetection: prefs.enableSmartElementDetection
+        )
+        return (overlay, frozenSnapshots)
+    }
+
     func captureArea(
         rect: CGRect?,
         options: CaptureOptions
@@ -216,58 +264,7 @@ internal final class ScreenCaptureService: ScreenCaptureServicing {
             )
         }
 
-        // Interactive area capture
-        guard backend.checkPermissions().screenRecordingGranted else {
-            throw JiestError.screenRecordingPermissionDenied
-        }
-        guard presentInteractiveUI else {
-            throw JiestError.captureCancelled
-        }
-
-        let displays = try await backend.availableDisplays()
-        guard !displays.isEmpty else {
-            throw JiestError.noDisplayAvailable
-        }
-        let allowWindowPick = (options.inlineWindowCapturePolicy != .disabled)
-        let windows: [WindowInfo]
-        if allowWindowPick {
-            let rawWindows = (try? await backend.availableWindows(excludingSelf: options.excludeSelfWindows)) ?? []
-            windows = WindowCandidateFilter.filter(
-                rawWindows,
-                displays: displays,
-                excludingSelf: options.excludeSelfWindows,
-                selfPID: ProcessInfo.processInfo.processIdentifier
-            )
-        } else {
-            windows = []
-        }
-
-        // Advanced mode immediately freezes all displays before showing selection overlays
-        let frozenSnapshots: [(display: DisplayInfo, image: CGImage)]
-        if options.areaCaptureMode == .advanced {
-            frozenSnapshots = try await backend.captureAllDisplays(
-                includeCursor: options.includeCursor,
-                excludeSelfWindows: options.excludeSelfWindows,
-                additionalExcludedWindowIDs: []
-            )
-        } else {
-            frozenSnapshots = []
-        }
-
-        let prefs = preferencesStore.preferences
-        let overlay = AreaCaptureOverlayCoordinator(
-            mode: options.areaCaptureMode,
-            displays: displays,
-            frozenSnapshots: frozenSnapshots,
-            availableWindows: windows,
-            primaryDisplayHeight: backend.primaryDisplayHeight(),
-            initialMouseQuartz: backend.currentMouseLocationQuartz(),
-            unit: prefs.measurementUnit,
-            colorFormat: prefs.defaultColorFormat,
-            allowWindowSwitch: allowWindowPick,
-            confirmBeforeFinish: options.inlineWindowCapturePolicy == .standard && prefs.areaCaptureConfirmBeforeFinish,
-            enableSmartElementDetection: prefs.enableSmartElementDetection
-        )
+        let (overlay, frozenSnapshots) = try await prepareAreaOverlay(options: options)
         activeAreaOverlay = overlay
         var quickAction: AreaQuickAction?
         let outcome = await overlay.run()
@@ -516,7 +513,7 @@ internal final class ScreenCaptureService: ScreenCaptureServicing {
     func captureActiveWindow(options: CaptureOptions) async throws -> CaptureResult {
         cancelActiveOverlays()
 
-        guard backend.checkPermissions().screenRecordingGranted else {
+        guard await backend.checkPermissions().screenRecordingGranted else {
             throw JiestError.screenRecordingPermissionDenied
         }
 
@@ -682,7 +679,7 @@ internal final class ScreenCaptureService: ScreenCaptureServicing {
 
     func pickWindow(options: CaptureOptions) async throws -> WindowInfo {
         cancelActiveOverlays()
-        guard backend.checkPermissions().screenRecordingGranted else {
+        guard await backend.checkPermissions().screenRecordingGranted else {
             throw JiestError.screenRecordingPermissionDenied
         }
         let displays = try await backend.availableDisplays()
@@ -714,7 +711,7 @@ internal final class ScreenCaptureService: ScreenCaptureServicing {
     ) async throws -> CaptureResult {
         cancelActiveOverlays()
 
-        guard backend.checkPermissions().screenRecordingGranted else {
+        guard await backend.checkPermissions().screenRecordingGranted else {
             throw JiestError.screenRecordingPermissionDenied
         }
 
@@ -781,7 +778,7 @@ internal final class ScreenCaptureService: ScreenCaptureServicing {
         options: CaptureOptions
     ) async throws -> CaptureResult {
         cancelActiveOverlays()
-        guard backend.checkPermissions().screenRecordingGranted else {
+        guard await backend.checkPermissions().screenRecordingGranted else {
             throw JiestError.screenRecordingPermissionDenied
         }
         guard !windowIDs.isEmpty else {

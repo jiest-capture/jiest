@@ -33,6 +33,8 @@
 
 - **Vector Canvas & Command Palette**: Non-destructive crop/rotate, command palette (`EditorCommandSurfaces`), vector PDF export, and Compare GIF generation.
 - **Smart Tools & Redaction**: Smart content erase (`SmartEraseEngine`), subject lift (`SubjectLiftEngine`), selection translation (`SelectionTranslator`), and multi-rule sensitive entity detection (`SensitiveEntityScanner`: API keys, JWTs, private key blocks, emails, phone numbers, ID cards, credit cards, IPs, faces, etc.).
+- In **Settings → Privacy → Smart Privacy Redaction**, turn on **Use local Rust Presidio engine** and select the categories to mask. This optional pass runs in the editor, Quick Preview and automatic redaction. Enable **Automatically redact screenshots** separately for capture-time masking. See the [detection scope](Rust/presidio-kernel/README.md).
+- **Chinese AI recognition** is a separate, opt-in setting for names, organizations and detailed addresses. The local model exits after 60 seconds of inactivity. Release packages omit the research-only weights by default. See [benchmarks and research build instructions](docs/hanlp-benchmark.md).
 - **Color & Accessibility**: Press `Tab` in the editor to copy the hovered pixel color, `Shift+Tab` to pick the darkest text color within 20 px, and `C` to copy the selection average color, with live **WCAG 2.1 / APCA (`Lc`)** contrast scores.
 
 ### 3. Local Library Indexing, Cloud Upload & Automation (`Sources/System/`, `Sources/UI/`)
@@ -50,12 +52,19 @@
 
 - **OS**: macOS 14.0 (Sonoma) or later
 - **Toolchain**: Xcode 16.0+ (Swift 6)
-- **Project Generator**: [XcodeGen]([https://github.com/yonaskolb/XcodeGen](https://github.com/yonaskolb/XcodeGen)) (`brew install xcodegen`)
+- Building from source requires [Rust](https://rustup.rs/) 1.88+ and Cargo. Xcode builds the static library automatically. The app runs without a Rust installation.
+- **Project Generator**: [XcodeGen](https://github.com/yonaskolb/XcodeGen) (`brew install xcodegen`)
 - **Code Signing**: Defaults to local ad-hoc signing (`CODE_SIGN_IDENTITY='-'`), requiring no paid Apple Developer team to build and run.
 
 ### Build & Test
 
 ```bash
+# Install both targets for universal Release or DMG builds
+rustup target add aarch64-apple-darwin x86_64-apple-darwin
+
+# Test the on-device detector independently
+cargo test --locked --manifest-path Rust/presidio-kernel/Cargo.toml
+
 # Generate Jiest.xcodeproj and build Debug
 ./scripts/build.sh build
 
@@ -89,8 +98,11 @@ open .build/DerivedData/Build/Products/Debug/Jiest.app
 # Sign and install to /Applications/Jiest.app (auto-detects Keychain identity or falls back to ad-hoc)
 ./scripts/install.sh
 
-# Clean Release build for both Apple Silicon (arm64) and Intel (x86_64), strip debug symbols, and package DMGs into .build/dist/
+# Enter x.y.z once for both arm64 and x86_64 Release DMGs in .build/dist/
 ./scripts/package-dmg.sh
+
+# Skip the prompt with --version or DMG_VERSION
+./scripts/package-dmg.sh --version 1.2.3
 
 # Package a single architecture (arm64, x86_64/x64, or universal)
 ./scripts/package-dmg.sh --arch x86_64
@@ -98,6 +110,8 @@ open .build/DerivedData/Build/Products/Debug/Jiest.app
 # Package with Apple notarization (requires pre-configured notarytool keychain profile)
 ./scripts/package-dmg.sh --notarize-profile <keychain-profile>
 ```
+
+The version applies to the packaged app, helper, and default DMG filenames for this run only. Packaging leaves `project.yml` and any app supplied with `--app` unchanged.
 
 ### macOS Permissions
 
@@ -124,6 +138,7 @@ open .build/DerivedData/Build/Products/Debug/Jiest.app
 .
 ├── Config/                  # Info.plist and entitlements
 ├── Resources/               # Assets.xcassets and en / zh-Hans / zh-Hant localizations
+├── Rust/presidio-kernel/    # On-device recognition, OCR mapping, C bridge and tests
 ├── Sources/
 │   ├── App/                 # App entry point (main.swift, AppDelegate, AppBootstrap)
 │   ├── Core/                # Domain models, protocols, preferences store, L10n, logging

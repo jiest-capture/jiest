@@ -648,6 +648,7 @@ public enum SensitiveEntityGroup: String, Sendable, Codable, CaseIterable, Hasha
     case financeAndCrypto = "finance_and_crypto"
     case globalAndLife = "global_and_life"
     case visualAndLayout = "visual_and_layout"
+    case chineseAI = "chinese_ai"
 
     public var displayName: String {
         L10n.tr("redact.group.\(rawValue)")
@@ -660,7 +661,7 @@ public enum SensitiveEntityGroup: String, Sendable, Codable, CaseIterable, Hasha
 
 /// Categories of sensitive data automatically detected for one-click redaction.
 public enum SensitiveEntityKind: String, Sendable, Codable, CaseIterable, Hashable {
-    // Core (12 default-ON kinds)
+    // Core (default ON)
     case email
     case phone
     case ipv4
@@ -696,24 +697,23 @@ public enum SensitiveEntityKind: String, Sendable, Codable, CaseIterable, Hashab
     case socialAndAccountIDs
     case medicalAndHRRecords
 
-    // Extended Opt-In: Visual & Layout (default OFF)
+    // Visual & Layout
     case officialSeals
     case chatNicknames
     case chatAvatars
     case chatMentions
 
-    /// Only the 13 core kinds are enabled by default; all 19 extended kinds are opt-in in Preferences.
+    // Controlled independently of the rule category selection.
+    case chinesePerson
+    case chineseOrganization
+    case chineseAddress
+
+    public static let ruleKinds = allCases.filter { $0.group != .chineseAI }
+
+    static let chatKinds: Set<Self> = [.chatNicknames, .chatAvatars, .chatMentions]
+
     public var isEnabledByDefault: Bool {
-        switch self {
-        case .email, .phone, .ipv4, .ipv6, .apiKey, .jwt, .creditCard, .cardSecurityCode, .idCard, .address, .privateKey, .birthday, .face:
-            return true
-        case .qrAndBarcode, .authCodesAndLicenses, .signedAndShareLinks, .httpSessionHeaders,
-             .cloudAndDevSecrets, .localPathsAndIntranet, .cryptoSecretsAndWallets, .bankAndCardDetails,
-             .moneyFigures, .globalPhoneAndAddress, .passportAndGlobalIDs, .travelAndOrders,
-             .locationAndVehicles, .socialAndAccountIDs, .medicalAndHRRecords, .officialSeals,
-             .chatNicknames, .chatAvatars, .chatMentions:
-            return false
-        }
+        group == .core || Self.chatKinds.contains(self)
     }
 
     public var group: SensitiveEntityGroup {
@@ -730,6 +730,8 @@ public enum SensitiveEntityKind: String, Sendable, Codable, CaseIterable, Hashab
             return .globalAndLife
         case .officialSeals, .chatNicknames, .chatAvatars, .chatMentions:
             return .visualAndLayout
+        case .chinesePerson, .chineseOrganization, .chineseAddress:
+            return .chineseAI
         }
     }
 
@@ -744,7 +746,9 @@ public enum SensitiveEntityKind: String, Sendable, Codable, CaseIterable, Hashab
         case .creditCard: return L10n.tr("redact.kind.credit_card")
         case .cardSecurityCode: return L10n.tr("redact.kind.card_security_code")
         case .idCard: return L10n.tr("redact.kind.id_card")
-        case .address: return L10n.tr("redact.kind.address")
+        case .address, .chineseAddress: return L10n.tr("redact.kind.address")
+        case .chinesePerson: return L10n.tr("redact.kind.chinese_person")
+        case .chineseOrganization: return L10n.tr("redact.kind.chinese_organization")
         case .privateKey: return L10n.tr("redact.kind.private_key")
         case .birthday: return L10n.tr("redact.kind.birthday")
         case .face: return L10n.tr("redact.kind.face")
@@ -797,6 +801,18 @@ public struct SensitiveRegion: Sendable, Codable, Identifiable, Hashable {
 /// User configuration for one-click Auto-Redaction.
 public struct AutoRedactionConfig: Sendable, Codable, Equatable {
     public var autoRedactOnCapture: Bool
+    /// Supplement Vision OCR with local Presidio recognition for the selected categories.
+    public var useRustPresidioKernel: Bool
+    public var useChineseAI: Bool
+    public var chineseAIPerson: Bool
+    public var chineseAIOrganization: Bool
+    public var chineseAIAddress: Bool
+
+    public var chineseAIMask: UInt8 {
+        guard useChineseAI else { return 0 }
+        return (chineseAIPerson ? 1 : 0) | (chineseAIOrganization ? 2 : 0) | (chineseAIAddress ? 4 : 0)
+    }
+
     public var enabledKinds: Set<SensitiveEntityKind>
     public var concealMode: ConcealMode
     public var concealIntensity: Int
@@ -804,8 +820,7 @@ public struct AutoRedactionConfig: Sendable, Codable, Equatable {
     /// without turning a kind back on after the user disables it.
     private var kindSchema: Int
 
-    private static let currentKindSchema = 3
-    /// Default enabled entity kinds (13 core kinds only; extended categories are opt-in).
+    private static let currentKindSchema = 4
     public static let defaultEnabledKinds: Set<SensitiveEntityKind> = Set(
         SensitiveEntityKind.allCases.filter(\.isEnabledByDefault)
     )
@@ -816,6 +831,11 @@ public struct AutoRedactionConfig: Sendable, Codable, Equatable {
 
     private enum CodingKeys: String, CodingKey {
         case autoRedactOnCapture
+        case useRustPresidioKernel
+        case useChineseAI
+        case chineseAIPerson
+        case chineseAIOrganization
+        case chineseAIAddress
         case enabledKinds
         case concealMode
         case concealIntensity
@@ -824,11 +844,21 @@ public struct AutoRedactionConfig: Sendable, Codable, Equatable {
 
     public init(
         autoRedactOnCapture: Bool = false,
+        useRustPresidioKernel: Bool = false,
+        useChineseAI: Bool = false,
+        chineseAIPerson: Bool = true,
+        chineseAIOrganization: Bool = true,
+        chineseAIAddress: Bool = true,
         enabledKinds: Set<SensitiveEntityKind> = AutoRedactionConfig.defaultEnabledKinds,
         concealMode: ConcealMode = .mosaic,
         concealIntensity: Int = 6
     ) {
         self.autoRedactOnCapture = autoRedactOnCapture
+        self.useRustPresidioKernel = useRustPresidioKernel
+        self.useChineseAI = useChineseAI
+        self.chineseAIPerson = chineseAIPerson
+        self.chineseAIOrganization = chineseAIOrganization
+        self.chineseAIAddress = chineseAIAddress
         self.enabledKinds = enabledKinds
         self.concealMode = concealMode
         self.concealIntensity = min(max(concealIntensity, 1), 9)
@@ -838,6 +868,11 @@ public struct AutoRedactionConfig: Sendable, Codable, Equatable {
     public init(from decoder: any Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         self.autoRedactOnCapture = try container.decodeIfPresent(Bool.self, forKey: .autoRedactOnCapture) ?? false
+        self.useRustPresidioKernel = try container.decodeIfPresent(Bool.self, forKey: .useRustPresidioKernel) ?? false
+        self.useChineseAI = try container.decodeIfPresent(Bool.self, forKey: .useChineseAI) ?? false
+        self.chineseAIPerson = try container.decodeIfPresent(Bool.self, forKey: .chineseAIPerson) ?? true
+        self.chineseAIOrganization = try container.decodeIfPresent(Bool.self, forKey: .chineseAIOrganization) ?? true
+        self.chineseAIAddress = try container.decodeIfPresent(Bool.self, forKey: .chineseAIAddress) ?? true
         let decodedKinds = try container.decodeIfPresent(Set<SensitiveEntityKind>.self, forKey: .enabledKinds)
             ?? Self.defaultEnabledKinds
         self.concealMode = try container.decodeIfPresent(ConcealMode.self, forKey: .concealMode) ?? .mosaic
@@ -864,6 +899,11 @@ public struct AutoRedactionConfig: Sendable, Codable, Equatable {
                     kinds.insert(.cardSecurityCode)
                 }
             }
+            // Upgrade the old defaults plus optional extras. Preserve partial selections.
+            if schema < 4, kinds.isSuperset(of: SensitiveEntityGroup.core.kinds),
+               kinds.isDisjoint(with: SensitiveEntityKind.chatKinds) {
+                kinds.formUnion(SensitiveEntityKind.chatKinds)
+            }
             self.enabledKinds = kinds
             self.kindSchema = Self.currentKindSchema
         } else {
@@ -875,6 +915,11 @@ public struct AutoRedactionConfig: Sendable, Codable, Equatable {
     public func encode(to encoder: any Encoder) throws {
         var container = encoder.container(keyedBy: CodingKeys.self)
         try container.encode(autoRedactOnCapture, forKey: .autoRedactOnCapture)
+        try container.encode(useRustPresidioKernel, forKey: .useRustPresidioKernel)
+        try container.encode(useChineseAI, forKey: .useChineseAI)
+        try container.encode(chineseAIPerson, forKey: .chineseAIPerson)
+        try container.encode(chineseAIOrganization, forKey: .chineseAIOrganization)
+        try container.encode(chineseAIAddress, forKey: .chineseAIAddress)
         try container.encode(enabledKinds, forKey: .enabledKinds)
         try container.encode(concealMode, forKey: .concealMode)
         try container.encode(concealIntensity, forKey: .concealIntensity)

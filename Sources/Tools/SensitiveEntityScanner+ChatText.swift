@@ -50,6 +50,13 @@ extension SensitiveEntityScanner {
         "|", "│", "┃", "▎", "▍", "▌", "丨", ">"
     ]
 
+    static func isExplicitChatQuote(_ text: String) -> Bool {
+        if let first = text.first(where: { !$0.isWhitespace }), quoteBarPrefixCharacters.contains(first) {
+            return true
+        }
+        return text.contains(where: \.isChatMentionMarker)
+    }
+
     /// Sentence-ending or structural characters that indicate prose/URL/code rather than a chat nickname.
     private static let forbiddenSenderCharacters: Set<Character> = [
         "\\", "\"", "“", "”", "。", "！", "？", "；"
@@ -142,17 +149,18 @@ extension SensitiveEntityScanner {
         to results: inout [ChatTextMatch]
     ) {
         var index = text.startIndex
+        var previousMentionEnd: String.Index?
 
         while index < text.endIndex {
-            guard text[index] == "@" else {
+            guard isMentionStart(in: text, at: index) else {
                 index = text.index(after: index)
                 continue
             }
 
             let atIndex = index
 
-            // Skip email local-parts and OpenSSH identifiers (e.g. `alice@example.com`, `sk-ssh-ed25519@openssh.com`).
-            if atIndex > text.startIndex {
+            // An adjacent mention may end in an ASCII letter, just like an email local part.
+            if atIndex > text.startIndex, atIndex != previousMentionEnd {
                 let prevChar = text[text.index(before: atIndex)]
                 if isEmailLocalPartCharacter(prevChar) {
                     index = text.index(after: atIndex)
@@ -160,7 +168,11 @@ extension SensitiveEntityScanner {
                 }
             }
 
-            let bodyStart = text.index(after: atIndex)
+            // Keep OCR-inserted spaces in the original range for Vision's substring geometry.
+            var bodyStart = text.index(after: atIndex)
+            while bodyStart < text.endIndex, text[bodyStart].isWhitespace, !text[bodyStart].isNewline {
+                bodyStart = text.index(after: bodyStart)
+            }
             var cursor = bodyStart
 
             // 1. Scan primary handle characters (ASCII handle chars + Unicode letters/digits, incl. 1-char CJK like `@途`).
@@ -203,7 +215,8 @@ extension SensitiveEntityScanner {
             }
 
             // 5. Exclude generic broadcast tags (case-insensitive).
-            guard !excludedBroadcastMentions.contains(handle.lowercased()) else {
+            let normalized = handle.folding(options: [.caseInsensitive, .widthInsensitive], locale: nil)
+            guard !excludedBroadcastMentions.contains(normalized) else {
                 index = text.index(after: atIndex)
                 continue
             }
@@ -223,11 +236,20 @@ extension SensitiveEntityScanner {
                     match: String(text[mentionRange])
                 )
             )
+            previousMentionEnd = endIndex
             index = endIndex
         }
     }
 
     // MARK: - Private Helpers (Mentions)
+
+    private static func isMentionStart(in text: String, at index: String.Index) -> Bool {
+        if text[index].isChatMentionMarker { return true }
+        // Vision sometimes reads the first @ in a Chinese mention pair as a list bullet.
+        guard text[index] == "◎" else { return false }
+        let name = text[text.index(after: index)...].prefix { !$0.isASCII && $0.isLetter }
+        return !name.isEmpty && name.endIndex < text.endIndex && text[name.endIndex].isChatMentionMarker
+    }
 
     private static func scanBalancedParenthesizedSuffix(
         in text: String,
@@ -265,10 +287,11 @@ extension SensitiveEntityScanner {
     }
 
     private static func isEmailLocalPartCharacter(_ ch: Character) -> Bool {
-        guard let scalar = ch.unicodeScalars.first, ch.unicodeScalars.count == 1, scalar.isASCII else {
+        guard let scalar = ch.unicodeScalars.first, ch.unicodeScalars.count == 1 else {
             return false
         }
-        switch scalar.value {
+        let value = (0xFF01...0xFF5E).contains(scalar.value) ? scalar.value - 0xFEE0 : scalar.value
+        switch value {
         case 0x30...0x39, 0x41...0x5A, 0x61...0x7A, 0x2E, 0x5F, 0x25, 0x2B, 0x2D:
             return true
         default:
@@ -320,7 +343,7 @@ extension SensitiveEntityScanner {
             }
         }
 
-        guard start < end else { return nil }
+        guard start < end, !isMentionStart(in: text, at: start) else { return nil }
 
         guard let colonIndex = findQuoteDelimiter(in: text, from: start, end: end) else {
             return nil
@@ -467,6 +490,10 @@ extension SensitiveEntityScanner {
 }
 
 private extension Character {
+    var isChatMentionMarker: Bool {
+        self == "@" || self == "＠" || self == "﹫"
+    }
+
     var isChatASCIIDigit: Bool {
         guard let scalar = unicodeScalars.first, unicodeScalars.count == 1 else { return false }
         return scalar.value >= 0x30 && scalar.value <= 0x39

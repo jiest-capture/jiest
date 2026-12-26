@@ -72,6 +72,11 @@ public final class AppCoordinator: ObservableObject, AppCoordinating {
             return
         }
 
+        // Start the helper before hotkeys are registered. No permission prompts or screen reads.
+        Task.detached(priority: .userInitiated) {
+            HelperProcessSupervisor.shared.ensureRunning()
+        }
+
         JiestIntentBridge.shared.coordinator = self
         systemServices.localIPC.start(coordinator: self)
 
@@ -258,7 +263,7 @@ public final class AppCoordinator: ObservableObject, AppCoordinating {
         systemServices.localIPC.stop()
         recordingLimitTask?.cancel()
         recordingLimitTask = nil
-        HelperProcessSupervisor.shared.terminateHelper()
+        HelperProcessSupervisor.shared.shutdown()
     }
 
     public func triggerCapture(_ mode: CaptureMode, overridePostActions: PostCaptureActions? = nil) {

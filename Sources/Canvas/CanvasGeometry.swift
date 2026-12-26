@@ -803,7 +803,9 @@ enum CanvasGeometry {
         case .highlighter(let pts):
             let markerHalf = stroke * 2.0
             return rectFromPoints(pts).insetBy(dx: -markerHalf, dy: -markerHalf)
-        case .conceal(let r, _, _, _), .spotlight(let r, _), .imageOverlay(let r, _, _, _):
+        case .conceal(let r, _, _, _):
+            return r.standardized
+        case .spotlight(let r, _), .imageOverlay(let r, _, _, _):
             return r.standardized.insetBy(dx: -stroke, dy: -stroke)
         case .counter(let pos, _, _, let pointerVisible):
             let radius = max(annotation.style.resolvedFontSize * 0.72, 14) * scale

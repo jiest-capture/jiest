@@ -1,12 +1,59 @@
+import Combine
 import Compression
 import CoreGraphics
 import Foundation
+import os
 import Vision
+
+/// Recheck live preferences after Vision work and before returning a capture for automatic export.
+final class ChineseAIActivation: @unchecked Sendable {
+    private struct State {
+        var mask: UInt8 = 0
+        weak var engine: PresidioKernelEngine?
+    }
+
+    private let state = OSAllocatedUnfairLock(initialState: State())
+    private let observation: AnyCancellable
+
+    @MainActor
+    init(preferencesStore: PreferencesStore) {
+        observation = preferencesStore.$preferences
+            .map(\.autoRedactionConfig.chineseAIMask)
+            .removeDuplicates()
+            .sink { [state] mask in
+                state.withLock {
+                    $0.mask = mask
+                    if mask == 0 { $0.engine?.releaseChineseAI() }
+                }
+            }
+    }
+
+    func validate(_ mask: UInt8, using engine: PresidioKernelEngine? = nil) throws {
+        try state.withLock {
+            guard $0.mask == mask else {
+                if $0.mask == 0 { $0.engine?.releaseChineseAI() }
+                throw JiestError.ocrFailed(L10n.tr("redact.output_changed"))
+            }
+            if let engine, mask != 0 { $0.engine = engine }
+        }
+    }
+}
 
 /// Production Apple Vision OCR & QR/barcode recognition service (`SPEC §7`).
 /// Upgraded with 2D adaptive tiling for tall/scrolling & ultra-wide screenshots, Rev 3 cached language capabilities,
 /// locale-seeded automatic language detection, multi-column reading order, and LZFSE compact layout encoding.
 struct VisionOCRService: OCRServicing {
+    private let activation: ChineseAIActivation?
+
+    init() {
+        activation = nil
+    }
+
+    @MainActor
+    init(preferencesStore: PreferencesStore) {
+        activation = ChineseAIActivation(preferencesStore: preferencesStore)
+    }
+
     /// Common barcode symbologies prioritized with `.qr` first (for interactive QR detection).
     static let defaultBarcodeSymbologies: [VNBarcodeSymbology] = [
         .qr,
@@ -134,15 +181,26 @@ struct VisionOCRService: OCRServicing {
         customKeywords: [String] = []
     ) async throws -> [SensitiveRegion] {
         let priority = Task.currentPriority
-        return try await Task.detached(priority: priority) {
-            try SensitiveEntityScanner.scan(
+        let scan = Task.detached(priority: priority) {
+            try Task.checkCancellation()
+            try activation?.validate(config.chineseAIMask)
+            let regions = try SensitiveEntityScanner.scan(
                 in: image,
                 config: config,
                 primaryLanguage: primaryLanguage,
                 customRegexPatterns: customRegexPatterns,
-                customKeywords: customKeywords
+                customKeywords: customKeywords,
+                activation: activation
             )
-        }.value
+            try activation?.validate(config.chineseAIMask)
+            try Task.checkCancellation()
+            return regions
+        }
+        return try await withTaskCancellationHandler {
+            try await scan.value
+        } onCancel: {
+            scan.cancel()
+        }
     }
 
     func recognizeStructuredText(

@@ -28,7 +28,7 @@ internal final class ScreenUtilityService: ScreenUtilityServicing {
     func startColorPicker(format: ColorCopyFormat) async throws -> ColorSample? {
         cancelActiveUtilities()
 
-        guard backend.checkPermissions().screenRecordingGranted else {
+        guard await backend.checkPermissions().screenRecordingGranted else {
             throw JiestError.screenRecordingPermissionDenied
         }
         guard presentInteractiveUI else {
@@ -69,7 +69,7 @@ internal final class ScreenUtilityService: ScreenUtilityServicing {
     func startPixelRuler(unit: MeasurementUnit) async throws -> PixelMeasurement? {
         cancelActiveUtilities()
 
-        guard backend.checkPermissions().screenRecordingGranted else {
+        guard await backend.checkPermissions().screenRecordingGranted else {
             throw JiestError.screenRecordingPermissionDenied
         }
         guard presentInteractiveUI else {
@@ -102,7 +102,7 @@ internal final class ScreenUtilityService: ScreenUtilityServicing {
     }
 
     func sampleColor(at screenPoint: CGPoint) async throws -> BSColor {
-        guard backend.checkPermissions().screenRecordingGranted else {
+        guard await backend.checkPermissions().screenRecordingGranted else {
             throw JiestError.screenRecordingPermissionDenied
         }
 

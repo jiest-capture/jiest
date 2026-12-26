@@ -1,0 +1,10 @@
+# Conversion and test tools only. Tested with CPython 3.11 on macOS arm64.
+hanlp==2.1.3
+hanlp-common==0.0.24
+jieba==0.42.1
+numpy==1.26.4
+onnx==1.19.1
+onnxruntime==1.23.2
+torch==2.8.0
+transformers==4.49.0
+tokenizers==0.21.4
